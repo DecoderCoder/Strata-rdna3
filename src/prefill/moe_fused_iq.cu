@@ -910,10 +910,11 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         const uint8_t* wrow = GU ? blob + ((ur & 1) ? geo.up_off : 0) + (size_t) (fb * (NW_ROWS / 2) + (ur >> 1)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
         auto unit = [&](int s) -> const uint8_t* {
-            if (GU && WT != T_Q2_0) return wrow + (s >> 2) * BS;   // (Q2_0 gate/up: 64-value blocks, one a stage, like its down)
+            // (Q2_0 gate/up: 64-value blocks, one a stage, like its down; Q8_0: 32-value blocks, two a stage)
+            if (GU && WT != T_Q2_0 && WT != T_Q8_0) return wrow + (s >> 2) * BS;
             return (WT == T_IQ4_NL || WT == T_Q5_1 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
         };
-        auto sub = [&](int s) { return GU && WT != T_Q2_0 ? 2 * (s & 3) + uj : uj; };
+        auto sub = [&](int s) { return GU && WT != T_Q2_0 && WT != T_Q8_0 ? 2 * (s & 3) + uj : uj; };
         auto put = [&](const uint32_t (&raw)[raw_words(WT)], int buf) {
             uint32_t q[8];
             float s0, s1;
@@ -1198,11 +1199,13 @@ native_h11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _F
         const int rbase = fb * NW_ROWS;
         const uint8_t* wrow = GU ? blob + ((ur & 1) ? geo.up_off : 0) + (size_t) (fb * (NW_ROWS / 2) + (ur >> 1)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
+        // Q8_0 gate/up reads 32-value blocks like the down (no 256-value super-block); the rest of gate/up is super-blocks
+        constexpr bool GU_SB = GU && WT != T_Q8_0;
         auto unit = [&](int s) -> const uint8_t* {
-            if (GU) return wrow + (s >> 2) * BS;
+            if (GU_SB) return wrow + (s >> 2) * BS;
             return (WT == T_IQ4_NL || WT == T_Q5_1 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
         };
-        auto sub = [&](int s) { return GU ? 2 * (s & 3) + uj : uj; };
+        auto sub = [&](int s) { return GU_SB ? 2 * (s & 3) + uj : uj; };
         // values 32 uj .. 32 uj + 31 of the stage for row ur, scaled, as FP16
         auto put = [&](const uint32_t (&raw)[raw_words(WT)], int buf) {
             uint32_t q[8];
@@ -1475,8 +1478,9 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / NW_ROWS;
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT) || WT == T_Q6_K;           // [claude] q4pf: Q6_K's scale per 16 values
-    // [claude] q4pf: the formats read a super-block at a time along K (gate/up; the K-quant downs of Qwen4's packs)
-    constexpr bool SB = GU || kq_sb(WT);
+    // [claude] q4pf: the formats read a super-block at a time along K (gate/up; the K-quant downs of Qwen4's packs).
+    // Q8_0 gate/up is the exception: 32-value blocks, addressed like the down (2 * s + uj).
+    constexpr bool SB = (GU && WT != T_Q8_0) || kq_sb(WT);
     static_assert(!SB || KD % 256 == 0, "a super-block format along K needs whole super-blocks");
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
     constexpr int TP = NT * kTileRows;                    // tokens of a work item
@@ -1806,10 +1810,10 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     const uint8_t* wrow = GU ? blob + (ur >= 64 ? geo.up_off : 0) + (size_t) (fb * 64 + (ur & 63)) * geo.gu_row
                              : blob + geo.down_off + (size_t) (fb * ROWS + ur) * geo.d_row;
     const auto unit = [&](int s) -> const uint8_t* {
-        if (GU) return wrow + (s >> 2) * BS;
+        if (GU && WT != T_Q8_0) return wrow + (s >> 2) * BS;   // Q8_0 gate/up: 32-value blocks, two a stage, like its down
         return (WT == T_IQ4_NL || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
     };
-    const auto sub = [&](int s) { return GU ? 2 * (s & 3) + uj : uj; };
+    const auto sub = [&](int s) { return (GU && WT != T_Q8_0) ? 2 * (s & 3) + uj : uj; };
     uint32_t raw[RW];
     ActStage<BN> as;
     as.init(act, GU ? GU_ACT_LD : H_LD, srow, tid);
@@ -2021,7 +2025,7 @@ bool kq_on() {
 }
 // STRATA_PF_F16=1 (gfx11): the formats native_f16_kernel takes (the K-quants are moe_f16_kq.cu's)
 bool f16_gu(int t) {
-    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
+    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS || t == T_Q8_0;
 }
 bool f16_d(int t) { return t == T_Q2_0 || t == T_IQ4_NL || t == T_Q8_0; }
 bool gu_covered(int t) {
@@ -2031,6 +2035,7 @@ bool gu_covered(int t) {
 #endif
 #if defined(__HIPCC__)
            || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
+           || (t == T_Q8_0 && !dev_info().w12)   // gfx11: UD-Q8_K_XL's gate/up (32-value blocks; int8 or F16 products)
            || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
 #endif
         ;
@@ -2087,13 +2092,14 @@ int pick_ww(int64_t n, int n_expert) {
 // [claude] q4pf: a shape other than Flash-Next's (q4_lite: n_embd 2048, n_ff 512) takes the fused experts on gfx11's FP16 pair kernels
 // (native_h11p_kernel, STRATA_PF_F16=2, both products: STRATA_PF_F16_PAIRS unset or 3) for the pairs of Qwen4-35B-A3B's UD-Q4_K_M
 // pack - gate/up Q4_K / Q5_K / IQ4_XS with a Q5_K / Q6_K down (whole super-blocks along n_ff); the widths are the compiled
-// geometry's (GU_ROWS_* / D_ROWS_*).  STRATA_PF_FUSED=0 or STRATA_PF_FUSED_NATIVE=0: MMQ as before.
+// geometry's (GU_ROWS_* / D_ROWS_*).  UD-Q8_K_XL's Q8_0 gate/up / down pairs run the same kernels (Q8_0 reads 32-value
+// blocks along K, gate/up included).  STRATA_PF_FUSED=0 or STRATA_PF_FUSED_NATIVE=0: MMQ as before.
 constexpr bool kKqDown = !strata::core::kFlashNextShape && D_ROWS_K % 256 == 0;
 bool kq_pair_shape(int gu_type, int d_type) {
 #if defined(__HIPCC__)
     if constexpr (!kKqDown) return false;
-    const bool gu_ok = gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_IQ4_XS;
-    const bool d_ok = d_type == T_Q5_K || d_type == T_Q6_K;
+    const bool gu_ok = gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_IQ4_XS || gu_type == T_Q8_0;
+    const bool d_ok = d_type == T_Q5_K || d_type == T_Q6_K || d_type == T_Q8_0;
     return gu_ok && d_ok;
 #else
     (void) gu_type; (void) d_type;
@@ -2233,6 +2239,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 case T_IQ2_S: STRATA_F16_GU(T_IQ2_S); break;
                 case T_IQ3_XXS: STRATA_F16_GU(T_IQ3_XXS); break;
                 case T_IQ3_S: STRATA_F16_GU(T_IQ3_S); break;
+                case T_Q8_0: STRATA_F16_GU(T_Q8_0); break;
                 default: STRATA_F16_GU(T_IQ4_XS); break;
             }
 #undef STRATA_F16_GU
@@ -2246,6 +2253,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             case T_Q2_0: STRATA_NW_GU(T_Q2_0); break;
             case T_Q4_K: STRATA_NW_GU(T_Q4_K); break;
             case T_Q5_K: STRATA_NW_GU(T_Q5_K); break;
+            case T_Q8_0: STRATA_NW_GU(T_Q8_0); break;
             default: STRATA_NW_GU(T_IQ4_XS); break;
         }
 #undef STRATA_NW_GU
@@ -2411,6 +2419,7 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
         case T_IQ3_S: STRATA_NH_GU(T_IQ3_S); break;
         case T_Q4_K: STRATA_NH_GU(T_Q4_K); break;
         case T_Q5_K: STRATA_NH_GU(T_Q5_K); break;
+        case T_Q8_0: STRATA_NH_GU(T_Q8_0); break;
         default: STRATA_NH_GU(T_IQ4_XS); break;
     }
 #undef STRATA_NH_GU

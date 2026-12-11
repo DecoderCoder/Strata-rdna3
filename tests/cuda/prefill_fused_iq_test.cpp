@@ -38,7 +38,8 @@ namespace {
 namespace mmq = strata::prefill::mmq;
 namespace fused = strata::prefill::fused;
 
-constexpr int N = 2560, FF = 640, K = 10, GROUP = 16;
+// the compiled geometry's expert widths (Flash-Next: 2560 / 640; q4_lite: 2048 / 512) - the kernels read these
+constexpr int N = strata::prefill::fused::kMoeEmbd, FF = strata::prefill::fused::kMoeFF, K = 10, GROUP = 16;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -77,24 +78,29 @@ struct Geo {
     }
 };
 
-// random blocks with a sane fp16 scale `d` at each block's start (every format here begins with it): scales chosen so
+// random blocks with a sane fp16 scale `d` (every format but Q6_K begins with it; Q6_K keeps it at the block's end)
 // STRATA_PF_F16=1: the covered formats run on F16 weights (moe_f16_kq.cu, native_f16_kernel), not the int8 kernels
 bool f16_on() {
     const char* v = std::getenv("STRATA_PF_F16");
-    return v != nullptr && v[0] == '1';
+    return v != nullptr && (v[0] == '1' || v[0] == '2');   // =2: the FP16 pair kernels (same F16 products)
 }
 
 // that the weights' typical size is that of a 2-3 bit expert (a few hundredths)
 void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt19937& rng) {
     const size_t bs = ggml_type_size(t), nb = (size_t) rows * (size_t) (cols / ggml_blck_size(t));
     std::uniform_int_distribution<int> byte(0, 255);
-    const float lo = t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K ? 0.00004f : t == GGML_TYPE_Q5_1 ? 0.0006f
+    const float lo = t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ? 0.00004f : t == GGML_TYPE_Q5_1 ? 0.0006f
                    : t == GGML_TYPE_Q8_0 ? 0.0001f : t == GGML_TYPE_IQ3_S ? 0.0004f : t == GGML_TYPE_IQ4_XS ? 0.00005f
                    : t == GGML_TYPE_IQ4_NL ? 0.0002f : t == GGML_TYPE_Q2_0 ? 0.004f : 0.0008f;
     std::uniform_real_distribution<float> sc(lo, 6.0f * lo);
     for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
     for (size_t b = 0; b < nb; ++b) {
         const ggml_fp16_t h = ggml_fp32_to_fp16(sc(rng));
+        if (t == GGML_TYPE_Q6_K) {   // {ql[128], qh[64], scales[16] int8, d}: the scale is at the END of the block
+            std::memcpy(m + b * bs + 208, &h, 2);
+            for (int j = 0; j < 16; ++j) m[b * bs + 192 + j] = (uint8_t) (int8_t) (1 + (int) (rng() % 7));
+            continue;
+        }
         std::memcpy(m + b * bs, &h, 2);
         if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q5_1) {   // the minimum's scale, either sign
             const ggml_fp16_t h2 = ggml_fp32_to_fp16(sc(rng) * ((rng() & 1) ? 1.0f : -1.0f) * (t == GGML_TYPE_Q5_1 ? 4.0f : 1.0f));
@@ -173,9 +179,9 @@ Routing sort_rows(const std::vector<int32_t>& ids, int E) {
 struct MmqBufs {
     Dev xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d;
     MmqBufs(const Pair& p, int64_t rows, int E)
-        : xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 1280 * 4), h((size_t) rows * FF * 4),
+        : xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 2 * FF * 4), h((size_t) rows * FF * 4),
           hq(mmq::q8_bytes(rows, FF)), dm((size_t) rows * N * 4), ident((size_t) rows * 4),
-          bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::matrix_bytes(p.gu, 1280, N) + 4096),
+          bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::matrix_bytes(p.gu, 2 * FF, N) + 4096),
           grp_d(GROUP * mmq::matrix_bytes(p.d, N, FF) + 4096) {}
 };
 // `direct`: no gathers - the products read the blobs where they are (they must lie at a fixed stride, every expert
@@ -183,7 +189,7 @@ struct MmqBufs {
 void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const Routing& r, const float* x_dev,
              const int32_t* src_dev, const std::vector<const uint8_t*>& blob, int64_t rows, cudaStream_t s,
              bool direct = false, size_t stride = 0) {
-    const size_t gub = mmq::matrix_bytes(p.gu, 1280, N), db = mmq::matrix_bytes(p.d, N, FF);
+    const size_t gub = mmq::matrix_bytes(p.gu, 2 * FF, N), db = mmq::matrix_bytes(p.d, N, FF);
     const int E = (int) r.cnt.size();
     std::vector<int32_t> order;
     for (int e = 0; e < E; ++e) if (r.cnt[(size_t) e] > 0) order.push_back(e);
@@ -215,12 +221,12 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
         }
         const uint8_t* b0 = blob[(size_t) order[j0]];
         mmq::Product gu;
-        gu.w = direct ? (const void*) b0 : b.grp_gu.p; gu.type = (int) p.gu; gu.w_rows = 1280; gu.w_cols = N;
+        gu.w = direct ? (const void*) b0 : b.grp_gu.p; gu.type = (int) p.gu; gu.w_rows = 2 * FF; gu.w_cols = N;
         gu.expert_bytes = direct ? stride : gub;
         gu.n = ngx; gu.xq = b.xq.p; gu.bounds = b.bounds.as<int32_t>() + j0; gu.ids = b.ident.as<int32_t>();
-        gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 1280;
+        gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 2 * FF;
         ctx.run(gu, s);
-        mmq::swiglu(b.gu.as<float>() + r0 * 1280, b.h.as<float>() + r0 * FF, nr, FF, false, s);
+        mmq::swiglu(b.gu.as<float>() + r0 * 2 * FF, b.h.as<float>() + r0 * FF, nr, FF, false, s);
         mmq::quantize(b.h.as<float>() + r0 * FF, nullptr, b.hq.p, (int) p.d, FF, FF, nr, s);
         mmq::Product dn;
         dn.w = direct ? (const void*) (b0 + geo.down_off) : b.grp_d.p; dn.type = (int) p.d; dn.w_rows = N; dn.w_cols = FF;
@@ -234,9 +240,11 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
 
 // the fused path: quantize, group on the device, then launches over expert ranges `cuts` (e.g. {0, 20, 64})
 struct FusedBufs {
-    Dev xa, ha, dm, scratch, slot, src, ids;
+    Dev xa, ha, xh, hh, dm, scratch, slot, src, ids;
     FusedBufs(int T, int64_t rows, int E)
-        : xa(fused::act_bytes(T, N)), ha(fused::act_bytes(rows, FF)), dm((size_t) rows * N * 4),
+        : xa(fused::act_bytes(T, N)), ha(fused::act_bytes(rows, FF)),
+          xh((size_t) T * N * 2), hh((size_t) rows * FF * 2),   // FP16 activations / H (the f16_on() path)
+          dm((size_t) rows * N * 4),
           scratch(fused::group_bytes(rows, E)), slot((size_t) rows * 4), src((size_t) rows * 4),
           ids((size_t) rows * 4) {}
 };
@@ -244,7 +252,10 @@ void run_fused(const Pair& p, const Geo& geo, FusedBufs& b, const float* x_dev, 
                const std::vector<int>& cuts, const std::vector<const uint8_t*>& blob, cudaStream_t s) {
     const int64_t rows = (int64_t) T * K;
     const fused::NativeGeom ng = geo.native(p);
-    fused::quantize_act_native(x_dev, T, N, b.xa.p, s);
+    // prefill.cpp's dispatch: f16_on() -> FP16 activations and experts_native_f16 (the pair kernels), else int8
+    const bool f16 = fused::f16_on();
+    if (f16) fused::act_f16(x_dev, T, N, b.xh.p, s);
+    else fused::quantize_act_native(x_dev, T, N, b.xa.p, s);
     fused::group(b.ids.as<int32_t>(), rows, K, E, b.scratch.p, b.slot.as<int32_t>(), b.src.as<int32_t>(), s);
     for (size_t c = 0; c + 1 < cuts.size(); ++c) {
         for (int e0 = cuts[c]; e0 < cuts[c + 1]; e0 += fused::kMaxBatch) {
@@ -252,7 +263,10 @@ void run_fused(const Pair& p, const Geo& geo, FusedBufs& b, const float* x_dev, 
             bt.e0 = e0;
             bt.e1 = std::min(cuts[c + 1], e0 + fused::kMaxBatch);
             for (int e = bt.e0; e < bt.e1; ++e) bt.blob[e - bt.e0] = blob[(size_t) e];
-            fused::experts_native(bt, ng, E, rows, b.scratch.p, b.xa.p, b.src.as<int32_t>(), b.ha.p, b.dm.as<float>(), s);
+            if (f16)
+                fused::experts_native_f16(bt, ng, E, rows, b.scratch.p, b.xh.p, b.src.as<int32_t>(), b.hh.p, b.dm.as<float>(), s);
+            else
+                fused::experts_native(bt, ng, E, rows, b.scratch.p, b.xa.p, b.src.as<int32_t>(), b.ha.p, b.dm.as<float>(), s);
         }
     }
 }
@@ -345,6 +359,12 @@ void reference_part(const Pair& p, cudaStream_t s) {
     ck(cudaStreamSynchronize(s), "sync");
     const std::vector<float> y_mmq = mq ? download(mbp->dm, (size_t) rows * N) : std::vector<float>((size_t) rows * N, 0.0f),
                              y_f = download(fb.dm, (size_t) rows * N);
+    for (size_t i = 0; i < (size_t) rows * N; ++i) {
+        if (mq && !std::isfinite(y_mmq[i]))
+            throw std::runtime_error("MMQ output non-finite at row " + std::to_string(i / N) + " col " + std::to_string(i % N));
+        if (!std::isfinite(y_f[i]))
+            throw std::runtime_error("fused output non-finite at row " + std::to_string(i / N) + " col " + std::to_string(i % N));
+    }
     delete mbp;
     const std::vector<int32_t> slot = download_i(fb.slot, (size_t) rows), fsrc = download_i(fb.src, (size_t) rows);
     for (int64_t i = 0; i < rows; ++i)
@@ -375,14 +395,20 @@ void reference_part(const Pair& p, cudaStream_t s) {
                         for (int f = 0; f < FF; ++f) a += (double) wd[f] * h[(size_t) f];
                         ref[(size_t) i * N + o] = (float) a;
                     }
-                    quant32(xr, xq.data(), N);
+                    // the kernels' activation / H rounding: int8 per 32 (experts_native), FP16 (experts_native_f16)
+                    auto round_act = [](const float* src, float* dst, int n) {
+                        if (fused::f16_on()) {
+                            for (int k = 0; k < n; ++k) dst[k] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(src[k]));
+                        } else quant32(src, dst, n);
+                    };
+                    round_act(xr, xq.data(), N);
                     for (int f = 0; f < FF; ++f) {
                         double gt = 0, up = 0;
                         const float *wg = gu.data() + (size_t) f * N, *wu = gu.data() + (size_t) (FF + f) * N;
                         for (int k = 0; k < N; ++k) { gt += (double) wg[k] * xq[(size_t) k]; up += (double) wu[k] * xq[(size_t) k]; }
                         h2[(size_t) f] = (float) (gt / (1.0 + std::exp(-gt)) * up);
                     }
-                    quant32(h2.data(), hq.data(), FF);
+                    round_act(h2.data(), hq.data(), FF);
                     for (int o = 0; o < N; ++o) {
                         double a = 0;
                         const float* wd = dn.data() + (size_t) o * FF;
@@ -648,6 +674,8 @@ int main(int argc, char** argv) {
 #else
         setenv("STRATA_PF_FUSED", "1", 1);
         setenv("STRATA_PF_FUSED_KQ", "1", 1);   // (the HIP build's Q4_K / Q5_K / Q5_1 / Q8_0 pairs)
+        // the pair-kernel geometries (q4_lite): their fused coverage is STRATA_PF_F16=2's; keep an explicit setting
+        if (!strata::core::kFlashNextShape) setenv("STRATA_PF_F16", "2", 0);
 #endif
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
@@ -664,6 +692,9 @@ int main(int argc, char** argv) {
             // (HIP only) UD-Q4_K_XL's: 47 layers Q4_K / Q5_1, 4 Q4_K / Q8_0, and the one Q5_K layer
             {GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, "Q4_K / Q5_1"},         {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, "Q4_K / Q8_0"},
             {GGML_TYPE_Q5_K, GGML_TYPE_Q5_1, "Q5_K / Q5_1"},         {GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, "Q5_K / Q8_0"},
+            // Qwen4's packs on the pair-kernel geometry (q4_lite): UD-Q4_K_M's Q6_K downs and UD-Q8_K_XL's Q8_0 / Q8_0
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, "Q4_K / Q6_K"},         {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K"},
+            {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "Q8_0 / Q8_0"},         {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, "Q8_0 / Q6_K"},
             // the Coder IQ1_M pack's other pairs (appended: the default timing set takes pairs 0, 1, 4, 3 by index)
             {GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, "IQ2_S / IQ4_NL"},   {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0, "IQ3_XXS / Q2_0"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_Q2_0, "IQ3_S / Q2_0"},       {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, "IQ4_XS / IQ4_NL"},
