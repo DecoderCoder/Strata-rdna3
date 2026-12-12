@@ -170,6 +170,12 @@ def main():
         for target in contexts:
             eff = min(target, a.max_ctx - a.max_tokens - 64)   # leave room for the generated tokens
             cold_rows = []; reuse_rows = []; last_prompt = None
+            # warmup: touch the experts so the timed cold-prefill iters run with a warm expert file cache
+            # (cold-prefill = fresh prompt / no prompt-cache reuse; steady-state expert residency)
+            try:
+                run_one(wl, eff, 999999, 8, logpath, reuse=False)
+            except Exception:
+                pass
             for it in range(a.iters):
                 seed = hash((a.config, wl, target, it)) % 100000
                 row, prompt = run_one(wl, eff, seed, a.max_tokens, logpath, reuse=False)

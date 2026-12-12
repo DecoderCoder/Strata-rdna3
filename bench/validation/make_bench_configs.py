@@ -37,8 +37,9 @@ def common_args(c, maxctx, kvres=65536):
               "--max-context",str(maxctx),"--vram-reserve-mib","1024",
               "--conversation-cache-mib","2048","--conversation-cache-slots","2",
               "--conversation-cache-min-tokens","2000","--conversation-cache-min-free-mib","2048",
-              "--prompt-cache-spread","--ple-io","mmap"])
-    # full expert arena (experts in RAM) for fast prefill; fits with services paused (Dify stopped during the suite)
+              "--prompt-cache-spread","--ple-io","direct",
+              "--mmap-experts","--resident-budget-gib","32"])
+    # budget 32G keeps ~32/34G of experts in RAM (fast prefill) and leaves room for the 1M KV host copy
     return a
 
 # ---- baseline (original Strata-rdna3, install build, read-only) : TP2 + DFlash2 ----
@@ -131,8 +132,8 @@ def jordan(name, maxctx):
     setflag(a, "--expert-profile-save", str(ROOT/"data/bench-profiles"/f"{name}.bin"))
     setflag(a, "--conversation-cache-mib", 2048)
     setflag(a, "--conversation-cache-min-free-mib", 2048)
-    delflag(a, "--resident-budget-gib")   # full arena for fast prefill (services paused); Jordan default uses budget 32
-    delflag(a, "--mmap-experts")
+    setflag(a, "--resident-budget-gib", 32)   # Jordan default budget 32 (most experts in RAM)
+    setflag(a, "--ple-io", "direct")
     (CFG/f"{name}.json").write_text(json.dumps(src, indent=1))
 
 (ROOT/"data/bench-profiles").mkdir(parents=True, exist_ok=True)
