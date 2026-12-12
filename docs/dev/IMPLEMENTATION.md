@@ -72,10 +72,16 @@ Validated gfx1100 single-GPU, default env (`logs/bench-bf16-clean3.log`): chat 8
 102/85.6 tok/s), conversation-cache reuse (262,557 tokens reused), expert cache 100% hit, KV ring ~93% VRAM
 hit; **no non-finite logits**. Fused Q8_0 expert parity unchanged.
 
-**BF16 + TP2 (remaining):** the TP weight loader (`tp.cpp`, "format not native") and the verifier's TP Q8_0
-mapped decode GEMV are Q8_0-specific (block geometry, `native_mmvq_weight_bytes`, `q80_mmvq_mapped`, map
-alias); extending them to 16-bit arena slices is the remaining work. The Q8_0 TP2 path (features 1+3) is
-fully validated; BF16 single-GPU does not fall back to layer split.
+**BF16 + TP2 — DONE (commit 7cf960c3).** The TP weight loader accepts F16/BF16 projections (the generic
+copy-slice path uploads the 16-bit row/column slice; `native_mmvq_weight_bytes` gains a 16-bit case; the
+Q8_0 map alias stays Q8_0-only). The verifier's `mm` and `gemv_quantized` read a 16-bit native TP slice with
+the FP32-activation BF16/F16 GEMV; `arena16` (skip the Q8_0 fusions) covers a 16-bit native slice; the
+shared-expert wiring takes the 16-bit path for a TP slice.
+
+Validated gfx1100 TP2 + DFlash2, BF16 trunk (`logs/bench-bf16-tp2.log`, `bench-bf16-tp-long.log`): chat
+151 tok/s; 4K/16K/32K prefill **3673/4565/5111 tok/s**; agent tool-calling 158.6 tok/s; 105,195- and
+262,562-token prompts coherent (decode 118/169.4 tok/s, 262K prefill 5494 tok/s DP-streamed TP), expert
+cache 100% hit, KV ring 100% VRAM hit, DFlash2 drafts accepted; **no non-finite logits**. Q8_0 TP2 unchanged.
 
 ## Feature 1 — full --kv-resident with TP + DFlash2 (512K-1M)
 

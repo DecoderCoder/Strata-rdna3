@@ -49,11 +49,16 @@ DFlash2 are preserved; no new eviction policy.
   tok/s), conversation-cache reuse, expert cache 100% hit, KV ring ~93% VRAM hit; no non-finite logits.
   The long-context NaN was root-caused to the FP16 PF GEMM overflowing on BF16-precise activations and fixed
   (NativeDense sets STRATA_PF_GEMM=0 for BF16 dense; Gemm::bf16_f16x gives FP32 output). Q8 unchanged.
+- **BF16 dense TP2 + DFlash2**: chat 151 tok/s, 4K/16K/32K prefill 3673/4565/5111 tok/s, agent tool-calling
+  158.6 tok/s; 105K and 262K-token prompts coherent (decode 118/169.4 tok/s, 262K prefill 5494 tok/s
+  DP-streamed TP), expert cache 100% hit, KV ring 100% VRAM hit, DFlash2 drafts accepted; no non-finite
+  logits. TP weight loader + verifier/layer GEMVs extended to 16-bit slices; Q8_0 TP2 unchanged.
 
-## Known limitations
+## Notes
 
-- **BF16 + TP2**: the TP weight loader (`tp.cpp`) and the verifier's TP Q8_0 mapped decode GEMV are
-  Q8_0-specific (block geometry, `native_mmvq_weight_bytes`, `q80_mmvq_mapped`, map alias). Extending them to
-  16-bit arena slices (BF16 cases in `native_mmvq_weight_bytes`, BF16 slice upload, native-BF16 GEMV in the
-  verifier `mm` and `gemv_quantized`) is the remaining work. The Q8_0 TP2 path is fully preserved and
-  validated; BF16 single-GPU does not fall back to layer split.
+- BF16 dense on gfx1100 disables the FP16 PF GEMM (NativeDense sets `STRATA_PF_GEMM=0`): BF16-precise
+  activations exceed the FP16 PF GEMM input range at long context. The Q8_0 path keeps the PF GEMM.
+- The BF16 serve configs disable the Q8_0-specific verify fusions and use `STRATA_HC_Q8=1` for the hc/head
+  mixer; the BF16 dense projections themselves are not requantized.
+- 1M context uses `--resident-budget-gib` to bound the RAM expert copy (no mandatory full arena); a full
+  arena needs more free RAM (pause other services).
