@@ -291,6 +291,17 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
+        // Feature 2: a BF16/F16 arena dense trunk needs the Q8_0 hc/head mixer (the pure-BF16 head GR read is not
+        // fused on gfx1100) and the FP16 PF GEMM off (BF16-precise activations overflow its FP16 input range at long
+        // context). Decide before the first hc_q8_env() / PF GEMM read below; the Q8_0 path is unaffected.
+        for (const auto& [name, ref] : table.table_) {
+            if (dense_name(name) && ref.data != nullptr &&
+                (ref.kind == WeightKind::Bf16InF32 || ref.kind == WeightKind::F16InF32)) {
+                setenv("STRATA_HC_Q8", "1", 1);
+                setenv("STRATA_PF_GEMM", "0", 1);
+                break;
+            }
+        }
         std::vector<Pending> pending;
         std::set<std::string> seen;
         int max_in = 0;
