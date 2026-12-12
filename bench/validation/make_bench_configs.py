@@ -35,12 +35,10 @@ def common_args(c, maxctx, kvres=65536):
     a = c["args"]
     a.extend(["--expert-cache","auto","--kv","int8","--kv-resident",str(kvres),
               "--max-context",str(maxctx),"--vram-reserve-mib","1024",
-              "--conversation-cache-mib","4096","--conversation-cache-slots","2",
-              "--conversation-cache-min-tokens","2000","--conversation-cache-min-free-mib","4096",
+              "--conversation-cache-mib","2048","--conversation-cache-slots","2",
+              "--conversation-cache-min-tokens","2000","--conversation-cache-min-free-mib","2048",
               "--prompt-cache-spread","--ple-io","mmap"])
-    if maxctx >= 1048576:
-        # 1M: bound the RAM expert copy (no mandatory full arena) so KV host copy + arena fit alongside services
-        a.extend(["--mmap-experts","--resident-budget-gib","24"])
+    # full expert arena (experts in RAM) for fast prefill; fits with services paused (Dify stopped during the suite)
     return a
 
 # ---- baseline (original Strata-rdna3, install build, read-only) : TP2 + DFlash2 ----
@@ -131,8 +129,10 @@ def jordan(name, maxctx):
     a = src["args"]
     setflag(a, "--max-context", maxctx)
     setflag(a, "--expert-profile-save", str(ROOT/"data/bench-profiles"/f"{name}.bin"))
-    setflag(a, "--conversation-cache-mib", 4096)
-    setflag(a, "--conversation-cache-min-free-mib", 4096)
+    setflag(a, "--conversation-cache-mib", 2048)
+    setflag(a, "--conversation-cache-min-free-mib", 2048)
+    delflag(a, "--resident-budget-gib")   # full arena for fast prefill (services paused); Jordan default uses budget 32
+    delflag(a, "--mmap-experts")
     (CFG/f"{name}.json").write_text(json.dumps(src, indent=1))
 
 (ROOT/"data/bench-profiles").mkdir(parents=True, exist_ok=True)
