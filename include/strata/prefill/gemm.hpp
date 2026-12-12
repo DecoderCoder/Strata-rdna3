@@ -39,6 +39,10 @@ public:
     /// (prefill's xn16 with its f16img writers): that path skips the conversion; any other converts back.
     void bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
               float beta = 0.0f, int64_t ldx = 0, bool x_f16 = false);
+    /// BF16 weight, FP16 activation image (gr_mix_r's hf()): convert X to BF16 in a private scratch and run the BF16
+    /// GEMM with FP32 output. Unlike the f16_io path (FP16 output, overflow past 65504), this cannot overflow at long
+    /// context. Feature 2: the BF16 arena dense projections whose native activation image is FP16.
+    void bf16_f16x(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0);
     /// true when bf16() runs its products through FP16 tensor cores here (Turing, STRATA_BF16_TC): where X may be FP16
     bool bf16_converts_x() const;
 
@@ -81,6 +85,8 @@ private:
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
     bool f16_io_ = false;
+    uint16_t* xf16_ = nullptr;        // bf16_f16x: X converted FP16 -> BF16 (T*K elements)
+    int64_t xf16_elems_ = 0;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
     /// another CUDA device in the process has initialized its context (issue #1650, Turing + Pascal).  A fixed
     /// algorithm (ALGO2) survives that state, but is markedly slower for the wide shapes, so only the shapes that

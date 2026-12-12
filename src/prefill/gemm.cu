@@ -1114,6 +1114,34 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
 
+void Gemm::bf16_f16x(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    if (T <= 0 || N <= 0) return;
+    // X is the FP16 activation image; the BF16 GEMM (FP32 output) wants BF16 X. Convert into a private scratch so the
+    // product never goes through the f16_io FP16-output path (which overflows past 65504 at long context).
+    const int64_t need = T * K;
+    if (need > xf16_elems_) {
+        uint16_t* p = nullptr;
+        if (cudaMalloc(&p, (size_t) need * 2) == cudaSuccess) {
+            if (xf16_) cudaFree(xf16_);
+            xf16_ = p; xf16_elems_ = need;
+        } else {
+            cudaGetLastError();
+        }
+    }
+    const bool prev = f16_io_;
+    if (xf16_ && need <= xf16_elems_) {
+        f16_to_bf16_kernel<<<(unsigned) ((need + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(
+            reinterpret_cast<const __half*>(X), xf16_, need);
+        f16_io_ = false;
+        bf16(xf16_, W, Y, T, N, K, ldy, 0.0f, 0, false);
+    } else {
+        // no room for the X scratch: the FP16-output path (may overflow at long context) rather than nothing
+        f16_io_ = true;
+        bf16(X, W, Y, T, N, K, ldy, 0.0f, 0, true);
+    }
+    f16_io_ = prev;
+}
+
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
     if (T <= 0 || N <= 0) return;
