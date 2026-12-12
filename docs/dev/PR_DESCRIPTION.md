@@ -44,17 +44,16 @@ DFlash2 are preserved; no new eviction policy.
 - **1M ctx (945,102-token prompt), --resident-budget-gib 24**: TP2 + DFlash2, expert cache 100% hit
   (experts not evicted), KV ring 100% VRAM hit, 13.3 GiB bounded RAM expert copy, coherent output.
   Prefill 1202.5 tok/s / decode 46.3 tok/s (bounded budget reads experts from file — RAM/speed tradeoff).
-- **BF16 dense single-GPU**: loads (250 BF16 arena matrices), prefill + DFlash2 verify decode generate on
-  short prompts; Q8 baseline unchanged. **Open bug**: long prompts (31K+ tokens) produce non-finite logits
-  (#879) on the BF16 path; Q8 single-GPU at the same context is clean (52,664-token prompt: prefill
-  6909 tok/s, decode 132.6 tok/s). The BF16 long-context numerical bug is under investigation.
+- **BF16 dense single-GPU**: loads (250 BF16 arena matrices); chat 89 tok/s, 4K/16K/32K prefill
+  2292/2770/2922 tok/s, agent tool-calling 118 tok/s; 105K and 262K-token prompts coherent (decode 102/85.6
+  tok/s), conversation-cache reuse, expert cache 100% hit, KV ring ~93% VRAM hit; no non-finite logits.
+  The long-context NaN was root-caused to the FP16 PF GEMM overflowing on BF16-precise activations and fixed
+  (NativeDense sets STRATA_PF_GEMM=0 for BF16 dense; Gemm::bf16_f16x gives FP32 output). Q8 unchanged.
 
 ## Known limitations
 
-- **BF16 long-context correctness**: BF16 dense generates coherently on short prompts (chat ~94 tok/s) but
-  produces non-finite logits at 4K+ tokens of real text (BF16-specific; Q8 clean at the same context). Two
-  bugs fixed (FP16 activation image misread as BF16; FP16-output GEMM overflow — `Gemm::bf16_f16x` gives
-  FP32 output); a context-dependent NaN in the QSA attention/verify path remains under investigation.
-- **BF16 + TP2**: needs the TP weight loader (`tp.cpp`) and the TP mapped Q8_0 decode GEMV extended to
-  16-bit arena weights; not included. The Q8_0 TP2 path is fully preserved and validated; BF16 single-GPU
-  does not fall back to layer split.
+- **BF16 + TP2**: the TP weight loader (`tp.cpp`) and the verifier's TP Q8_0 mapped decode GEMV are
+  Q8_0-specific (block geometry, `native_mmvq_weight_bytes`, `q80_mmvq_mapped`, map alias). Extending them to
+  16-bit arena slices (BF16 cases in `native_mmvq_weight_bytes`, BF16 slice upload, native-BF16 GEMV in the
+  verifier `mm` and `gemv_quantized`) is the remaining work. The Q8_0 TP2 path is fully preserved and
+  validated; BF16 single-GPU does not fall back to layer split.

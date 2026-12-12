@@ -51,22 +51,31 @@ new branch triggers only for 16-bit arena kinds, `native_data==nullptr`).
 - tools: `qwen4_split_gguf.py --no-experts` (dense-only trunk, ~4.6 GB vs ~39 GB); `iq_pack.py
   --experts-gguf` (expert table from the original shard beside a dense-only trunk).
 
-BF16 serve config (`data/configs/qwen4-bf16-tp.json`) sets `STRATA_HC_Q8=1` and disables the Q8_0-specific
+BF16 serve config (`data/configs/qwen4-bf16-single.json`) sets `STRATA_HC_Q8=1` and disables the Q8_0-specific
 verify fusions (QFUSE/FUSE_CONVAB/SIDE_MIXER/DF_BRANCH/MEGAKERNEL/RDNA_PAIR/LFUSE) — the BF16 window uses
-the plain BF16 GEMV path. Validated gfx1100 single-GPU: BF16 trunk loads (250 BF16 arena matrices),
-prefill + DFlash2 verify decode generate on short prompts; Q8 baseline unchanged.
+the plain BF16 GEMV path. The Q8_0 hc/head mixer serves the hyper-connections; the BF16 dense projections
+themselves are **not** requantized.
 
-**BF16 long-context correctness bug (open):** BF16 single-GPU short prompts generate coherently (chat
-~94 tok/s, 100 tokens). Long prompts (4K+ tokens, real text) produce non-finite logits (#879) in the first
-decode window; Q8 single-GPU at the same context is clean (52,664-token prompt: prefill 6909 tok/s, decode
-132.6 tok/s). Two real bugs were found and fixed along the way: (1) the BF16 prefill fallback passed the
-FP16 activation image (`mixed_h` = `hf(s)`) to the BF16 GEMM as BF16 — fixed with `Gemm::bf16_f16x`
-(converts X FP16->BF16); (2) the `f16_io` GEMM path stores its product as FP16 (overflow past 65504) —
-`bf16_f16x` uses FP32 output. The remaining NaN is context-dependent (real-text activations, not random
-tokens) and is NOT the dense GEMM output format; it appears in the QSA attention/verify path at scale and
-is not yet root-caused. BF16 + TP2 also needs the TP weight loader (`tp.cpp` "format not native") and TP
-mapped Q8_0 decode GEMV extended to 16-bit arena weights. The Q8_0 path (features 1+3) is fully validated;
-BF16 single-GPU does not fall back to layer split.
+**BF16 long-context NaN — FIXED.** Three bugs found and fixed:
+1. The BF16 prefill fallback passed the FP16 activation image (`mixed_h` = `hf(s)`) to the BF16 GEMM as BF16
+   (misread every activation). Fixed: `Gemm::bf16_f16x` converts X FP16->BF16 (`gemm.cu`, `prefill.cpp`).
+2. The `f16_io` GEMM path stores its product as FP16 (overflow past 65504). `bf16_f16x` uses FP32 output.
+3. **Root cause of the long-context NaN:** the prompt's FP16 PF GEMM (`strata_pf_gemm_f16`,
+   `STRATA_PF_GEMM=1` default on gfx1100) reads FP16 activations; BF16-precise activations exceed the FP16
+   range at long context -> non-finite logits. Random-token prompts stayed finite (small activations),
+   masking it. Fix: `NativeDense`, when serving 16-bit arena projections, sets `STRATA_PF_GEMM=0` before the
+   first prompt GEMM reads the switch (`native_dense.cpp`); the prompt GEMMs run FP32-output (WMMA BF16 /
+   hipBLASLt). The Q8_0 path keeps the PF GEMM.
+
+Validated gfx1100 single-GPU, default env (`logs/bench-bf16-clean3.log`): chat 89 tok/s; 4K/16K/32K prefill
+2292/2770/2922 tok/s; agent tool-calling 118 tok/s; 105,195- and 262,562-token prompts coherent (decode
+102/85.6 tok/s), conversation-cache reuse (262,557 tokens reused), expert cache 100% hit, KV ring ~93% VRAM
+hit; **no non-finite logits**. Fused Q8_0 expert parity unchanged.
+
+**BF16 + TP2 (remaining):** the TP weight loader (`tp.cpp`, "format not native") and the verifier's TP Q8_0
+mapped decode GEMV are Q8_0-specific (block geometry, `native_mmvq_weight_bytes`, `q80_mmvq_mapped`, map
+alias); extending them to 16-bit arena slices is the remaining work. The Q8_0 TP2 path (features 1+3) is
+fully validated; BF16 single-GPU does not fall back to layer split.
 
 ## Feature 1 — full --kv-resident with TP + DFlash2 (512K-1M)
 
