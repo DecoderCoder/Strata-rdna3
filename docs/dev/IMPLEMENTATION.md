@@ -51,10 +51,12 @@ new branch triggers only for 16-bit arena kinds, `native_data==nullptr`).
 - tools: `qwen4_split_gguf.py --no-experts` (dense-only trunk, ~4.6 GB vs ~39 GB); `iq_pack.py
   --experts-gguf` (expert table from the original shard beside a dense-only trunk).
 
-BF16 serve config (`data/configs/qwen4-bf16-single.json`) sets `STRATA_HC_Q8=1` and disables the Q8_0-specific
-verify fusions (QFUSE/FUSE_CONVAB/SIDE_MIXER/DF_BRANCH/MEGAKERNEL/RDNA_PAIR/LFUSE) — the BF16 window uses
-the plain BF16 GEMV path. The Q8_0 hc/head mixer serves the hyper-connections; the BF16 dense projections
-themselves are **not** requantized.
+BF16/F16 dense works **out of the box** (single-GPU and TP2, default env): `NativeDense::load` detects a
+16-bit arena trunk and auto-sets `STRATA_HC_Q8=1` (the pure-BF16 head GR read is not fused on gfx1100; the
+Q8_0 hc/head mixer serves it) and `STRATA_PF_GEMM=0`; the `arena16` code guards skip the Q8_0 verify fusions
+(QFUSE/FUSE_CONVAB/SIDE_MIXER/DF_BRANCH/MEGAKERNEL/RDNA_PAIR/LFUSE). The Q8_0 hc/head mixer serves the
+hyper-connections; the BF16 dense projections themselves are **not** requantized. (The `qwen4-bf16-*` serve
+configs also set these explicitly; the `*-auto` configs rely on the code defaults.)
 
 **BF16 long-context NaN — FIXED.** Three bugs found and fixed:
 1. The BF16 prefill fallback passed the FP16 activation image (`mixed_h` = `hf(s)`) to the BF16 GEMM as BF16

@@ -56,9 +56,10 @@ DFlash2 are preserved; no new eviction policy.
 
 ## Notes
 
-- BF16 dense on gfx1100 disables the FP16 PF GEMM (NativeDense sets `STRATA_PF_GEMM=0`): BF16-precise
-  activations exceed the FP16 PF GEMM input range at long context. The Q8_0 path keeps the PF GEMM.
-- The BF16 serve configs disable the Q8_0-specific verify fusions and use `STRATA_HC_Q8=1` for the hc/head
-  mixer; the BF16 dense projections themselves are not requantized.
+- BF16/F16 dense works out of the box (single-GPU and TP2): NativeDense auto-sets `STRATA_HC_Q8=1` (the
+  pure-BF16 head GR read is not fused on gfx1100; the Q8 hc/head mixer serves it) and `STRATA_PF_GEMM=0`
+  (BF16-precise activations exceed the FP16 PF GEMM input range at long context); the `arena16` code guards
+  skip the Q8_0 verify fusions. The Q8_0 path keeps the PF GEMM and is bit-identical. The BF16 dense
+  projections themselves are not requantized.
 - 1M context uses `--resident-budget-gib` to bound the RAM expert copy (no mandatory full arena); a full
   arena needs more free RAM (pause other services).
