@@ -5,8 +5,8 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export LD_LIBRARY_PATH=/opt/rocm/lib
 echo "waiting for perf suites to finish..."
-for i in $(seq 1 4800); do
-  if grep -q "ALL_SUITES_DONE" "$ROOT/logs/run-all.log" 2>/dev/null; then echo "perf done"; break; fi
+for i in $(seq 1 6000); do
+  if grep -q "ALL_RERUN_DONE" "$ROOT/logs/run-rerun.log" 2>/dev/null; then echo "perf done"; break; fi
   sleep 20
 done
 bash "$ROOT/scripts/cleanup_servers.sh" >/dev/null 2>&1

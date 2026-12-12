@@ -168,15 +168,16 @@ def main():
     results = {"config": a.config, "max_ctx": a.max_ctx, "iters": a.iters, "runs": []}
     for wl in workloads:
         for target in contexts:
+            eff = min(target, a.max_ctx - a.max_tokens - 64)   # leave room for the generated tokens
             cold_rows = []; reuse_rows = []; last_prompt = None
             for it in range(a.iters):
                 seed = hash((a.config, wl, target, it)) % 100000
-                row, prompt = run_one(wl, target, seed, a.max_tokens, logpath, reuse=False)
+                row, prompt = run_one(wl, eff, seed, a.max_tokens, logpath, reuse=False)
                 cold_rows.append(row); last_prompt = prompt
                 print(f"  cold {wl} {target} it{it}: prompt_n={row['prompt_n']} prefill={row['prefill_tps']} decode={row['decode_tps']} ttft={row['ttft_s']} spec={row['spec_rate']} nan={row['nan']}", flush=True)
             # cache reuse: re-send the last prompt (conversation cache should reuse it)
             for it in range(a.iters):
-                row, _ = run_one(wl, target, 0, a.max_tokens, logpath, reuse=True, prev_prompt=last_prompt)
+                row, _ = run_one(wl, eff, 0, a.max_tokens, logpath, reuse=True, prev_prompt=last_prompt)
                 reuse_rows.append(row)
                 print(f"  reuse {wl} {target} it{it}: reused={row['reused']} ttft={row['ttft_s']} decode={row['decode_tps']}", flush=True)
             results["runs"].append({"workload": wl, "target": target,
