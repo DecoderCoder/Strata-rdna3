@@ -56,12 +56,17 @@ verify fusions (QFUSE/FUSE_CONVAB/SIDE_MIXER/DF_BRANCH/MEGAKERNEL/RDNA_PAIR/LFUS
 the plain BF16 GEMV path. Validated gfx1100 single-GPU: BF16 trunk loads (250 BF16 arena matrices),
 prefill + DFlash2 verify decode generate on short prompts; Q8 baseline unchanged.
 
-**BF16 long-context correctness bug (open):** at long prompts (31K+ tokens) the BF16 single-GPU serve
-produces non-finite logits (#879) and ends the request; Q8 single-GPU at the same context is clean
-(52,664-token prompt: prefill 6909 tok/s, decode 132.6 tok/s, expert cache 100% hit). So the BF16 dense
-path has a long-context numerical bug (short prompts generate, long prompts NaN) — under investigation,
-NOT production-complete. BF16 + TP2 also needs the TP weight loader (`tp.cpp` "format not native") and TP
-mapped Q8_0 decode GEMV extended to 16-bit arena weights. The Q8_0 path (features 1+3) is fully validated.
+**BF16 long-context correctness bug (open):** BF16 single-GPU short prompts generate coherently (chat
+~94 tok/s, 100 tokens). Long prompts (4K+ tokens, real text) produce non-finite logits (#879) in the first
+decode window; Q8 single-GPU at the same context is clean (52,664-token prompt: prefill 6909 tok/s, decode
+132.6 tok/s). Two real bugs were found and fixed along the way: (1) the BF16 prefill fallback passed the
+FP16 activation image (`mixed_h` = `hf(s)`) to the BF16 GEMM as BF16 — fixed with `Gemm::bf16_f16x`
+(converts X FP16->BF16); (2) the `f16_io` GEMM path stores its product as FP16 (overflow past 65504) —
+`bf16_f16x` uses FP32 output. The remaining NaN is context-dependent (real-text activations, not random
+tokens) and is NOT the dense GEMM output format; it appears in the QSA attention/verify path at scale and
+is not yet root-caused. BF16 + TP2 also needs the TP weight loader (`tp.cpp` "format not native") and TP
+mapped Q8_0 decode GEMV extended to 16-bit arena weights. The Q8_0 path (features 1+3) is fully validated;
+BF16 single-GPU does not fall back to layer split.
 
 ## Feature 1 — full --kv-resident with TP + DFlash2 (512K-1M)
 

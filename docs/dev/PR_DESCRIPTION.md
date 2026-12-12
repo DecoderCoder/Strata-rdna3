@@ -51,8 +51,10 @@ DFlash2 are preserved; no new eviction policy.
 
 ## Known limitations
 
-- **BF16 long-context correctness**: BF16 dense generates on short prompts but produces non-finite logits
-  at 31K+ tokens (BF16-specific; Q8 is clean). Not production-complete yet.
+- **BF16 long-context correctness**: BF16 dense generates coherently on short prompts (chat ~94 tok/s) but
+  produces non-finite logits at 4K+ tokens of real text (BF16-specific; Q8 clean at the same context). Two
+  bugs fixed (FP16 activation image misread as BF16; FP16-output GEMM overflow — `Gemm::bf16_f16x` gives
+  FP32 output); a context-dependent NaN in the QSA attention/verify path remains under investigation.
 - **BF16 + TP2**: needs the TP weight loader (`tp.cpp`) and the TP mapped Q8_0 decode GEMV extended to
   16-bit arena weights; not included. The Q8_0 TP2 path is fully preserved and validated; BF16 single-GPU
   does not fall back to layer split.
