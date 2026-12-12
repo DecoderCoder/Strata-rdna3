@@ -595,6 +595,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     ++arena16;
             if (arena16 == 0) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
             std::fprintf(stderr, "native dense: BF16/F16 arena projections (%zu matrices); no Q8_0 native copy\n", arena16);
+            // The BF16-precise activations can exceed the FP16 PF GEMM's input range at long context; disable it so the
+            // prompt's GEMMs run FP32-output (hipBLASLt / WMMA). The Q8_0 path keeps the PF GEMM. Set before the first
+            // prompt GEMM reads the switch (the prefill warmup runs after this load).
+            setenv("STRATA_PF_GEMM", "0", 1);
+            std::fprintf(stderr, "native dense: BF16 arena - the FP16 PF GEMM is off (STRATA_PF_GEMM=0); FP32-output GEMMs\n");
             bytes_ = total + hc_q8_bytes;
             allocated_ = allocated;
             if (hc_q8_env())

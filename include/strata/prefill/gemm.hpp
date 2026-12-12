@@ -129,6 +129,4 @@ void gemm_set_dense_f32(int mode);
 /// set_act_f16).  Cached per device (a layer split can mix cards).  STRATA_HIP_PROMPT_F16=0/1 overrides.
 bool prompt_f16();
 
-
-
 }  // namespace strata::prefill

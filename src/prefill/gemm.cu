@@ -1133,6 +1133,8 @@ void Gemm::bf16_f16x(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, 
         f16_to_bf16_kernel<<<(unsigned) ((need + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(
             reinterpret_cast<const __half*>(X), xf16_, need);
         f16_io_ = false;
+        // BF16 GEMM, FP32 output. The FP16 PF GEMM is off for BF16 dense (NativeDense sets STRATA_PF_GEMM=0); the WMMA
+        // BF16 kernel and hipBLASLt both serve here with FP32 output (no FP16-output overflow).
         bf16(xf16_, W, Y, T, N, K, ldy, 0.0f, 0, false);
     } else {
         // no room for the X scratch: the FP16-output path (may overflow at long context) rather than nothing
