@@ -90,8 +90,14 @@ NATIVE_PLE_KEY = {"Q2_0", "Q8_0", "IQ3_XXS", "IQ4_XS"}
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 
 
+_DENSE_F16 = False   # --dense-f16: write the BF16-form dense projections as F16 (index kind 5) for FP16 validation
+
+
 def form_of(name: str):
-    return FORM.get(re.sub(r"^blk\.\d+\.", "", name))
+    f = FORM.get(re.sub(r"^blk\.\d+\.", "", name))
+    if _DENSE_F16 and f == "BF16":
+        return "F16"
+    return f
 
 
 def needs_bf16(name: str, type_name: str) -> bool:
@@ -610,7 +616,13 @@ def main() -> int:
                     help="read the expert table from this GGUF instead of --gguf: a dense-only trunk "
                          "(qwen4_split_gguf.py --no-experts) packed beside the experts' original shard, which the "
                          "engine resolves by name beside the --native shard")
+    ap.add_argument("--dense-f16", action="store_true",
+                    help="write the BF16-form dense projections as F16 (index kind 5) for FP16 validation; implies --compat-bf16")
     a = ap.parse_args()
+    global _DENSE_F16
+    _DENSE_F16 = a.dense_f16
+    if a.dense_f16:
+        a.compat_bf16 = True
     if a.compat_bf16 and a.base:
         ap.error("--compat-bf16 cannot reuse --base dense weights")
     # HF snapshot files are symlinks to hash-named blobs. Keep the shard filename for discovery: .absolute(), not

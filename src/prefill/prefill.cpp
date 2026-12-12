@@ -3527,6 +3527,11 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
             gm.bf16_f16x(X, (const uint16_t*) w->data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
             return true;
         }
+        // Feature 2: F16 arena dense projection -> the FP16 GEMM (X is the FP16 activation image, W is F16), FP32 out.
+        if (w->kind == core::WeightKind::F16InF32 && w->data) {
+            gm.f16(X, (const uint16_t*) w->data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
+            return true;
+        }
         err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false;
     }
     const bool ct = g_cold.begin();
@@ -3545,6 +3550,13 @@ bool native_rows(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
             if (T <= 0) return true;
             const uint16_t* wb = (const uint16_t*) w->data + (size_t) r0 * w->ne0;
             gm.bf16_f16x(X, wb, Y + r0, T, nr, w->ne0, ldy);   // FP16 X image -> BF16 GEMM, FP32 output
+            return true;
+        }
+        if (w->kind == core::WeightKind::F16InF32 && w->data) {
+            if (r0 + nr > w->ne1) { err = "prefill TP: " + name + ": no row slice"; return false; }
+            if (T <= 0) return true;
+            const uint16_t* wb = (const uint16_t*) w->data + (size_t) r0 * w->ne0;
+            gm.f16(X, wb, Y + r0, T, nr, w->ne0, ldy);   // FP16 X image, F16 weight, FP32 output
             return true;
         }
         err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false;
