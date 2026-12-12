@@ -178,6 +178,13 @@ bool gemv_quantized(const WeightRef& w, const Planes& p, const strata::kernels::
         return true;
     }
     if (w.native_data) {
+        // Feature 2: a TP 16-bit native slice (BF16/F16) -> the FP32-activation BF16/F16 GEMV (no q8_1 scratch).
+        if (w.native_type == 30 || w.native_type == 1) {
+            if (!x_f32 || !stream) { err = name + ": 16-bit native projection requires the FP32 activation"; return false; }
+            if (w.native_type == 30) bf16_gemv_fp32_mmvf(x_f32, (const uint16_t*) w.native_data, y, n_in, n_out, stream);
+            else f16_gemv_fp32_mmvf(x_f32, (const uint16_t*) w.native_data, y, n_in, n_out, stream);
+            return true;
+        }
         if (!x_f32 || !w.native_q8_1 || !stream || n_in != w.ne0 || n_out != w.ne1) {
             err = name + ": native projection requires matching FP32 input and session scratch";
             return false;

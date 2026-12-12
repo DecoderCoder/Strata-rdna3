@@ -3196,6 +3196,7 @@ bool native_mmvq_supported(int ggml_type) noexcept {
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     int block_elems, block_bytes;
     switch (ggml_type) {
+    case 1: case 30: block_elems = 1; block_bytes = 2; break;   // F16 / BF16: one 2-byte element a "block" (TP slices)
     case 2: block_elems = 32; block_bytes = 18; break;
     case 6: block_elems = 32; block_bytes = 22; break;
     case 7: block_elems = 32; block_bytes = 24; break;

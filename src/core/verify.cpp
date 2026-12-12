@@ -1737,8 +1737,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Feature 2: BF16/F16 arena dense projections take the plain sequential window with the FP32-activation BF16
         // GEMV; the Q8_0 fused paths (QFUSE, megakernel, RDNA pair, side mixer, conv-ab fusion, LFUSE) are skipped.
         const WeightRef* probe_w = v.get(is_qsa_layer(g, l) ? "attn_q.weight" : "attn_qkv.weight");
-        const bool arena16 = probe_w && !probe_w->native_data && probe_w->data &&
-                             (probe_w->kind == strata::core::WeightKind::Bf16InF32 || probe_w->kind == strata::core::WeightKind::F16InF32);
+        const bool arena16 = probe_w &&
+                             ((probe_w->native_data && (probe_w->native_type == 1 || probe_w->native_type == 30)) ||   // TP 16-bit slice
+                              (!probe_w->native_data && probe_w->data &&
+                               (probe_w->kind == strata::core::WeightKind::Bf16InF32 || probe_w->kind == strata::core::WeightKind::F16InF32)));
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_) && !arena16;   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
         // --draft-tap block-input (upstream bd90b8c52): the tensor this layer's attention reads, after the hyper-connection mix and per-stream
         // norm (gr_read above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's
@@ -1789,6 +1791,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else
                     for (int t = 0; t < n; ++t)
                         f16_gemv_fp32_mmvf(mm_x + (size_t) t * mm_ld, (const uint16_t*) w->data, out + (size_t) t * n_out,
+                                           n_in, n_out, cs);
+                return;
+            }
+            // Feature 2: a TP 16-bit native slice (BF16/F16) -> the FP32-activation BF16/F16 multi-row GEMV.
+            if (w->native_data && (w->native_type == 30 || w->native_type == 1)) {
+                if (w->native_type == 30)
+                    bf16_gemv_fp32_mmvf_multi(mm_x, mm_ld, (const uint16_t*) w->native_data, out, n_out, n_in, n_out, n, cs);
+                else
+                    for (int t = 0; t < n; ++t)
+                        f16_gemv_fp32_mmvf(mm_x + (size_t) t * mm_ld, (const uint16_t*) w->native_data, out + (size_t) t * n_out,
                                            n_in, n_out, cs);
                 return;
             }
@@ -2574,13 +2586,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
-            // Feature 2: BF16/F16 arena shared-expert projections -> the 16-bit FP32-activation path in shared_expert.
-            if (!wsg->native_data && !wsu->native_data && !wsd->native_data && wsg->data && wsu->data && wsd->data &&
-                (wsg->kind == strata::core::WeightKind::Bf16InF32 || wsg->kind == strata::core::WeightKind::F16InF32) &&
-                (wsu->kind == strata::core::WeightKind::Bf16InF32 || wsu->kind == strata::core::WeightKind::F16InF32) &&
-                (wsd->kind == strata::core::WeightKind::Bf16InF32 || wsd->kind == strata::core::WeightKind::F16InF32)) {
-                nsw.gate_16bit = (const uint16_t*) wsg->data; nsw.up_16bit = (const uint16_t*) wsu->data;
-                nsw.down_16bit = (const uint16_t*) wsd->data; nsw.is_f16 = wsg->kind == strata::core::WeightKind::F16InF32;
+            // Feature 2: BF16/F16 shared-expert projections (arena weight or TP 16-bit native slice) -> the 16-bit
+            // FP32-activation path in shared_expert.
+            auto sh_is16 = [](const WeightRef* w) {
+                return (w->native_data && (w->native_type == 1 || w->native_type == 30)) ||
+                       (!w->native_data && w->data &&
+                        (w->kind == strata::core::WeightKind::Bf16InF32 || w->kind == strata::core::WeightKind::F16InF32));
+            };
+            auto sh_ptr16 = [](const WeightRef* w) -> const uint16_t* {
+                return (const uint16_t*) (w->native_data ? w->native_data : w->data);
+            };
+            if (sh_is16(wsg) && sh_is16(wsu) && sh_is16(wsd)) {
+                nsw.gate_16bit = sh_ptr16(wsg); nsw.up_16bit = sh_ptr16(wsu); nsw.down_16bit = sh_ptr16(wsd);
+                nsw.is_f16 = wsg->native_data ? wsg->native_type == 1 : wsg->kind == strata::core::WeightKind::F16InF32;
             }
             nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
@@ -2786,13 +2804,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
-            // Feature 2: BF16/F16 arena shared-expert projections -> the 16-bit FP32-activation path in shared_expert.
-            if (!wsg->native_data && !wsu->native_data && !wsd->native_data && wsg->data && wsu->data && wsd->data &&
-                (wsg->kind == strata::core::WeightKind::Bf16InF32 || wsg->kind == strata::core::WeightKind::F16InF32) &&
-                (wsu->kind == strata::core::WeightKind::Bf16InF32 || wsu->kind == strata::core::WeightKind::F16InF32) &&
-                (wsd->kind == strata::core::WeightKind::Bf16InF32 || wsd->kind == strata::core::WeightKind::F16InF32)) {
-                nsw.gate_16bit = (const uint16_t*) wsg->data; nsw.up_16bit = (const uint16_t*) wsu->data;
-                nsw.down_16bit = (const uint16_t*) wsd->data; nsw.is_f16 = wsg->kind == strata::core::WeightKind::F16InF32;
+            // Feature 2: BF16/F16 shared-expert projections (arena weight or TP 16-bit native slice) -> the 16-bit
+            // FP32-activation path in shared_expert.
+            auto sh_is16 = [](const WeightRef* w) {
+                return (w->native_data && (w->native_type == 1 || w->native_type == 30)) ||
+                       (!w->native_data && w->data &&
+                        (w->kind == strata::core::WeightKind::Bf16InF32 || w->kind == strata::core::WeightKind::F16InF32));
+            };
+            auto sh_ptr16 = [](const WeightRef* w) -> const uint16_t* {
+                return (const uint16_t*) (w->native_data ? w->native_data : w->data);
+            };
+            if (sh_is16(wsg) && sh_is16(wsu) && sh_is16(wsd)) {
+                nsw.gate_16bit = sh_ptr16(wsg); nsw.up_16bit = sh_ptr16(wsu); nsw.down_16bit = sh_ptr16(wsd);
+                nsw.is_f16 = wsg->native_data ? wsg->native_type == 1 : wsg->kind == strata::core::WeightKind::F16InF32;
             }
             nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the

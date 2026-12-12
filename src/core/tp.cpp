@@ -360,7 +360,10 @@ bool TpWeights::build(const WeightTable& full, const ModelGeometry& g, int rank,
                     if (!mine || (it0 != table_.table_.end() && it0->second.native_data != nullptr)) continue;
                     kind = 5;
                 }
-                if (!strata::kernels::native_mmvq_supported(t.type)) { err = "tp: " + t.name + ": format not native"; return false; }
+                // Feature 2: BF16/F16 arena projections take a 16-bit slice (the copy path below; the Q8_0 map alias
+                // is Q8_0-only). The verifier's mm / gemv_quantized read a 16-bit native slice with the BF16 GEMV.
+                const bool native16 = t.type == 1 || t.type == 30;
+                if (!native16 && !strata::kernels::native_mmvq_supported(t.type)) { err = "tp: " + t.name + ": format not native"; return false; }
                 if (!done.insert(t.name).second) { err = "tp: duplicate tensor " + t.name; return false; }
                 auto it = table_.table_.find(t.name);
                 if (it == table_.table_.end()) { err = "tp: " + t.name + " is not in the table"; return false; }
