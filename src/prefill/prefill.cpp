@@ -3520,9 +3520,17 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
     if (!w->native_data) {
-        // Feature 2: BF16 arena dense projection -> the BF16 GEMM (the Q8_0 native flow below is unchanged).
-        if (w->kind == core::WeightKind::Bf16InF32 && w->data)
-            return bf16_proj(gm, w, X, Y, T, name, err, ldy, nullptr, ldx, nullptr, false);
+        // Feature 2: BF16 arena dense projection -> the BF16-weight GEMM (the Q8_0 native flow below is unchanged).
+        // X is the FP16 activation image (mixed_h / y_h / attn_h, gr_mix_r's hf()), so run the GEMM in f16_io mode:
+        // the BF16 weight is converted to FP16 and multiplied by the FP16 X. x_f16=true skips bf16_proj's BF16-X WMMA
+        // path. (The BF16 image mixed_bf feeds the indexer/router bf16_proj calls directly, outside native_proj.)
+        if (w->kind == core::WeightKind::Bf16InF32 && w->data) {
+            const bool prev_f16io = gm.f16_io();
+            gm.set_f16_io(true);
+            const bool ok = bf16_proj(gm, w, X, Y, T, name, err, ldy, nullptr, ldx, nullptr, true);
+            gm.set_f16_io(prev_f16io);
+            return ok;
+        }
         err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false;
     }
     const bool ct = g_cold.begin();
@@ -3540,7 +3548,10 @@ bool native_rows(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
             if (r0 + nr > w->ne1) { err = "prefill TP: " + name + ": no row slice"; return false; }
             if (T <= 0) return true;
             const uint16_t* wb = (const uint16_t*) w->data + (size_t) r0 * w->ne0;
-            gm.bf16(X, wb, Y + r0, T, nr, w->ne0, ldy, 0.0f, 0);
+            const bool prev_f16io = gm.f16_io();
+            gm.set_f16_io(true);   // X is the FP16 activation image; BF16 weight converted to FP16
+            gm.bf16(X, wb, Y + r0, T, nr, w->ne0, ldy, 0.0f, 0, true);
+            gm.set_f16_io(prev_f16io);
             return true;
         }
         err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false;
