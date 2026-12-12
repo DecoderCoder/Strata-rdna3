@@ -164,6 +164,16 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
     for (auto& th : pool) th.join();
     return out;
 }
+// Feature 2: the GDN/QSA dense projection names (the eligible() suffix set), shared with the arena-16bit
+// fallback in load(): a BF16/F16 pack serves these from the arena, not from a native Q8_0 copy.
+bool dense_name(const std::string& name) {
+    if (name.rfind("blk.", 0) != 0) return false;
+    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+        ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
+        ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};
+    for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
+    return false;
+}
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
@@ -171,11 +181,7 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     // fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
-    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
-        ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
-        ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};
-    for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
-    return false;
+    return dense_name(name);
 }
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
@@ -578,7 +584,24 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        if (pending.empty()) {
+            // Feature 2: a BF16/F16 pack keeps the dense projections in the arena (kind Bf16InF32/F16InF32); the
+            // decode/prefill GEMVs read them there, so there is no Q8_0 native copy to upload. Succeed with zero
+            // native tensors when the canonical table holds the eligible dense matrices as 16-bit arena weights.
+            size_t arena16 = 0;
+            for (const auto& [name, ref] : table.table_)
+                if (dense_name(name) && !outside(name) && in_range(name) && ref.data != nullptr &&
+                    (ref.kind == WeightKind::Bf16InF32 || ref.kind == WeightKind::F16InF32))
+                    ++arena16;
+            if (arena16 == 0) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+            std::fprintf(stderr, "native dense: BF16/F16 arena projections (%zu matrices); no Q8_0 native copy\n", arena16);
+            bytes_ = total + hc_q8_bytes;
+            allocated_ = allocated;
+            if (hc_q8_env())
+                std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
+                             (double) hc_q8_bytes / 1073741824.0);
+            return true;
+        }
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);

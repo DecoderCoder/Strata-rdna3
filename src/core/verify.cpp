@@ -607,6 +607,10 @@ const WeightRef* need(const LayerView& v, const char* suffix, std::string& err) 
 bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
     if (w == nullptr) return false;
     if (w->native_data == nullptr) {
+        // Feature 2: a BF16/F16 arena projection is read by the window's 16-bit FP32-activation GEMV (mm), not a
+        // native Q8_0 copy. The Q8_0 fused paths are skipped for it (arena16); the plain sequential path serves it.
+        if (w->data != nullptr && (w->kind == strata::core::WeightKind::Bf16InF32 || w->kind == strata::core::WeightKind::F16InF32))
+            return true;
         err = "verify: " + name + " is not served natively (run with --native)";
         return false;
     }
@@ -1730,7 +1734,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0 && ((prof_sel >> 27) & 1)) ? prof_ : nullptr,
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
-        const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
+        // Feature 2: BF16/F16 arena dense projections take the plain sequential window with the FP32-activation BF16
+        // GEMV; the Q8_0 fused paths (QFUSE, megakernel, RDNA pair, side mixer, conv-ab fusion, LFUSE) are skipped.
+        const WeightRef* probe_w = v.get(is_qsa_layer(g, l) ? "attn_q.weight" : "attn_qkv.weight");
+        const bool arena16 = probe_w && !probe_w->native_data && probe_w->data &&
+                             (probe_w->kind == strata::core::WeightKind::Bf16InF32 || probe_w->kind == strata::core::WeightKind::F16InF32);
+        const bool q8_attn = gr_read_group(0, pending, inj2_, inj_) && !arena16;   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
         // --draft-tap block-input (upstream bd90b8c52): the tensor this layer's attention reads, after the hyper-connection mix and per-stream
         // norm (gr_read above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's
         // completed output after its FFN half instead (df2_tap_gr); each style writes the layer's own tap slot only.
@@ -1752,10 +1761,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
         bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
+        const float* mm_x = xm;   // the FP32 source of the current projection input (quant_in tracks it); BF16 mm reads it
+        int mm_ld = (int) N;
         // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
         // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
         // forces it off / on
         auto quant_in = [&](const float* x, int n_in) {
+            mm_x = x; mm_ld = n_in;   // Feature 2: remember the FP32 source for the 16-bit arena GEMV
 #if !defined(STRATA_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
             const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
@@ -1769,6 +1781,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
+            // Feature 2: a 16-bit arena projection (no native Q8_0 copy) -> the FP32-activation BF16/F16 multi-row GEMV.
+            if (!w->native_data && w->data &&
+                (w->kind == strata::core::WeightKind::Bf16InF32 || w->kind == strata::core::WeightKind::F16InF32)) {
+                if (w->kind == strata::core::WeightKind::Bf16InF32)
+                    bf16_gemv_fp32_mmvf_multi(mm_x, mm_ld, (const uint16_t*) w->data, out, n_out, n_in, n_out, n, cs);
+                else
+                    for (int t = 0; t < n; ++t)
+                        f16_gemv_fp32_mmvf(mm_x + (size_t) t * mm_ld, (const uint16_t*) w->data, out + (size_t) t * n_out,
+                                           n_in, n_out, cs);
+                return;
+            }
             if (w->map_pitch > 0) {   // [claude] a TP alias with a map (STRATA_TP_ALIAS_MAP): the mapped Q8_0 GEMV
                 strata::kernels::q80_mmvq_mapped(w->native_data, mkmat_of(w), xq_, out, n_in, n_out, n, cs);
                 return;
@@ -1852,15 +1875,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // [claude] a mapped TP alias: only mm() reads it (no side projection, branch or RDNA pair)
                     const bool mapped = wqkv->map_pitch > 0 || wg->map_pitch > 0 || wout->map_pitch > 0;
                     if (mapped && (side_proj || br)) { err = "verify: a mapped TP projection on a side branch (STRATA_TP_ALIAS_MAP=0)"; return false; }
-                    if (sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
+                    if (sidem && !arena16) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
                         if (!branch(mfork_, cs, side_, "fork")) return false;
                         gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                      (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                      (int) HV, n, side_);
                         if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                     }
-                    if (!q8_attn) quant_in(xm, (int) N);
-                    if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+                    if (!q8_attn || arena16) quant_in(xm, (int) N);
+                    if (side_proj && !arena16) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
                         // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                         // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
                         // conv / recurrence that wait for it start sooner (z is read only after the recurrence)
@@ -1876,7 +1899,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
                         if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
                     }
-                    if (br) {   // STRATA_DF_BRANCH: a/b and z beside q/k/v and the conv; all of them read only this layer's input
+                    if (br && !arena16) {   // STRATA_DF_BRANCH: a/b and z beside q/k/v and the conv; all of them read only this layer's input
                         fork(0);
                         gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                      (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
@@ -1885,13 +1908,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                     df_side_[1]);
                     }
-                    const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem;   // the side mixer computes the gates on its branch
+                    const bool fuse_ab = fuse_convab_on() && !arena16 && (!br || arena16) && !batch_rec_ && !prof_on_ && (!sidem || arena16);   // the side mixer computes the gates on its branch
                     // STRATA_RDNA_PAIR: q/k/v and z (the same input) in one launch when they share an RDNA format and mm()
                     // would take native_mmvq for both (bitwise the two calls)
                     auto il_path = [&](const WeightRef* w, int n_out) {
                         return g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out);
                     };
-                    const bool z_paired = !mapped && !br && !side_proj && wqkv->native_type == wg->native_type && !il_path(wqkv, (int) C) &&
+                    const bool z_paired = !arena16 && !mapped && !br && !side_proj && wqkv->native_type == wg->native_type && !il_path(wqkv, (int) C) &&
                         !il_path(wg, (int) ZV) &&
                         strata::kernels::rdna_mmvq_pair(wqkv->native_type, wqkv->native_data, wg->native_data, xq_,
                                                         qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, (int) N, (int) C,
@@ -1903,7 +1926,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                               z_ + (size_t) tb * ZV, (int) N, (int) C, (int) ZV, n, cs))
 #endif
                         ;
-                    if (!side_proj && !z_paired) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                    if ((!side_proj || arena16) && !z_paired) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                     stamp(l, 2, grp);
                     if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                         for (int t = tb; t < te;) {
@@ -1927,22 +1950,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
                                       self_commit);
                     stamp(l, 3, grp);
-                    if (br) {   // gate, beta and z, before the recurrence reads them
+                    if (br && !arena16) {   // gate, beta and z, before the recurrence reads them
                         join(0);
                         join(1);
                     } else {
-                    if (!fuse_ab && !sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
+                    if (!fuse_ab && (!sidem || arena16))   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                                  n, cs);
                     stamp(l, 4, grp);
-                    if (!side_proj && !z_paired) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                    if ((!side_proj || arena16) && !z_paired) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                     stamp(l, 5, grp);
-                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    if (side_proj && !arena16 && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the gate projection's branch could not join";
                         return false;
                     }
-                    if (sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                    if (sidem && !arena16 && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
                         err = "verify: the GDN gates' branch could not join";
                         return false;
                     }
@@ -1979,11 +2002,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                     } else
                     gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                        (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                                        (int) HV, te, self_commit ? one_ : nullptr, cs, tb, (g_qfuse() && !arena16) ? (void*) xq_ : nullptr);
                     stamp(l, 6, grp);
                     // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                     // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                    if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                    if (!g_qfuse() || batch_rec_ || arena16) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                     else il_ready = false;
 #if __has_include("strata/core/geometry_selected.hpp")
                     if (xfuse_on && wout->map_pitch > 0) {   // [claude] q4tp2: the all-reduce fused into the mapped GEMV
@@ -2043,10 +2066,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return e == nullptr || std::atoi(e) != 0;
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
-                if (!q8_attn) quant_in(xm, (int) N);
+                if (!q8_attn || arena16) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
-                const bool qbr = br && qb;
+                const bool qbr = br && qb && !arena16;
                 if (qbr) {
                     fork(0);
                     native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -2125,7 +2148,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
                 // split with norm and RoPE, the rotation
-                const bool q_il = side_proj && g_mmvq_il() &&
+                const bool q_il = side_proj && !arena16 && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
                     if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
@@ -2162,7 +2185,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     return true;
                 };
-                if (sidem) {
+                if (sidem && !arena16) {
                     if (!branch(mfork_, cs, side_, "fork")) return false;
                     idx_key(side_);
                     idx_snap(side_);
@@ -2171,7 +2194,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     idx_select(side_);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
                 }
-                if (side_proj) {   // the queries beside the keys and values (fork b063c13)
+                if (side_proj && !arena16) {   // the queries beside the keys and values (fork b063c13)
                     if (q_il && !il_ready && n >= 2) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                         il_ready = true;
@@ -2414,7 +2437,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: the indexer's branch could not join";
                     return false;
                 }
-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (side_proj && !arena16 && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the queries' branch could not join";
                     return false;
                 }
@@ -2451,7 +2474,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
 #if __has_include("strata/core/geometry_selected.hpp")
                 // [claude] q4fuse: the gate and the out projection's quantization in one launch (bitwise the two)
-                const bool q4gq = (qb || (n == 1 && native_qsa_enabled())) &&
+                const bool q4gq = (qb || (n == 1 && native_qsa_enabled())) && !arena16 &&
                                   strata::kernels::q4_gate_quantize_q8_1(nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr);
                 if (q4gq) {
                     if (!gq_merged)   // [claude] q4dec4: else the merge did it
@@ -2472,7 +2495,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 14, grp);
 #if __has_include("strata/core/geometry_selected.hpp")
-                if (!q4gq)
+                if (!q4gq || arena16)
 #endif
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
 #if __has_include("strata/core/geometry_selected.hpp")
@@ -2551,6 +2574,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+            // Feature 2: BF16/F16 arena shared-expert projections -> the 16-bit FP32-activation path in shared_expert.
+            if (!wsg->native_data && !wsu->native_data && !wsd->native_data && wsg->data && wsu->data && wsd->data &&
+                (wsg->kind == strata::core::WeightKind::Bf16InF32 || wsg->kind == strata::core::WeightKind::F16InF32) &&
+                (wsu->kind == strata::core::WeightKind::Bf16InF32 || wsu->kind == strata::core::WeightKind::F16InF32) &&
+                (wsd->kind == strata::core::WeightKind::Bf16InF32 || wsd->kind == strata::core::WeightKind::F16InF32)) {
+                nsw.gate_16bit = (const uint16_t*) wsg->data; nsw.up_16bit = (const uint16_t*) wsu->data;
+                nsw.down_16bit = (const uint16_t*) wsd->data; nsw.is_f16 = wsg->kind == strata::core::WeightKind::F16InF32;
+            }
             nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
@@ -2565,7 +2596,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, tp_ && tp_shexp_split() ? g.n_ff / 2 : g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
+                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() && !arena16 ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
@@ -2755,6 +2786,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+            // Feature 2: BF16/F16 arena shared-expert projections -> the 16-bit FP32-activation path in shared_expert.
+            if (!wsg->native_data && !wsu->native_data && !wsd->native_data && wsg->data && wsu->data && wsd->data &&
+                (wsg->kind == strata::core::WeightKind::Bf16InF32 || wsg->kind == strata::core::WeightKind::F16InF32) &&
+                (wsu->kind == strata::core::WeightKind::Bf16InF32 || wsu->kind == strata::core::WeightKind::F16InF32) &&
+                (wsd->kind == strata::core::WeightKind::Bf16InF32 || wsd->kind == strata::core::WeightKind::F16InF32)) {
+                nsw.gate_16bit = (const uint16_t*) wsg->data; nsw.up_16bit = (const uint16_t*) wsu->data;
+                nsw.down_16bit = (const uint16_t*) wsd->data; nsw.is_f16 = wsg->kind == strata::core::WeightKind::F16InF32;
+            }
             nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
@@ -2769,7 +2808,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, tp_ && tp_shexp_split() ? g.n_ff / 2 : g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
+                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() && !arena16 ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
@@ -3100,6 +3139,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
+        // Feature 2: BF16/F16 arena output_hc projections. The fused multi-token head GR read (fuse_head_gr /
+        // head_mix_multi) is a Q8_0-oriented path; the pure-BF16 head takes the per-token lm_head_mix below.
+        const bool head_arena16 = !hd->native_data && hd->data &&
+                                  (hd->kind == strata::core::WeightKind::Bf16InF32 || hd->kind == strata::core::WeightKind::F16InF32);
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
         // (no pending write, no inject)
         const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
@@ -3116,7 +3159,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         }
-        else if (fuse_head_gr) {
+        else if (fuse_head_gr && !head_arena16) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 FusedGrArgs& a = fa[t];
@@ -3133,7 +3176,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.mixed = head_mixed_ + t * N;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
-        } else if (head_mix_multi_enabled() && head_ != nullptr && head_->loaded()) {
+        } else if (head_mix_multi_enabled() && !head_arena16 && head_ != nullptr && head_->loaded()) {
             // the final mixer, the window's tokens in one read (fused_gr_read_multi without the pending write: the
             // last layer's write was done above; its sums are gr_read's)
             if (hn->kind != WeightKind::F32 || hd->kind != WeightKind::Bf16InF32 || hu->kind != WeightKind::Bf16InF32) {

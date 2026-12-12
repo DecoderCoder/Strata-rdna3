@@ -60,7 +60,7 @@ uint64_t q8k_bytes(int64_t n) { return (uint64_t) (n / Q8K_ELEMS_PER_BLOCK) * Q8
 /// `s_gemv_q8k` takes the canonical-form attributes; a `WeightRef` carries them, and a tensor that is NOT
 /// quantized has none.  Returns false and names the tensor rather than building a form out of zeroes - which
 /// would decode every code as `0 + bias` and produce a perfectly finite wrong answer.
-bool sform_of(const WeightRef& r, strata::kernels::SForm& f, const std::string& name, std::string& err) {    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? strata::kernels::Codebook::Iq4Nl : strata::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
+bool sform_of(const WeightRef& r, strata::kernels::SForm& f, const std::string& name, std::string& err) {    if (!r.quantized()) {        if ((r.kind == WeightKind::Bf16InF32 || r.kind == WeightKind::F16InF32) && r.data != nullptr) return true;   /* Feature 2: 16-bit arena weight; gemv_quantized takes the 16-bit branch and ignores the form */        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? strata::kernels::Codebook::Iq4Nl : strata::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
 // carried, not derived - see the note on `SForm::act_kind`
 return true;}
 /// The three canonical planes of a quantized tensor, located INSIDE the loaded region.
@@ -96,6 +96,7 @@ bool plane_ptrs(const WeightRef& r, const std::string& name, Planes& out, std::s
 // caller's choice and the two differ: an S2 tensor's activation contract is Q8_0 (`s2_gemv_q8`) while a
 // K-quant's is Q8_K (`s_gemv_q8k`).  This used to accept only 4 and 8, which refused `attn_q` - a Q2_0
 // tensor and the reason the QSA layer could not be composed at all.
+if ((r.kind == WeightKind::Bf16InF32 || r.kind == WeightKind::F16InF32) && r.data != nullptr) return true;   // Feature 2: 16-bit arena weight has no canonical planes; the 16-bit GEMV branch ignores them
 if (r.code_bits != 2 && r.code_bits != 4 && r.code_bits != 8) {        err = name + ": code_bits " + std::to_string(r.code_bits) + " is not an S2/S4/S8 form";        return false;    }    const uint64_t end = r.codes_bytes + r.scales_bytes + r.offset_bytes;    if (r.codes_bytes == 0 || r.scales_bytes == 0 || end != r.bytes) {        char buf[320];        std::snprintf(buf, sizeof buf,                      "%s: the planes add up to %llu B but the tensor is %llu B (codes %llu, scales %llu, "                      "offsets %llu) - what the loader recorded is not the layout that was loaded",                      name.c_str(), (unsigned long long) end, (unsigned long long) r.bytes,                      (unsigned long long) r.codes_bytes, (unsigned long long) r.scales_bytes,                      (unsigned long long) r.offset_bytes);        err = buf;        return false;    }    if (r.has_offset != (r.offset_bytes != 0)) {        err = name + ": has_offset is " + std::to_string(r.has_offset ? 1 : 0) + " but the offset plane is " +              std::to_string(r.offset_bytes) + " B";        return false;    }    const uint8_t* base = (const uint8_t*) r.data;    out.codes = base;    out.scales = (const float*) (base + r.codes_bytes);    out.offset = r.offset_bytes ? (const float*) (base + r.codes_bytes + r.scales_bytes) : nullptr;    return true;}
 constexpr int TPR = 32;
 bool native_bf16_projections = false;
@@ -168,6 +169,14 @@ void project_bf16_pair(const float* x, const uint16_t* x_bf16, const uint16_t* w
 /// picks.  Producing only the one it thinks it needs is how the assumption gets baked in again.
 bool gemv_quantized(const WeightRef& w, const Planes& p, const strata::kernels::SForm& f, const uint8_t* x80, const uint8_t* xq8k,                    float* y, int64_t n_in, int64_t n_out, const std::string& name, void* stream,                    std::string& err, const float* x_f32 = nullptr, bool x_q8_1_ready = false) {
     using namespace strata::kernels;
+    // Feature 2: a 16-bit arena weight (BF16/F16) is read directly by the FP32-activation MMVF; no canonical
+    // planes and no native Q8_0 copy. Only triggers for 16-bit kinds, so the Q8_0 flow below is bit-identical.
+    if (!w.native_data && w.data != nullptr && (w.kind == WeightKind::Bf16InF32 || w.kind == WeightKind::F16InF32)) {
+        if (!x_f32) { err = name + ": 16-bit arena projection requires the FP32 activation"; return false; }
+        if (w.kind == WeightKind::Bf16InF32) bf16_gemv_fp32_mmvf(x_f32, (const uint16_t*) w.data, y, n_in, n_out, stream);
+        else f16_gemv_fp32_mmvf(x_f32, (const uint16_t*) w.data, y, n_in, n_out, stream);
+        return true;
+    }
     if (w.native_data) {
         if (!x_f32 || !w.native_q8_1 || !stream || n_in != w.ne0 || n_out != w.ne1) {
             err = name + ": native projection requires matching FP32 input and session scratch";
@@ -498,6 +507,18 @@ if (w_ginp->kind != WeightKind::Bf16InF32) {        err = v.name("ffn_gate_inp_s
     native.gate_type = w_sgate->native_type; native.gate_data = w_sgate->native_data;
     native.up_type = w_sup->native_type; native.up_data = w_sup->native_data;
     native.down_type = w_sdown->native_type; native.down_data = w_sdown->native_data;
+    // Feature 2: BF16/F16 arena shexp projections (no native Q8_0 copy). All three 16-bit together selects the
+    // direct FP32-activation MMVF path in shared_expert; the Q8_0 native/canonical flow is untouched.
+    if (!w_sgate->native_data && !w_sup->native_data && !w_sdown->native_data &&
+        w_sgate->data && w_sup->data && w_sdown->data &&
+        (w_sgate->kind == WeightKind::Bf16InF32 || w_sgate->kind == WeightKind::F16InF32) &&
+        (w_sup->kind == WeightKind::Bf16InF32 || w_sup->kind == WeightKind::F16InF32) &&
+        (w_sdown->kind == WeightKind::Bf16InF32 || w_sdown->kind == WeightKind::F16InF32)) {
+        native.gate_16bit = (const uint16_t*) w_sgate->data;
+        native.up_16bit = (const uint16_t*) w_sup->data;
+        native.down_16bit = (const uint16_t*) w_sdown->data;
+        native.is_f16 = w_sgate->kind == WeightKind::F16InF32;
+    }
     // The NativeDense owner publishes one shared workspace for this ordered session stream.
     native.q8_1 = w_sgate->native_q8_1 ? w_sgate->native_q8_1 :
                   w_sup->native_q8_1 ? w_sup->native_q8_1 : w_sdown->native_q8_1;
@@ -1906,7 +1927,7 @@ try {
     else qsa_gate_apply_f32(b.attn, b.q_full, s, b.attn32, stream);
 } catch (const std::exception& error) { err = v.name("qsa_gate") + ": " + error.what(); return false; }
     if (!w_attno->native_data) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
-    if (w_attno->native_data) {
+    if (w_attno->native_data || (w_attno->data != nullptr && (w_attno->kind == WeightKind::Bf16InF32 || w_attno->kind == WeightKind::F16InF32))) {
     if (!gemv_quantized(*w_attno, p_o, f_o, nullptr, b.attn_q8k, out,
         g.n_head * g.head_dim, g.n_embd, v.name("attn_output.weight"), stream, err, b.attn32)) return false;
 } else {

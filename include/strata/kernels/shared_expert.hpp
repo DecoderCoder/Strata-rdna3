@@ -39,6 +39,12 @@ struct NativeSharedWeights {
     const void* down_data = nullptr;
     void* q8_1 = nullptr;
     const void* x_q8_1 = nullptr;   // optional pre-quantized Q8_1 input for gate/up in shared_expert_multi
+    // Feature 2: 16-bit arena projections (BF16/F16), read directly by the FP32-activation MMVF when no native
+    // Q8_0 copy serves them. All three set together; is_f16 selects the fp16 weight decode for all three.
+    const uint16_t* gate_16bit = nullptr;
+    const uint16_t* up_16bit = nullptr;
+    const uint16_t* down_16bit = nullptr;
+    bool is_f16 = false;
 };
 
 /// Bytes of caller-owned scratch `shared_expert` needs.  **THE KERNEL USED TO `cudaMalloc` FOUR BUFFERS ON

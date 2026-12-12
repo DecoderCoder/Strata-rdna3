@@ -80,6 +80,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--no-experts", action="store_true",
+                    help="leave the routed-expert tensors (ffn_*_exps) out: a dense-only trunk for setups whose "
+                         "pack supplies the experts (native_experts.txt), ~7x smaller on disk")
     a = ap.parse_args()
     src = Path(a.gguf)
     r = gguf.GGUFReader(str(src))
@@ -118,6 +121,8 @@ def main() -> int:
 
     for t in r.tensors:
         if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
+            continue
+        if a.no_experts and t.name.endswith((".ffn_gate_exps.weight", ".ffn_up_exps.weight", ".ffn_down_exps.weight")):
             continue
         data = t.data
         if t.name in splits:

@@ -52,6 +52,10 @@ void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_i
 /// No allocations or synchronization, including when stream is null (the CUDA default stream).
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
                          int64_t n_in, int64_t n_out, void* stream);
+/// Feature 2: the F16-weight twin of `bf16_gemv_fp32_mmvf` (fp16 bits -> f32, same pair/FMA/reduction order).
+/// `w[o*n_in+i]` is FP16 bits; x/y are F32. Same geometry/alignment contract as the BF16 entry.
+void f16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
+                        int64_t n_in, int64_t n_out, void* stream);
 /// `ncols` columns at once: x is [ncols][n_in], y is [ncols][n_out]; each column bitwise equal to a
 /// `bf16_gemv_fp32_mmvf` call on it.
 void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols,

@@ -216,6 +216,35 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
+    // Feature 2: all three projections are 16-bit arena weights (BF16/F16). Multi-row FP32-activation MMVF,
+    // FP32 SwiGLU, down reads the unrounded intermediate. Each row is bitwise its single-token shared_expert.
+    // Returns before the native Q8_0 path, so that flow is bit-identical.
+    if (nw.gate_16bit && nw.up_16bit && nw.down_16bit) {
+        if (n_tok < 1 || n_tok > 8 || !stream)
+            throw std::invalid_argument("shared_expert_multi: 16-bit arena needs 1..8 tokens and a stream");
+        cudaStream_t cs16 = (cudaStream_t) stream;
+        auto gemv16m = [&](const uint16_t* w, const float* xx, int64_t ldx, float* yy, int64_t ldy,
+                           int64_t nin, int64_t nout) {
+            if (nw.is_f16) {
+                for (int t = 0; t < n_tok; ++t)
+                    f16_gemv_fp32_mmvf(xx + (size_t) t * ldx, w, yy + (size_t) t * ldy, nin, nout, stream);
+            } else {
+                bf16_gemv_fp32_mmvf_multi(xx, ldx, w, yy, ldy, nin, nout, n_tok, stream);
+            }
+        };
+        gemv16m(nw.gate_16bit, x, n_embd, gate, n_ff, n_embd, n_ff);
+        gemv16m(nw.up_16bit, x, n_embd, up, n_ff, n_embd, n_ff);
+        const int n16 = (int) (n_ff * n_tok);
+        native_swiglu_kernel<<<(unsigned) ((n16 + THREADS - 1) / THREADS), THREADS, 0, cs16>>>(gate, up, gate, n16);
+        gemv16m(nw.down_16bit, gate, n_ff, out, n_embd, n_ff, n_embd);
+        if (!gate_deferred) {
+            bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+            launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs16);
+        }
+        const cudaError_t e16 = cudaGetLastError();
+        if (e16 != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e16));
+        return;
+    }
     if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
@@ -349,6 +378,32 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
 
     const unsigned g_ff = (unsigned) ((n_ff + THREADS - 1) / THREADS);
     const unsigned g_embd = (unsigned) ((n_embd + THREADS - 1) / THREADS);
+
+    // Feature 2: all three projections are 16-bit arena weights (BF16/F16). Read them with the FP32-activation
+    // MMVF, SwiGLU in FP32 (the native arithmetic), down reads the unrounded intermediate. Returns before the
+    // canonical/native Q8_0 path, so that flow is bit-identical.
+    if (native && native->gate_16bit && native->up_16bit && native->down_16bit) {
+        if (!x_f32 || !stream)
+            throw std::invalid_argument("shared_expert: 16-bit arena projections require x_f32 and a stream");
+        auto gemv16 = [&](const uint16_t* w, const float* x, float* y, int64_t nin, int64_t nout) {
+            if (native->is_f16) f16_gemv_fp32_mmvf(x, w, y, nin, nout, stream);
+            else bf16_gemv_fp32_mmvf(x, w, y, nin, nout, stream);
+        };
+        gemv16(native->gate_16bit, x_f32, gate, n_embd, n_ff);
+        gemv16(native->up_16bit, x_f32, up, n_embd, n_ff);
+        native_swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
+        gemv16(native->down_16bit, gate, out, n_ff, n_embd);
+        if (use_native) {
+            bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
+            launch_sigmoid_scale_rows(out, g, (int) n_embd, 1, (cudaStream_t) stream);
+        } else {
+            scalar_gate_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(x_bf16, gate_inp_bf16, g, (int) n_embd);
+            scale_kernel<<<g_embd, THREADS, 0, (cudaStream_t) stream>>>(out, g, (int) n_embd);
+        }
+        const cudaError_t e16 = cudaGetLastError();
+        if (e16 != cudaSuccess) throw std::runtime_error(std::string("shared_expert: ") + cudaGetErrorString(e16));
+        return;
+    }
 
 #if defined(STRATA_EXPERIMENTAL_SM60)
         if (strata::kernels::fuse_decode()) {

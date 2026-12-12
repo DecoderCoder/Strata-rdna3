@@ -3512,9 +3512,19 @@ struct ColdTrace {
     }
 };
 ColdTrace g_cold;
+// Feature 2: a BF16/F16 arena projection (no native Q8_0 copy) is read by the BF16 GEMM below; declared here so
+// native_proj/native_rows can fall back to it for every dense projection call site at once.
+bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
+               std::string& err, int64_t ldy, const uint16_t* X_lo, int64_t ldx,
+               void* stream, bool x_f16);
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
-    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    if (!w->native_data) {
+        // Feature 2: BF16 arena dense projection -> the BF16 GEMM (the Q8_0 native flow below is unchanged).
+        if (w->kind == core::WeightKind::Bf16InF32 && w->data)
+            return bf16_proj(gm, w, X, Y, T, name, err, ldy, nullptr, ldx, nullptr, false);
+        err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false;
+    }
     const bool ct = g_cold.begin();
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
@@ -3524,7 +3534,17 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
 // GGUF rows the whole product dequantizes, so the same products per element
 bool native_rows(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, int64_t r0, int64_t nr,
                  int64_t ldy, const std::string& name, std::string& err) {
-    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    if (!w->native_data) {
+        // Feature 2: BF16 arena dense projection, TP output-row slice [r0, r0+nr): the BF16 GEMM on those weight rows.
+        if (w->kind == core::WeightKind::Bf16InF32 && w->data) {
+            if (r0 + nr > w->ne1) { err = "prefill TP: " + name + ": no row slice"; return false; }
+            if (T <= 0) return true;
+            const uint16_t* wb = (const uint16_t*) w->data + (size_t) r0 * w->ne0;
+            gm.bf16(X, wb, Y + r0, T, nr, w->ne0, ldy, 0.0f, 0);
+            return true;
+        }
+        err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false;
+    }
     int be = 0, bb = 0;
     if (!strata::block_geometry((uint32_t) w->native_type, be, bb) || be <= 0 || w->ne0 % be || r0 + nr > w->ne1) {
         err = "prefill TP: " + name + ": no row slice";

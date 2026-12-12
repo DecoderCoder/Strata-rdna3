@@ -427,16 +427,20 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
     return 0
 
 
-def expert_layout(model: Model, src: pathlib.Path):
+def expert_layout(model: Model, src: pathlib.Path, header_src: pathlib.Path = None, trunk_layers: int = None):
     """The pack's expert table: (layout rows, native_experts.txt text, n_expert, total bytes), or an error string.
     Each role is resolved by name in whichever shard holds it, and its offset is absolute in THAT shard: two
     shards do not start their data section at the same byte, so one role's data_start must not be used for
-    another's (per-role data_start as in #255, gopinath87607)."""
+    another's (per-role data_start as in #255, gopinath87607).  `src` is the --gguf shard the empty column stands
+    for; `header_src` names the default source in the header (the experts' own shard with --experts-gguf);
+    `trunk_layers` caps the table at the dense trunk's block_count (the experts' shard may carry the MTP block)."""
     T = {n: w[1] for n, w in model.where.items()}
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
+    if trunk_layers is not None:
+        n_layers = min(n_layers, trunk_layers)
     n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
@@ -478,13 +482,13 @@ def expert_layout(model: Model, src: pathlib.Path):
     if n_split:
         head = ("# strata native experts v4: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
                 "[shard | gate,up,down] (n_expert %d, total %d; absolute offsets in %s, or in the named shard "
-                "beside it - per role where the column is gate,up,down)\n" % (n_expert, offset, src.name))
+                "beside it - per role where the column is gate,up,down)\n" % (n_expert, offset, (header_src or src).name))
         print("%d layer(s) have their gate/up/down in different shards: native_experts.txt v4, per-role shard "
               "column for %s" % (n_split, ", ".join(str(l) for l, *_ in layout if "," in lines[l])))
     else:
         head = ("# strata native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard] "
                 "(n_expert %d, total %d; absolute offsets in %s, or in the named shard beside it)\n"
-                % (n_expert, offset, src.name))
+                % (n_expert, offset, (header_src or src).name))
     return layout, head + "".join(line + "\n" for line in lines), n_expert, offset
 
 
@@ -602,6 +606,10 @@ def main() -> int:
                          "(rounds weights; leaves experts and the PLE table unchanged)")
     ap.add_argument("--experts-bin", action="store_true",
                     help="also write experts.bin (the engine otherwise reads the experts from the GGUF itself)")
+    ap.add_argument("--experts-gguf",
+                    help="read the expert table from this GGUF instead of --gguf: a dense-only trunk "
+                         "(qwen4_split_gguf.py --no-experts) packed beside the experts' original shard, which the "
+                         "engine resolves by name beside the --native shard")
     a = ap.parse_args()
     if a.compat_bf16 and a.base:
         ap.error("--compat-bf16 cannot reuse --base dense weights")
@@ -618,7 +626,11 @@ def main() -> int:
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
-    got = expert_layout(model, src)
+    esrc = pathlib.Path(a.experts_gguf).absolute() if a.experts_gguf else src
+    emodel = Model(esrc) if a.experts_gguf else model
+    eg = G.GGUFFile(esrc) if a.experts_gguf else g
+    trunk_layers = int(g.metadata["qwen4exp.block_count"]) if a.experts_gguf else None
+    got = expert_layout(emodel, src, esrc, trunk_layers)
     if isinstance(got, str):
         print(got)
         return 1
@@ -628,7 +640,7 @@ def main() -> int:
     # ---- prism.hadamard: rotated experts need hadamard.txt beside native_experts.txt, which becomes v5 so an engine
     # that cannot rotate refuses the pack (instead of running the folded experts on unrotated activations)
     t0 = layout[0][5]
-    had = hadamard_spec(g.metadata, layout, int(t0[0].shape[0]), int(t0[2].shape[0]))
+    had = hadamard_spec(eg.metadata, layout, int(t0[0].shape[0]), int(t0[2].shape[0]))
     if isinstance(had, str) and not had.startswith("# strata hadamard"):
         print("prism.hadamard: " + had)
         return 1
@@ -643,13 +655,13 @@ def main() -> int:
                                          g.metadata["prism.hadamard.sign_mode"]))
     path = out / "experts.bin"
     sidecar = out / "experts.bin.src.json"
-    want = experts_source(model, text, offset)
+    want = experts_source(emodel, text, offset)
     reuse = path.exists() and path.stat().st_size == offset and read_json(sidecar) == want
 
     def nvfp4_tails(l, ts):
         """(n_expert, NVFP4_TAIL) bytes {s_gate, s_up, s_down, 0} of a layer with an NVFP4 projection; a projection in
         another format gets exactly 1.0 (the engine multiplies by the tail unconditionally). None for a bad scale."""
-        s = [np.frombuffer(model.bytes("blk.%d.ffn_%s_exps.scale" % (l, r)).tobytes(), dtype=np.float32)
+        s = [np.frombuffer(emodel.bytes("blk.%d.ffn_%s_exps.scale" % (l, r)).tobytes(), dtype=np.float32)
              if t.type_name == "NVFP4" else np.ones(n_expert, dtype=np.float32) for t, r in zip(ts, ROLES)]
         tail = np.zeros((n_expert, NVFP4_TAIL // 4), dtype=np.float32)
         tail[:, 0], tail[:, 1], tail[:, 2] = s[0], s[1], s[2]
@@ -660,7 +672,7 @@ def main() -> int:
 
     def layer_blobs(l, blob, ts):
         """(n_expert, blob): gate | up | down [| the NVFP4 scale tail] per expert; None for a bad NVFP4 scale."""
-        parts = [model.bytes(t.name).reshape(n_expert, -1) for t in ts]
+        parts = [emodel.bytes(t.name).reshape(n_expert, -1) for t in ts]
         if any(t.type_name == "NVFP4" for t in ts):
             tail = nvfp4_tails(l, ts)
             if tail is None:
@@ -678,7 +690,7 @@ def main() -> int:
             for l, gt, dt, off, blob, ts in (layout[0], layout[len(layout) // 2], layout[-1]):
                 for e in (0, n_expert - 1):
                     f.seek(off + e * blob)
-                    want_blob = b"".join(model.bytes(t.name).reshape(n_expert, -1)[e].tobytes() for t in ts)
+                    want_blob = b"".join(emodel.bytes(t.name).reshape(n_expert, -1)[e].tobytes() for t in ts)
                     if any(t.type_name == "NVFP4" for t in ts):
                         tail = nvfp4_tails(l, ts)
                         want_blob += tail[e].tobytes() if tail is not None else b""
