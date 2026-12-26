@@ -48,6 +48,17 @@ decode numbers reported here.
 The engine only speaks those HTTP endpoints. The GUI/telemetry bridge, including the live
 AMD hardware sampler and request history, is deliberately a different branch.
 
+## MTP draft head (experimental)
+
+The MXFP4_MOE GGUF does not embed a NextN/MTP block. The engine accepts an external MTP
+GGUF with `--mtp 1 --mtp-gguf <head.gguf> --mtp-depth 3`. The MTP layer's expert pool must
+stay fully resident because its draft kernels have no staging path, so when base spill is
+enabled (`STRATA_NC_TP_SPILL` > 0) the MTP layer is kept resident while only base trunk
+layers spill. This fixes the illegal-memory-access crash and MTP=1 completes raw64, but
+the original Uncensored MTP head tested here accepted 0/66 draft tokens, so it is not yet
+a speed win. `STRATA_NC_TP_SPILL=0` with MTP currently needs more VRAM than the two
+24 GB cards provide.
+
 ## Build (Linux, ROCm)
 
 ```bash

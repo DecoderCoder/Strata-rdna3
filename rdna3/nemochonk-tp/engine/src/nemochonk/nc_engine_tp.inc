@@ -758,22 +758,28 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
             const int e0 = impl_->tp_exp_start[(size_t)r];
             const int local_E = impl_->tp_exp_end[(size_t)r] - e0;
-            if (tp_spill_req >= local_E && tp_spill_req > 0) {
+            // MTP expert kernels (draft T<=5) index the resident pool by global
+            // local expert id and have no staging path. Keep every MTP expert
+            // resident; only base trunk layers may spill tail experts.
+            const bool is_mtp_layer = !impl_->tp_mtp.empty() &&
+                (&m == &impl_->tp_mtp[(size_t)r].moe);
+            const int spill_req = is_mtp_layer ? 0 : tp_spill_req;
+            if (spill_req >= local_E && spill_req > 0) {
                 lerr = "STRATA_NC_TP_SPILL must be smaller than local experts per rank (" + std::to_string(local_E) + ")";
                 return false;
             }
             const char* stage_env = std::getenv("STRATA_NC_TP_SPILL_STAGE");
             const int stage_req = (stage_env && *stage_env) ? std::max(1, std::atoi(stage_env)) : cfg_.num_experts_per_tok;
-            const int stage_slots = tp_spill_req > 0 ? stage_req : 0;
-            const int keep = local_E - tp_spill_req;
+            const int stage_slots = spill_req > 0 ? stage_req : 0;
+            const int keep = local_E - spill_req;
             const int pool_slots = keep + stage_slots;
-            m.tp_spill_count = tp_spill_req;
+            m.tp_spill_count = spill_req;
             m.tp_spill_keep = keep;
             m.tp_spill_stage = stage_slots;
             m.d_expert_pool = g.dev_alloc<uint8_t>((size_t)pool_slots * e_bytes, lerr);
             if (!m.d_expert_pool) return false;
-            if (tp_spill_req > 0) {
-                if (cudaMallocHost((void**)&m.tp_host_spill, (size_t)tp_spill_req * e_bytes) != cudaSuccess) {
+            if (spill_req > 0) {
+                if (cudaMallocHost((void**)&m.tp_host_spill, (size_t)spill_req * e_bytes) != cudaSuccess) {
                     lerr = "TP spill pinned host allocation failed";
                     return false;
                 }
