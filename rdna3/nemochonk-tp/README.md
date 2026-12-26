@@ -1,22 +1,52 @@
 # NemoChonk TP=2 for RDNA3
 
-This subtree is the standalone gfx1100 NemoChonk engine ported from the
-`perf/nemochonk-tp2-hip` prototype branch. It lives beside the main Strata
-build and does not alter the existing server, Qwen, or DeepSeek targets.
+This subtree is the standalone gfx1100 NemoChonk tensor-parallel engine ported from the
+`perf/nemochonk-tp2-hip` prototype, which started from the original Strata NemoChonk work
+(`nemochonk-sm75-tp4-s8k`, snapshot `419a37cf`). It lives beside the main Strata build and
+does not change the existing server, Qwen, or DeepSeek targets. Hardware telemetry and the
+shared Strata web UI are supplied by a separate branch so GUI integration and the engine
+port can be reviewed and merged independently.
 
-Implemented in this port:
+## Performance progression
+
+All decode numbers are pure base decode with MTP disabled and no suffix lookup, on
+2x Radeon RX 7900 XTX (gfx1100), ROCm 7.17, NemoChonk-Nano-95B-A7B MXFP4_MOE:
+`raw64` is `[1,21424]` x64 greedy; chat decode is a 1032-token prompt generating 256
+greedy tokens. Baseline figures are from the session records; final figures are the
+median of repeated runs.
+
+| Stage | Raw decode | Chat decode | What changed |
+|---|---:|---:|---|
+| Original Strata NemoChonk reference | ~30 tok/s | ~30 tok/s | Starting point from the original Strata implementation (user-reported baseline). |
+| First correct HIP TP=2 | 70.86 tok/s | 71.4 tok/s | Ported the prototype to HIP/gfx1100, replaced broken direct P2P all-reduce with a coherent mapped-host bridge, added explicit expert spill/staging, kept shared FFN overlapped with staging. |
+| Async routing (`8c21144`) | 92.53 tok/s | 94.74 tok/s | Removed per-MoE-layer full stream synchronization; router top-k IDs are copied asynchronously on the copy stream after a router event, letting shared FFN work overlap expert preparation. |
+| INT4 dense + producer all-reduce (`709bb87`) | 118.79 tok/s | 118 tok/s | Packed INT4 dense weights (per-128 BF16 scales, SWAR sign extension, dp4a GEMV), INT4 router gate, skipped unused BF16 scratch. Freed enough VRAM (~1.15 GiB/GPU) to keep all 14,336 routed experts resident with `STRATA_NC_TP_SPILL=0`. Fused mapped-host all-reduce into the last CTA of the Q4 producer. |
+| Aux-stream routed experts (`2bcd3ef`) | 140.62 tok/s | 139 tok/s | For T=1 decode, shortcut RMSNorm, router gate/top-k, latent down projection and routed MXFP4 experts run on a dedicated aux stream alongside attention/mixer; separate aux activation scratch and event ordering; shared `w2` combines latent+shared partials and fuses the all-reduce. |
+| Wide-ILP Q4 GEMV (`8447005`) | 150.62 tok/s | 148 tok/s | Q4 GEMV processes 32 weights per lane per iteration (uint4 weight load, two activation uint4 loads, one scale per 32 weights, eight dp4a ops). |
+| Fused activation prep (`1e4bdbe`) | 156.45 tok/s | 154 tok/s | RMSNorm wide-read and clamped-ReLU write the S8_K/Q4 activation image directly; Q4 linear consumes the prepared image and skips separate activation-prep launches (~100 fewer launches/token/GPU). |
+| Short-K 16-warp dispatch (`b0af7f8`) | **157.3 tok/s** | **155.4 tok/s** | 16-warp Q4 GEMV for short-K large-N projections (`up_proj`, GDP `wo`). |
+
+Final result is roughly **5.2x** the ~30 tok/s original reference, **+64%** over the
+~95 tok/s pre-session TP baseline, and lands in the ~160 tok/s class as measured above.
+
+Prefill is currently about **835 tok/s** (up from ~650 tok/s at session start), but
+prefill optimization is **still in progress** and is not claimed as finished. The large
+remaining opportunity is the HIP S8_K tensor-core prefill path, which is still compiled
+out of this prototype; prefill speedups are being worked on separately from the base
+decode numbers reported here.
+
+## What is in the port
 
 - packed INT4 dense weights with per-128 BF16 scales and dp4a GEMV
-- all routed experts resident in VRAM (EP=2, no host spill)
+- all routed experts resident in VRAM (EP=2, no host spill): `STRATA_NC_TP_SPILL=0`
 - producer-fused mapped-host tensor-parallel all-reduce
 - aux-stream overlap of router, latent projection and routed MXFP4 experts
 - RMSNorm/ReLU activation prep fused into the following Q4 projection
 - hybrid GDP fast path, 16-warp short-K dispatch and 32-weight/lane Q4 GEMV
+- OpenAI chat/completions plus health, props and models HTTP endpoints
 
-The engine serves OpenAI chat/completions, health, props and model endpoints.
-Hardware telemetry and the shared Strata web UI are supplied separately by the
-telemetry bridge; keeping that bridge in its own branch lets the engine port
-and GUI integration be reviewed independently.
+The engine only speaks those HTTP endpoints. The GUI/telemetry bridge, including the live
+AMD hardware sampler and request history, is deliberately a different branch.
 
 ## Build (Linux, ROCm)
 
@@ -45,5 +75,8 @@ export STRATA_NC_DENSE_Q8=1 STRATA_NC_DENSE_Q4=1
 export STRATA_NC_TP_SPILL=0 STRATA_NC_TP_SPILL_STAGE=20
 ```
 
-Measured on 2x RX 7900 XTX (gfx1100), MTP disabled: ~155 tok/s chat decode
-(1032 prompt / 256 generated), ~157 tok/s raw64, ~835 tok/s prefill.
+## Validation
+
+The final prototype binary produced coherent chat responses and continued the baseline
+raw prompt correctly. The fork port was compiled from this tree on the server with ROCm:
+`strata-nemochonk-pr` (4.4 MB) reports version `0.1.92`.
