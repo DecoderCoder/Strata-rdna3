@@ -48,6 +48,32 @@ decode numbers reported here.
 The engine only speaks those HTTP endpoints. The GUI/telemetry bridge, including the live
 AMD hardware sampler and request history, is deliberately a different branch.
 
+## Test-only RAM preload (Linux page cache)
+
+The MXFP4 GGUF pair is 53.38 GB and the test server has 125 GiB RAM, so it fits in Linux
+page cache. Normal Linux already caches file reads after the first load; this helper makes
+warming explicit for tests and can evict the files for a controlled cold run:
+
+```bash
+python3 rdna3/nemochonk-tp/tools/preload_model_ram.py /path/to/MXFP4_MOE
+python3 rdna3/nemochonk-tp/tools/preload_model_ram.py --evict /path/to/MXFP4_MOE
+```
+
+It only reads the model files (no root, tmpfs copy, daemon, or engine change). The kernel
+may reclaim the cache under memory pressure. It is for tests only and is not called by the
+launcher or default engine path. Measured on 2x RX 7900 XTX with the engine stopped:
+
+| Condition | Engine `Loaded` | Wall time |
+|---|---:|---:|
+| Cold after `--evict` | 117.30 s | 117.82 s |
+| Explicit preload from SSD (53.38 GB) | — | 99.06 s (0.54 GB/s) |
+| Warm from page cache run 1 | 25.66 s | 26.16 s |
+| Warm from page cache run 2 | 26.10 s | 26.60 s |
+
+A warm load is about 4.5x faster and saves about 91 s. The first-ever read still costs the
+same SSD time (preload 99 s + warm load ~26 s); the saving applies to later loads while
+the pages stay cached. Automatic page cache also warms from the first normal load.
+
 ## MTP draft head (experimental)
 
 The MXFP4_MOE GGUF does not embed a NextN/MTP block. The engine accepts an external MTP
