@@ -981,6 +981,163 @@ inline bool s8k_pp_use_x16() {
     return mode != 0;
 }
 
+// ---- gfx1100 INT8 WMMA prefill for packed signed INT4 dense weights ----
+// Q4 weights are signed nibbles -7..7 with a BF16 scale per 128 K weights; activations are the
+// existing symmetric int8 image (scale per 128 K). RDNA3's wave32 iu8 WMMA takes signed*signed
+// operands, so each 16-weight K-step is unpacked from 8 bytes in registers and accumulated in an
+// exact int32 fragment; the float scale product is applied once per 128-weight block.
+typedef int q4_i4v __attribute__((ext_vector_type(4)));
+typedef int q4_i8v __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ q4_i8v q4_wmma_s8(q4_i4v a, q4_i4v b, q4_i8v c) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+#else
+    (void)a; (void)b;
+    return c;
+#endif
+}
+
+__device__ __forceinline__ uint32_t q4_unpack_lo(uint32_t w) {
+    return (w & 0x0F0F0F0Fu) | (((w & 0x08080808u) >> 3) * 0xF0u);
+}
+
+__device__ __forceinline__ uint32_t q4_unpack_hi(uint32_t w) {
+    const uint32_t h = w >> 4;
+    return (h & 0x0F0F0F0Fu) | (((h & 0x08080808u) >> 3) * 0xF0u);
+}
+
+inline bool q4_prefill_wmma_available() {
+#if defined(STRATA_USE_HIP)
+    static int cache[32] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) return false;
+    int c = cache[dev];
+    if (c == 0) {
+        cudaDeviceProp prop{};
+        const char* arch = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) ? prop.gcnArchName : "";
+        const bool ok = arch && (std::strstr(arch, "gfx1100") || std::strstr(arch, "gfx1101") ||
+                                 std::strstr(arch, "gfx1102") || std::strstr(arch, "gfx1103") ||
+                                 std::strstr(arch, "gfx1150") || std::strstr(arch, "gfx1151"));
+        c = ok ? 1 : 2;
+        cache[dev] = c;
+    }
+    return c == 1;
+#else
+    return false;
+#endif
+}
+
+template <typename OutT>
+__global__ void __launch_bounds__(64) k_q4_prefill_wmma(
+    const uint8_t* __restrict__ q, const __nv_bfloat16* __restrict__ sc,
+    const int8_t* __restrict__ xh, const float* __restrict__ xsc,
+    int M, int N, int K, OutT* __restrict__ y) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    const int lane = threadIdx.x & 31;
+    const int wn = threadIdx.x >> 5;      // two waves cover 32 output rows
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int n0 = blockIdx.x * 32 + wn * 16;
+    const int m0 = blockIdx.y * 32;       // each wave covers 32 token rows (two 16-row fragments)
+    const int out_n = n0 + l16;
+    const bool valid_n = out_n < N;
+    const int KB = K >> 7;
+    const int t0 = m0 + l16;
+    const int t1 = m0 + 16 + l16;
+    const bool has1 = m0 + 16 < M;
+    const uint8_t* qrow = valid_n ? q + (size_t)out_n * (size_t)(K >> 1) : q;
+    const __nv_bfloat16* srow = valid_n ? sc + (size_t)out_n * (size_t)KB : sc;
+
+    float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int kb = 0; kb < KB; ++kb) {
+        q4_i8v c0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        q4_i8v c1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        const int kbase = kb << 7;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int k = kbase + (ks << 4);
+            const uint2 wv = valid_n ? __ldg(reinterpret_cast<const uint2*>(qrow + (size_t)(k >> 1)))
+                                     : make_uint2(0u, 0u);
+            const q4_i4v b = { (int)q4_unpack_lo(wv.x), (int)q4_unpack_hi(wv.x),
+                               (int)q4_unpack_lo(wv.y), (int)q4_unpack_hi(wv.y) };
+            const uint4 a0 = (t0 < M) ? __ldg(reinterpret_cast<const uint4*>(xh + (size_t)t0 * K + k))
+                                      : make_uint4(0u, 0u, 0u, 0u);
+            const q4_i4v av0 = { (int)a0.x, (int)a0.y, (int)a0.z, (int)a0.w };
+            c0 = q4_wmma_s8(av0, b, c0);
+            if (has1) {
+                const uint4 a1 = (t1 < M) ? __ldg(reinterpret_cast<const uint4*>(xh + (size_t)t1 * K + k))
+                                          : make_uint4(0u, 0u, 0u, 0u);
+                const q4_i4v av1 = { (int)a1.x, (int)a1.y, (int)a1.z, (int)a1.w };
+                c1 = q4_wmma_s8(av1, b, c1);
+            }
+        }
+        const float ws = valid_n ? nc_bf16_to_f32_dev(__ldg(srow + kb)) : 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int mt0 = m0 + 2 * i + hi;
+            if (mt0 < M) {
+                const float xs = xsc[(size_t)mt0 * (size_t)KB + kb];
+                acc0[i] = fmaf(ws * xs, i2f_fast(c0[i]), acc0[i]);
+            }
+            if (has1) {
+                const int mt1 = mt0 + 16;
+                if (mt1 < M) {
+                    const float xs = xsc[(size_t)mt1 * (size_t)KB + kb];
+                    acc1[i] = fmaf(ws * xs, i2f_fast(c1[i]), acc1[i]);
+                }
+            }
+        }
+    }
+    if (!valid_n) return;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int mt0 = m0 + 2 * i + hi;
+        if (mt0 < M) {
+            if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
+                y[(size_t)mt0 * N + out_n] = nc_f32_to_bf16_dev(acc0[i]);
+            else
+                y[(size_t)mt0 * N + out_n] = acc0[i];
+        }
+        if (has1) {
+            const int mt1 = mt0 + 16;
+            if (mt1 < M) {
+                if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
+                    y[(size_t)mt1 * N + out_n] = nc_f32_to_bf16_dev(acc1[i]);
+                else
+                    y[(size_t)mt1 * N + out_n] = acc1[i];
+            }
+        }
+    }
+#else
+    (void)q; (void)sc; (void)xh; (void)xsc; (void)M; (void)N; (void)K; (void)y;
+#endif
+}
+
+template <typename OutT>
+inline bool launch_q4_hip_prefill(
+    const uint8_t* wq, const __nv_bfloat16* wsc, const __nv_bfloat16* A,
+    int M, int N, int K, OutT* C, uint8_t* act_scratch, cudaStream_t stream,
+    bool act_prepared) {
+#if defined(STRATA_USE_HIP)
+    if (M < 16 || act_scratch == nullptr || !q4_prefill_wmma_available()) return false;
+    int8_t* xh = reinterpret_cast<int8_t*>(act_scratch);
+    float* xsc = reinterpret_cast<float*>(xh + (size_t)M * (size_t)K);
+    if (!act_prepared) {
+        dim3 pg((unsigned)(K >> 7), (unsigned)M);
+        k_s8k_act_prep<false><<<pg, 32, 0, stream>>>(A, K, xh, nullptr, xsc);
+    }
+    dim3 grid((unsigned)((N + 31) / 32), (unsigned)((M + 31) / 32));
+    k_q4_prefill_wmma<OutT><<<grid, 64, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C);
+    return true;
+#else
+    (void)wq; (void)wsc; (void)A; (void)M; (void)N; (void)K; (void)C; (void)act_scratch;
+    (void)stream; (void)act_prepared;
+    return false;
+#endif
+}
+
 }  // namespace s8k
 
 template <typename OutT>
@@ -1050,6 +1207,8 @@ void nc_q4_linear(const __nv_bfloat16* A, const NcLinearWeight& W,
         launch_q4_decode_impl<__nv_bfloat16>(W.q4_q, W.q4_sc, A, M, W.N, W.K, C, act_scratch, stream, ar, act_prepared);
         return;
     }
+    if (s8k::launch_q4_hip_prefill<__nv_bfloat16>(W.q4_q, W.q4_sc, A, M, W.N, W.K, C, act_scratch, stream, act_prepared))
+        return;
     for (int m0 = 0; m0 < M; m0 += 6) {
         const int mc = std::min(6, M - m0);
         launch_q4_decode_impl<__nv_bfloat16>(W.q4_q, W.q4_sc, A + (size_t)m0 * W.K, mc, W.N, W.K,
@@ -1064,6 +1223,8 @@ void nc_q4_linear_f32(const __nv_bfloat16* A, const NcLinearWeight& W,
         launch_q4_decode_impl<float>(W.q4_q, W.q4_sc, A, M, W.N, W.K, C, act_scratch, stream, nullptr);
         return;
     }
+    if (s8k::launch_q4_hip_prefill<float>(W.q4_q, W.q4_sc, A, M, W.N, W.K, C, act_scratch, stream, false))
+        return;
     for (int m0 = 0; m0 < M; m0 += 6) {
         const int mc = std::min(6, M - m0);
         launch_q4_decode_impl<float>(W.q4_q, W.q4_sc, A + (size_t)m0 * W.K, mc, W.N, W.K,

@@ -174,7 +174,9 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         const int max_act_k = std::max({2 * H, l_dense_I, l_sh_I, l_q_dim, l_dg, I});
         const size_t s8k_act_b = (size_t)6 * (size_t)max_act_k * 2u + (size_t)6 * (size_t)(max_act_k >> 7) * 4u + 256u;
         const size_t act_b = std::max((size_t)6 * nc_act_img_col_bytes(max_act_k), s8k_act_b);
-        if (!(g.d_act_q8 = g.dev_alloc<uint8_t>(act_b, err))) return false;
+        const size_t q4_pf_b = (size_t)Tmax * (size_t)max_act_k +
+                               (size_t)Tmax * (size_t)(max_act_k >> 7) * 4u + 256u;
+        if (!(g.d_act_q8 = g.dev_alloc<uint8_t>(std::max(act_b, q4_pf_b), err))) return false;
         if (!(g.d_act_q8_aux = g.dev_alloc<uint8_t>(act_b, err))) return false;
 
         if (!(g.d_final_h      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
@@ -1819,6 +1821,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
             }();
             const bool direct_moe  = (chunk <= 6) && (!spill_on || chunk * K <= spill_stage_cfg);
             const bool fused_ar_on = (chunk == 1) && use_fast_ar && direct_moe && impl_->tp_ar.producer_supported();
+            const bool overlap_sh_ar = (TP == 2) && !direct_moe && !use_fast_ar && !fused_ar_on;
 
             for (int r = 0; r < TP; ++r) {
                 auto& g = impl_->gpus[(size_t)r];
@@ -2072,8 +2075,31 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                         stats_.total_expert_lookups += (uint64_t)chunk * (uint64_t)K;
                         stats_.vram_expert_hits     += (uint64_t)chunk * (uint64_t)K;
                     } else {
+                        if (overlap_sh_ar) {
+                            for (int r = 0; r < TP; ++r) {
+                                auto& g = impl_->gpus[(size_t)r];
+                                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                                NC_CUDA_CHECK(cudaEventRecord(g.ev_aux_start, g.stream));
+                                NC_CUDA_CHECK(cudaStreamWaitEvent(g.copy_stream, g.ev_aux_start, 0));
+                            }
+                            cudaStream_t sh_streams[4] = {};
+                            for (int r = 0; r < TP; ++r) sh_streams[r] = impl_->gpus[(size_t)r].copy_stream;
+                            impl_->tp_ar.allreduce_large_bf16(sh_ptrs, (int64_t)chunk * H, sh_streams);
+                            for (int r = 0; r < TP; ++r) {
+                                auto& g = impl_->gpus[(size_t)r];
+                                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                                NC_CUDA_CHECK(cudaEventRecord(g.ev_routed_done, g.copy_stream));
+                            }
+                        }
                         tp_dispatch_and_run_moe_prefill(b, false, chunk);
-                        if (use_fast_ar) {
+                        if (overlap_sh_ar) {
+                            for (int r = 0; r < TP; ++r) {
+                                auto& g = impl_->gpus[(size_t)r];
+                                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                                NC_CUDA_CHECK(cudaStreamWaitEvent(g.stream, g.ev_routed_done, 0));
+                            }
+                            impl_->tp_ar.allreduce_large_f32(lat_ptrs, (int64_t)chunk * L, streams);
+                        } else if (use_fast_ar) {
                             for (int r = 0; r < TP; ++r) {
                                 auto& g = impl_->gpus[(size_t)r];
                                 NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
@@ -2081,7 +2107,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                             }
                         }
                     }
-                    if (!use_fast_ar) impl_->tp_ar.allreduce_large_f32_bf16(lat_ptrs, (int64_t)chunk * L, sh_ptrs, (int64_t)chunk * H, streams);
+                    if (!use_fast_ar && !overlap_sh_ar) impl_->tp_ar.allreduce_large_f32_bf16(lat_ptrs, (int64_t)chunk * L, sh_ptrs, (int64_t)chunk * H, streams);
                     for (int r = 0; r < TP; ++r) {
                         auto& g = impl_->gpus[(size_t)r];
                         auto& bw = impl_->tp_blocks[(size_t)r][(size_t)b];
