@@ -80,3 +80,10 @@ export STRATA_NC_TP_SPILL=0 STRATA_NC_TP_SPILL_STAGE=20
 The final prototype binary produced coherent chat responses and continued the baseline
 raw prompt correctly. The fork port was compiled from this tree on the server with ROCm:
 `strata-nemochonk-pr` (4.4 MB) reports version `0.1.92`.
+
+The rebuilt fork port binary was also executed on the same two RX 7900 XTX cards:
+`raw64` (`--ids 1,21424 --gen 64 --chunk 128`, MTP off, Q4/Q8 dense, spill 0) exited 0
+at **157.27 tok/s**, with 100% routed-expert VRAM hits and coherent continuation
+("Ready to continue your informative journey with us?"). Chat and prefill were not
+rerun from the fork port binary in this validation; their figures above come from the
+prototype branch on the same hardware and settings.
