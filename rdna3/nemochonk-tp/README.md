@@ -25,15 +25,15 @@ median of repeated runs.
 | Wide-ILP Q4 GEMV (`8447005`) | 150.62 tok/s | 148 tok/s | Q4 GEMV processes 32 weights per lane per iteration (uint4 weight load, two activation uint4 loads, one scale per 32 weights, eight dp4a ops). |
 | Fused activation prep (`1e4bdbe`) | 156.45 tok/s | 154 tok/s | RMSNorm wide-read and clamped-ReLU write the S8_K/Q4 activation image directly; Q4 linear consumes the prepared image and skips separate activation-prep launches (~100 fewer launches/token/GPU). |
 | Short-K 16-warp dispatch (`b0af7f8`) | **157.3 tok/s** | **155.4 tok/s** | 16-warp Q4 GEMV for short-K large-N projections (`up_proj`, GDP `wo`). |
+| gfx1100 INT8 WMMA dense prefill (`c26e11a`) | 157.3 tok/s | 155.8 tok/s | Packed Q4 dense projections use AMD gfx1100 INT8 WMMA at M=2/32x32 tiles; activations are quantized once per linear instead of per 6-row GEMV slice. 1032p prefill 835 -> 1451 tok/s (+74%). |
+| Overlapped shared-FFN all-reduce (`0b0a8b0`) | 157.3 tok/s | 155.8 tok/s | TP=2 chunked prefill runs shared-FFN BF16 all-reduce on each rank's copy stream while routed experts compute, then all-reduces FP32 latent only. Same-session A/B prefill median 1454 -> 1488 tok/s (+2.3%). |
 
 Final result is roughly **5.2x** the ~30 tok/s original reference, **+64%** over the
 ~95 tok/s pre-session TP baseline, and lands in the ~160 tok/s class as measured above.
 
-Prefill is currently about **835 tok/s** (up from ~650 tok/s at session start), but
-prefill optimization is **still in progress** and is not claimed as finished. The large
-remaining opportunity is the HIP S8_K tensor-core prefill path, which is still compiled
-out of this prototype; prefill speedups are being worked on separately from the base
-decode numbers reported here.
+Prefill is now about **1488 tok/s** median at chunk 128 (from ~835 tok/s at the start
+of this optimization pass, +78%). The MXFP4 grouped rocWMMA path is still not a win on
+gfx1100 (scalar grouped W1+W2 remains in production); further prefill work remains open.
 
 ## What is in the port
 
@@ -89,7 +89,8 @@ a speed win. `STRATA_NC_TP_SPILL=0` with MTP currently needs more VRAM than the 
 
 ```bash
 cmake -G Ninja -S rdna3/nemochonk-tp/engine/src/nemochonk/hip \
-  -B build-nemochonk-tp -DCMAKE_BUILD_TYPE=Release -DNC_HIP_ARCH="gfx1100"
+  -B build-nemochonk-tp -DCMAKE_BUILD_TYPE=Release -DNC_HIP_ARCH="gfx1100" \
+  -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
 ninja -C build-nemochonk-tp strata-nemochonk-pr
 ```
 
@@ -121,6 +122,8 @@ raw prompt correctly. The fork port was compiled from this tree on the server wi
 The rebuilt fork port binary was also executed on the same two RX 7900 XTX cards:
 `raw64` (`--ids 1,21424 --gen 64 --chunk 128`, MTP off, Q4/Q8 dense, spill 0) exited 0
 at **157.27 tok/s**, with 100% routed-expert VRAM hits and coherent continuation
-("Ready to continue your informative journey with us?"). Chat and prefill were not
-rerun from the fork port binary in this validation; their figures above come from the
-prototype branch on the same hardware and settings.
+("Ready to continue your informative journey with us?"). The two new commits above
+were ported after that validation; the standalone CMake build was re-run successfully
+from the fork branch after the port. Production remains on BF16 KV, chunk 128, MTP off.
+The pinned-host KV probe is kept on a separate experimental branch only: it is not
+parity-verified, slows prefill ~16%, and frees only ~36/22 MiB actual VRAM.
