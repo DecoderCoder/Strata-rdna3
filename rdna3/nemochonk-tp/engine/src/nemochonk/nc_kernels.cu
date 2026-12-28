@@ -2147,68 +2147,6 @@ __global__ void k_gdp_recurrence_warp128x8(
     head_state4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
 }
 
-// Same recurrence with one value row per warp and eight warps per CTA. Doubles
-// resident warps per compute unit for the short-chunk (T<2048) path; each row
-// keeps the identical warp-reduction and state-update order.
-__global__ void __launch_bounds__(256) k_gdp_recurrence_warp128x8_one(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    const __nv_bfloat16* __restrict__ decay_raw,
-    const __nv_bfloat16* __restrict__ beta_raw,
-    const float* __restrict__ A_log,
-    const float* __restrict__ dt_bias,
-    float* __restrict__ ssm_state,
-    __nv_bfloat16* __restrict__ out,
-    int T, int H, int dv, int n_hh, float decay_lower_bound,
-    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer) {
-    const int h = blockIdx.x;
-    const int wid = threadIdx.x >> 5;
-    ncpdl::trigger();
-    ncpdl::wait();
-    const int lane = threadIdx.x & 31;
-    const int dv0 = blockIdx.y * 8 + wid;
-    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (int64_t)h * dv * 128);
-    float4 s = head_state4[(int64_t)dv0 * 32 + lane];
-    const float neg_exp_a = neg_exp_a_prebaked ? A_log[h] : -expf(A_log[h]);
-    const float bias_h = dt_bias[h];
-    const float q_scale = rsqrtf(128.0f);
-    for (int t = 0; t < T; ++t) {
-        const float d_in = nc_bf16_to_f32_dev(decay_raw[(int64_t)t * H + h]) + bias_h;
-        const float decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
-        s.x *= decay_f; s.y *= decay_f; s.z *= decay_f; s.w *= decay_f;
-        for (int hh = 0; hh < n_hh; ++hh) {
-            const int64_t kh_idx = hh_outer
-                ? (((int64_t)t * n_hh + hh) * H + h)
-                : ((((int64_t)t * H + h) * n_hh) + hh);
-            const uint2 kb = reinterpret_cast<const uint2*>(k + kh_idx * 128)[lane];
-            const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
-            const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
-            const float ksq = warp_reduce_sum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y);
-            const float kinv = rsqrtf(ksq + 1e-6f);
-            const float kx = k01.x * kinv, ky = k01.y * kinv, kz = k23.x * kinv, kw = k23.y * kinv;
-            const float kv0 = warp_reduce_sum(s.x * kx + s.y * ky + s.z * kz + s.w * kw);
-            const float beta_f = d_sigmoid(nc_bf16_to_f32_dev(beta_raw[kh_idx]));
-            const float v0 = nc_bf16_to_f32_dev(v[kh_idx * dv + dv0]);
-            const float d0 = (v0 - kv0) * beta_f;
-            s.x = fmaf(d0, kx, s.x); s.y = fmaf(d0, ky, s.y); s.z = fmaf(d0, kz, s.z); s.w = fmaf(d0, kw, s.w);
-        }
-        const uint2 qb = reinterpret_cast<const uint2*>(q + ((int64_t)t * H + h) * 128)[lane];
-        const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
-        const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
-        const float qsq = warp_reduce_sum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y);
-        const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
-        const float qx = q01.x * qinv, qy = q01.y * qinv, qz = q23.x * qinv, qw = q23.y * qinv;
-        const float o0 = warp_reduce_sum(s.x * qx + s.y * qy + s.z * qz + s.w * qw);
-        if (lane == 0) out[((int64_t)t * H + h) * dv + dv0] = nc_f32_to_bf16_dev(o0);
-        if (ssm_hist != nullptr) {
-            float4* hist4 = reinterpret_cast<float4*>(ssm_hist + ((int64_t)t * H + h) * dv * 128);
-            hist4[(int64_t)dv0 * 32 + lane] = s;
-        }
-    }
-    head_state4[(int64_t)dv0 * 32 + lane] = s;
-}
-
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
                        const float* A_log, const float* dt_bias,
@@ -2220,20 +2158,10 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
         ((((uintptr_t)ssm_state | (ssm_hist ? (uintptr_t)ssm_hist : 0u)) & 15u) == 0u) &&
         ((((uintptr_t)q | (uintptr_t)k) & 7u) == 0u) &&
         ((((uintptr_t)v | (uintptr_t)out) & 3u) == 0u);
-    static const bool gdp_w8 = [] {
-        const char* e = std::getenv("STRATA_NC_GDP_W8");
-        return e && *e && std::atoi(e) != 0;
-    }();
     if (dk == 128 && (dv & 7) == 0 && aligned) {
-        if (gdp_w8) {
-            ncpdl::launch(k_gdp_recurrence_warp128x8_one, grid, dim3(256), 0, stream,
-                q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
-                decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
-        } else {
-            ncpdl::launch(k_gdp_recurrence_warp128x8, grid, dim3(128), 0, stream,
-                q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
-                decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
-        }
+        ncpdl::launch(k_gdp_recurrence_warp128x8, grid, dim3(128), 0, stream,
+            q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
+            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
         return;
     }
     k_gdp_recurrence_128x8<<<grid, 128, 0, stream>>>(
@@ -7870,116 +7798,6 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_warp_private(
 #endif
 }
 
-// Warp-private W1 prefill kernel with the original per-row accumulation order.
-// Mirrors k_mxfp4_w2_wmma_warp_private: each warp stages its own 16 output rows
-// and a private activation view for the routed tokens, then writes the fused
-// clamped-ReLU2 BF16 intermediate. No CTA-wide barrier inside the K loop.
-template <int MT>
-__global__ void __launch_bounds__(128) k_mxfp4_w1_wmma_warp_private(
-    const __nv_bfloat16* __restrict__ token_in,
-    const GpuExpertGroup* __restrict__ groups,
-    const int32_t* __restrict__ group_tok_ids,
-    __nv_bfloat16* __restrict__ inter_out,
-    int N, int K, float clamp_scale, float inv_clamp) {
-#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
-    constexpr int M_ROWS = MT * 16;
-    const GpuExpertGroup grp = groups[blockIdx.y];
-    const int cnt = grp.count;
-    if (cnt <= 0) return;
-    __shared__ __align__(16) uint4 sw[4][16][8];
-    __shared__ __align__(16) uint4 sa[4][16][8];
-    __shared__ uint8_t s_sc[4][2][16];
-    __shared__ int32_t s_toks[M_ROWS];
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int l16 = lane & 15;
-    const int hi = lane >> 4;
-    if (tid < cnt) s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
-    __syncthreads();
-    const int n_base = blockIdx.x * 64 + warp * 16;
-    const int grow = n_base + l16;
-    const bool wvalid = grow < N;
-    const int kb_all = K >> 6;
-    const uint8_t* gw = grp.w1_packed + (wvalid ? (size_t)grow * (size_t)(K >> 1) : 0);
-    const uint8_t* gs = grp.w1_scale + (wvalid ? (size_t)grow * (size_t)(K >> 5) : 0);
-    const int swz = l16 & 7;
-    const int active_mt = (cnt + 15) >> 4;
-    nc_f32x8 acc[MT];
-    #pragma unroll
-    for (int mi = 0; mi < MT; ++mi) {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) acc[mi][i] = 0.0f;
-    }
-    for (int kb = 0; kb < kb_all; ++kb) {
-        const uint4 raw = wvalid
-            ? __ldg(reinterpret_cast<const uint4*>(gw + (size_t)kb * 32u + (size_t)hi * 16u))
-            : make_uint4(0u, 0u, 0u, 0u);
-        uint32_t ow[4][4];
-        nc_mxfp4_u32_to_bf16x8(raw.x, ow[0]);
-        nc_mxfp4_u32_to_bf16x8(raw.y, ow[1]);
-        nc_mxfp4_u32_to_bf16x8(raw.z, ow[2]);
-        nc_mxfp4_u32_to_bf16x8(raw.w, ow[3]);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            sw[warp][l16][(hi * 4 + j) ^ swz] = make_uint4(ow[j][0], ow[j][1], ow[j][2], ow[j][3]);
-        }
-        s_sc[warp][hi][l16] = wvalid ? __ldg(gs + (size_t)kb * 2u + (size_t)hi) : (uint8_t)0;
-        #pragma unroll
-        for (int it = lane; it < M_ROWS * 8; it += 32) {
-            const int row = it >> 3;
-            const int chunk = it & 7;
-            uint4 av = make_uint4(0u, 0u, 0u, 0u);
-            if (row < cnt) {
-                const size_t xrow = (size_t)s_toks[row];
-                av = __ldg(reinterpret_cast<const uint4*>(
-                    token_in + xrow * (size_t)K + (size_t)(kb << 6) + (size_t)(chunk << 3)));
-            }
-            sa[warp][row][chunk ^ (row & 7)] = av;
-        }
-        __threadfence_block();
-        __syncwarp();
-        #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const nc_bf16x16 b0 = nc_lds_bf16_frag(sw[warp][l16], half * 2, l16);
-            const nc_bf16x16 b1 = nc_lds_bf16_frag(sw[warp][l16], half * 2 + 1, l16);
-            const float sc = wvalid ? 0.5f * d_e8m0_to_f32(s_sc[warp][half][l16]) : 0.0f;
-            #pragma unroll
-            for (int mi = 0; mi < MT; ++mi) {
-                if (mi >= active_mt) break;
-                const int a_row = mi * 16 + l16;
-                const nc_bf16x16 a0 = nc_lds_bf16_frag(sa[warp][a_row], half * 2, a_row);
-                const nc_bf16x16 a1 = nc_lds_bf16_frag(sa[warp][a_row], half * 2 + 1, a_row);
-                nc_f32x8 part = nc_wmma_bf16_zero();
-                part = nc_wmma_bf16(a0, b0, part);
-                part = nc_wmma_bf16(a1, b1, part);
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) acc[mi][i] = fmaf(part[i], sc, acc[mi][i]);
-            }
-        }
-        __threadfence_block();
-        __syncwarp();
-    }
-    if (!wvalid) return;
-    const int out_n = grow;
-    #pragma unroll
-    for (int mi = 0; mi < MT; ++mi) {
-        if (mi >= active_mt) break;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int m = mi * 16 + 2 * i + hi;
-            if (m < cnt) {
-                inter_out[(size_t)(grp.tok_offset + m) * (size_t)N + out_n] =
-                    nc_f32_to_bf16_dev(d_clamped_relu2(acc[mi][i], clamp_scale, inv_clamp));
-            }
-        }
-    }
-#else
-    (void)token_in; (void)groups; (void)group_tok_ids; (void)inter_out;
-    (void)N; (void)K; (void)clamp_scale; (void)inv_clamp;
-#endif
-}
-
 // Reduce private per-task FP32 W2 rows in ascending task order. token_task_ids
 // holds up to K task slots per token (or -1); the caller clears latent_accum
 // before the first batch and later spill batches add into the same rows.
@@ -8010,19 +7828,9 @@ static void launch_mxfp4_wmma_grouped(
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
     float* w2_partials = nullptr, const int32_t* token_task_ids = nullptr, int topk = 0, int n_tokens = 0) {
     dim3 g1((unsigned)((inter_dim + 63) / 64), (unsigned)n_groups);
-    static const bool w1_warp_private = [] {
-        const char* e = std::getenv("STRATA_NC_W1_WARP_PRIVATE");
-        return e && *e && std::atoi(e) != 0;
-    }();
-    if (w1_warp_private) {
-        k_mxfp4_w1_wmma_warp_private<MT><<<g1, 128, 0, stream>>>(
-            latent_in, d_groups, d_group_tok_ids, inter_scratch,
-            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
-    } else {
-        k_mxfp4_wmma_grouped<MT, true><<<g1, 128, 0, stream>>>(
-            latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr, nullptr,
-            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
-    }
+    k_mxfp4_wmma_grouped<MT, true><<<g1, 128, 0, stream>>>(
+        latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr, nullptr,
+        inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
     static const bool w2_warp_private = [] {
         const char* e = std::getenv("STRATA_NC_W2_WARP_PRIVATE");
         return e && *e && std::atoi(e) != 0;
