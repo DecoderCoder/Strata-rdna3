@@ -109,6 +109,11 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   blocks32, 13.98% all-zero. Diagnostic has one extra counting kernel only
   when enabled; default unchanged. Confirms column-major W2 high-end payoff
   (~1.84x isolated at 90% synthetic zeros); migration still open.
+- **Row-major Q8+sudot4 W2 benchmark** (`k_w2_row_q8`): same Q8 RMS as
+  `col_opt`, no layout change; 17.15/16.21/18.13/18.14/18.15 us vs BF16 row
+  19.76/19.66/19.71/19.72/19.71 = only 1.09–1.21x (1.09x at 91% zeros).
+  Not integrated: numerics change for ~0.9% decode at best; column zero-skip
+  is the real lever.
 - **Direct peer multi-CTA producer epilogue**: 96-CTA ring 17.9–20.0 us vs
   mapped-host 13.45 us; not integrated. Single-CTA peer read 8.58 us stays a
   candidate for publish-only producer + consumer fusion.
