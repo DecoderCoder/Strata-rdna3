@@ -1028,85 +1028,117 @@ inline bool q4_prefill_wmma_available() {
 #endif
 }
 
-template <typename OutT>
-__global__ void __launch_bounds__(64) k_q4_prefill_wmma(
+// Coalesced LDS-staged signed-INT4 x INT8 WMMA prefill.  One CTA covers
+// 64 output rows x MT*16 token rows; weight nibbles and activations are staged
+// once per K128 block into XOR-8 swizzled LDS, then MT exact-int32 WMMA
+// fragment chains consume them.  MT=8 halves/quarters the weight re-reads of
+// the old M32 tile for long prompts while keeping the same arithmetic order.
+template <typename OutT, int MT>
+__global__ void __launch_bounds__(128) k_q4_prefill_wmma_lds(
     const uint8_t* __restrict__ q, const __nv_bfloat16* __restrict__ sc,
     const int8_t* __restrict__ xh, const float* __restrict__ xsc,
     int M, int N, int K, OutT* __restrict__ y) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    const int lane = threadIdx.x & 31;
-    const int wn = threadIdx.x >> 5;      // two waves cover 32 output rows
+    constexpr int M_ROWS = MT * 16;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int l16 = lane & 15;
     const int hi = lane >> 4;
-    const int n0 = blockIdx.x * 32 + wn * 16;
-    const int m0 = blockIdx.y * 32;       // each wave covers 32 token rows (two 16-row fragments)
-    const int out_n = n0 + l16;
+    const int m0 = blockIdx.y * M_ROWS;
+    const int b_row = warp * 16 + l16;
+    const int out_n = blockIdx.x * 64 + b_row;
     const bool valid_n = out_n < N;
     const int KB = K >> 7;
-    const int t0 = m0 + l16;
-    const int t1 = m0 + 16 + l16;
-    const bool has1 = m0 + 16 < M;
-    const uint8_t* qrow = valid_n ? q + (size_t)out_n * (size_t)(K >> 1) : q;
-    const __nv_bfloat16* srow = valid_n ? sc + (size_t)out_n * (size_t)KB : sc;
+    const int wrow_id = tid >> 1;
+    const int whalf = tid & 1;
+    const int grow = blockIdx.x * 64 + wrow_id;
+    const bool wvalid = grow < N;
+    const uint8_t* gw = q + (wvalid ? (size_t)grow * (size_t)(K >> 1) : 0);
+    const __nv_bfloat16* gs = sc + (wvalid ? (size_t)grow * (size_t)KB : 0);
+    const int swz = wrow_id & 7;
 
-    float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    __shared__ __align__(16) uint4 sw[64][8];
+    __shared__ __align__(16) uint4 sa[M_ROWS][8];
+    __shared__ float s_wsc[64];
+    __shared__ float s_xsc[M_ROWS];
+
+    float acc[MT][8];
+    #pragma unroll
+    for (int mi = 0; mi < MT; ++mi)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[mi][i] = 0.0f;
+
     for (int kb = 0; kb < KB; ++kb) {
-        q4_i8v c0 = {0, 0, 0, 0, 0, 0, 0, 0};
-        q4_i8v c1 = {0, 0, 0, 0, 0, 0, 0, 0};
-        const int kbase = kb << 7;
+        const size_t woff = (size_t)kb * 64u + (size_t)whalf * 32u;
+        const uint4 r0 = wvalid ? __ldg(reinterpret_cast<const uint4*>(gw + woff)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 r1 = wvalid ? __ldg(reinterpret_cast<const uint4*>(gw + woff + 16u)) : make_uint4(0u, 0u, 0u, 0u);
+        sw[wrow_id][(whalf * 4 + 0) ^ swz] = make_uint4(
+            q4_unpack_lo(r0.x), q4_unpack_hi(r0.x), q4_unpack_lo(r0.y), q4_unpack_hi(r0.y));
+        sw[wrow_id][(whalf * 4 + 1) ^ swz] = make_uint4(
+            q4_unpack_lo(r0.z), q4_unpack_hi(r0.z), q4_unpack_lo(r0.w), q4_unpack_hi(r0.w));
+        sw[wrow_id][(whalf * 4 + 2) ^ swz] = make_uint4(
+            q4_unpack_lo(r1.x), q4_unpack_hi(r1.x), q4_unpack_lo(r1.y), q4_unpack_hi(r1.y));
+        sw[wrow_id][(whalf * 4 + 3) ^ swz] = make_uint4(
+            q4_unpack_lo(r1.z), q4_unpack_hi(r1.z), q4_unpack_lo(r1.w), q4_unpack_hi(r1.w));
+        if (whalf == 0) s_wsc[wrow_id] = wvalid ? nc_bf16_to_f32_dev(__ldg(gs + kb)) : 0.0f;
+
+        #pragma unroll
+        for (int it = tid; it < M_ROWS * 8; it += 128) {
+            const int row = it >> 3;
+            const int chunk = it & 7;
+            const int gm = m0 + row;
+            const uint4 av = (gm < M)
+                ? __ldg(reinterpret_cast<const uint4*>(xh + (size_t)gm * (size_t)K + (size_t)(kb << 7) + (size_t)(chunk << 4)))
+                : make_uint4(0u, 0u, 0u, 0u);
+            sa[row][chunk ^ (row & 7)] = av;
+        }
+        if (tid < M_ROWS) {
+            const int gm = m0 + tid;
+            s_xsc[tid] = (gm < M) ? xsc[(size_t)gm * (size_t)KB + kb] : 0.0f;
+        }
+        __syncthreads();
+
+        q4_i8v c[MT];
+        #pragma unroll
+        for (int mi = 0; mi < MT; ++mi) c[mi] = q4_i8v{0, 0, 0, 0, 0, 0, 0, 0};
         #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
-            const int k = kbase + (ks << 4);
-            const uint2 wv = valid_n ? __ldg(reinterpret_cast<const uint2*>(qrow + (size_t)(k >> 1)))
-                                     : make_uint2(0u, 0u);
-            const q4_i4v b = { (int)q4_unpack_lo(wv.x), (int)q4_unpack_hi(wv.x),
-                               (int)q4_unpack_lo(wv.y), (int)q4_unpack_hi(wv.y) };
-            const uint4 a0 = (t0 < M) ? __ldg(reinterpret_cast<const uint4*>(xh + (size_t)t0 * K + k))
-                                      : make_uint4(0u, 0u, 0u, 0u);
-            const q4_i4v av0 = { (int)a0.x, (int)a0.y, (int)a0.z, (int)a0.w };
-            c0 = q4_wmma_s8(av0, b, c0);
-            if (has1) {
-                const uint4 a1 = (t1 < M) ? __ldg(reinterpret_cast<const uint4*>(xh + (size_t)t1 * K + k))
-                                          : make_uint4(0u, 0u, 0u, 0u);
-                const q4_i4v av1 = { (int)a1.x, (int)a1.y, (int)a1.z, (int)a1.w };
-                c1 = q4_wmma_s8(av1, b, c1);
+            const uint4 bv = sw[b_row][ks ^ (b_row & 7)];
+            const q4_i4v b = {(int)bv.x, (int)bv.y, (int)bv.z, (int)bv.w};
+            #pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+                const int a_row = mi * 16 + l16;
+                const uint4 av = sa[a_row][ks ^ (a_row & 7)];
+                const q4_i4v af = {(int)av.x, (int)av.y, (int)av.z, (int)av.w};
+                c[mi] = q4_wmma_s8(af, b, c[mi]);
             }
         }
-        const float ws = valid_n ? nc_bf16_to_f32_dev(__ldg(srow + kb)) : 0.0f;
+        const float ws = valid_n ? s_wsc[b_row] : 0.0f;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int mt0 = m0 + 2 * i + hi;
-            if (mt0 < M) {
-                const float xs = xsc[(size_t)mt0 * (size_t)KB + kb];
-                acc0[i] = fmaf(ws * xs, i2f_fast(c0[i]), acc0[i]);
-            }
-            if (has1) {
-                const int mt1 = mt0 + 16;
-                if (mt1 < M) {
-                    const float xs = xsc[(size_t)mt1 * (size_t)KB + kb];
-                    acc1[i] = fmaf(ws * xs, i2f_fast(c1[i]), acc1[i]);
+        for (int mi = 0; mi < MT; ++mi) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int mt0 = mi * 16 + 2 * i + hi;
+                const int gm = m0 + mt0;
+                if (gm < M) {
+                    acc[mi][i] = fmaf(ws * s_xsc[mt0], i2f_fast(c[mi][i]), acc[mi][i]);
                 }
             }
         }
+        __syncthreads();
     }
     if (!valid_n) return;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int mt0 = m0 + 2 * i + hi;
-        if (mt0 < M) {
-            if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
-                y[(size_t)mt0 * N + out_n] = nc_f32_to_bf16_dev(acc0[i]);
-            else
-                y[(size_t)mt0 * N + out_n] = acc0[i];
-        }
-        if (has1) {
-            const int mt1 = mt0 + 16;
-            if (mt1 < M) {
+    for (int mi = 0; mi < MT; ++mi) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int gm = m0 + mi * 16 + 2 * i + hi;
+            if (gm < M) {
                 if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
-                    y[(size_t)mt1 * N + out_n] = nc_f32_to_bf16_dev(acc1[i]);
+                    y[(size_t)gm * (size_t)N + out_n] = nc_f32_to_bf16_dev(acc[mi][i]);
                 else
-                    y[(size_t)mt1 * N + out_n] = acc1[i];
+                    y[(size_t)gm * (size_t)N + out_n] = acc[mi][i];
             }
         }
     }
@@ -1256,15 +1288,15 @@ inline bool launch_q4_hip_prefill(
     int M, int N, int K, OutT* C, uint8_t* act_scratch, cudaStream_t stream,
     bool act_prepared) {
 #if defined(STRATA_USE_HIP)
-    if (M < 16 || act_scratch == nullptr || !q4_prefill_wmma_available()) return false;
+    if (M < 16 || act_scratch == nullptr || !q4_prefill_wmma_available() || (K & 127) != 0) return false;
     int8_t* xh = reinterpret_cast<int8_t*>(act_scratch);
     float* xsc = reinterpret_cast<float*>(xh + (size_t)M * (size_t)K);
     if (!act_prepared) {
         dim3 pg((unsigned)(K >> 7), (unsigned)M);
         k_s8k_act_prep<false><<<pg, 32, 0, stream>>>(A, K, xh, nullptr, xsc);
     }
-    dim3 grid((unsigned)((N + 31) / 32), (unsigned)((M + 31) / 32));
-    k_q4_prefill_wmma<OutT><<<grid, 64, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C);
+    dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64));
+    k_q4_prefill_wmma_lds<OutT, 4><<<grid, 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C);
     return true;
 #else
     (void)wq; (void)wsc; (void)A; (void)M; (void)N; (void)K; (void)C; (void)act_scratch;
