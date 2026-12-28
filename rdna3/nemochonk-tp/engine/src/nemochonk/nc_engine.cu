@@ -4245,7 +4245,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const bool allow_1024 = (opts.peer_device >= 0 || n_gpus > 1 || sum_free_b >= (20ULL << 30));
         if (headroom >= (8ULL << 30))                                        Tmax = 4096;
         else if (headroom >= (4ULL << 30))                                   Tmax = 2048;
-        else if (headroom >= (1536ULL << 20) || (allow_1024 && sum_free_b >= (12ULL << 30))) Tmax = 1024;
+        else if (headroom >= (1536ULL << 20) || (allow_1024 && headroom >= (1024ULL << 20))) Tmax = 1024;
+        else if (n_gpus > 1)                                                 Tmax = 192; // tight multi-GPU: 256 fails 816MiB slab on 2x24GiB
         else                                                                 Tmax = 256;
     }
     opts_.max_chunk = Tmax;
