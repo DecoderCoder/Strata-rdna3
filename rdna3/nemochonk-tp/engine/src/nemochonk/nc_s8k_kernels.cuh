@@ -325,7 +325,7 @@ __global__ void __launch_bounds__(128, 4) k_s8k_gemv_128_ar(
 // ---- Packed INT4 decode GEMV (K % 256 == 0): signed nibbles unpacked with
 // SWAR sign extension, INT8 activation prep from k_s8k_act_prep<false>. ----
 template <int MT, typename OutT, int NW, bool FusedAr>
-__global__ void __launch_bounds__(NW * 32, (NW <= 4) ? 4 : 2) k_q4_gemv_256(
+__global__ void __launch_bounds__(NW * 32, (NW <= 4) ? 4 : ((NW == 32) ? 1 : 2)) k_q4_gemv_256(
     const uint8_t* __restrict__ q, const __nv_bfloat16* __restrict__ sc,
     const int8_t* __restrict__ xh, const float* __restrict__ xsc,
     int M, int N, int K, OutT* __restrict__ y, NcTpProducerAr ar) {
@@ -333,6 +333,7 @@ __global__ void __launch_bounds__(NW * 32, (NW <= 4) ? 4 : 2) k_q4_gemv_256(
     const int lane = threadIdx.x & 31;
     const int row  = blockIdx.x * NW + warp;
     const bool valid = row < N;
+
     float acc[MT];
     #pragma unroll
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
@@ -1305,6 +1306,16 @@ inline bool launch_q4_hip_prefill(
 #endif
 }
 
+inline int q4_nw_override() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_NC_Q4_NW");
+        if (!e || !*e) return 0;
+        const int n = std::atoi(e);
+        return (n == 4 || n == 8 || n == 16 || n == 32) ? n : 0;
+    }();
+    return v;
+}
+
 }  // namespace s8k
 
 template <typename OutT>
@@ -1317,12 +1328,32 @@ inline void launch_q4_decode_impl(
     if (!act_prepared)
         s8k::k_s8k_act_prep<false><<<dim3(K >> 7, M), 32, 0, stream>>>(A, K, xh, nullptr, xsc);
     if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
-        if (ar != nullptr && ar->enabled && M == 1) {
-            if (N <= 2048) s8k::k_q4_gemv_256<1, OutT, 4, true><<<dim3((N + 3) / 4), 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar);
-            else if (K <= 1024) s8k::k_q4_gemv_256<1, OutT, 16, true><<<dim3((N + 15) / 16), 512, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar);
-            else           s8k::k_q4_gemv_256<1, OutT, 8, true><<<dim3((N + 7) / 8), 256, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar);
-            return;
+        if (M == 1) {
+            const int ov = s8k::q4_nw_override();
+            if (ov != 0) {
+                const dim3 go((N + ov - 1) / ov);
+                if (ar != nullptr && ar->enabled) {
+                    if (ov == 4) s8k::k_q4_gemv_256<1, OutT, 4, true><<<go, 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar);
+                    else if (ov == 16) s8k::k_q4_gemv_256<1, OutT, 16, true><<<go, 512, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar);
+                    else if (ov == 32) s8k::k_q4_gemv_256<1, OutT, 32, true><<<go, 1024, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar);
+                    else s8k::k_q4_gemv_256<1, OutT, 8, true><<<go, 256, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar);
+                } else {
+                    if (ov == 4) s8k::k_q4_gemv_256<1, OutT, 4, false><<<go, 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, NcTpProducerAr{});
+                    else if (ov == 16) s8k::k_q4_gemv_256<1, OutT, 16, false><<<go, 512, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, NcTpProducerAr{});
+                    else if (ov == 32) s8k::k_q4_gemv_256<1, OutT, 32, false><<<go, 1024, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, NcTpProducerAr{});
+                    else s8k::k_q4_gemv_256<1, OutT, 8, false><<<go, 256, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, NcTpProducerAr{});
+                }
+                return;
+            }
+            if (ar != nullptr && ar->enabled) {
+                s8k::k_q4_gemv_256<1, OutT, 32, true><<<dim3((N + 31) / 32), 1024, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar);
+                return;
+            }
         }
+    }
+    if (M == 1) {
+        s8k::k_q4_gemv_256<1, OutT, 32, false><<<dim3((N + 31) / 32), 1024, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, NcTpProducerAr{});
+        return;
     }
     if (K <= 1024 && N > 2048) {
         const dim3 g((N + 15) / 16);
