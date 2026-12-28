@@ -65,6 +65,13 @@ static bool nc_export_spill_stats_enabled() {
     return on;
 }
 
+static bool nc_direct_w2_deterministic() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_DET_W2");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    return on;
+}
 static bool nc_validate_deterministic() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_NC_DETERMINISTIC_VALIDATE");
@@ -253,6 +260,7 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         if (!(g.d_topk_wts      = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
         if (!(g.d_latent_in     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
         if (!(g.d_latent_accum  = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
+        if (!(g.d_expert_partials = g.dev_alloc<float>((size_t)K * (size_t)L, err))) return false;
         if (!(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
         if (!(g.d_moe_inter     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * K * I, err))) return false;
 
@@ -1979,7 +1987,8 @@ void NcEngine::tp_enqueue_whole_trunk_rank(int r, int T, bool is_sparse, int seq
                 nc_mxfp4_experts_gpu_direct_t1(
                     g.d_latent_in, m.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                     g.d_topk_ids, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
-                    E, K, L, I, cfg_.clamp_scale, g.stream, e0, e1);
+                    E, K, L, I, cfg_.clamp_scale, g.stream, e0, e1,
+                    nullptr, nullptr, nullptr, g.d_expert_partials, nc_direct_w2_deterministic());
             } else {
                 nc_mxfp4_experts_gpu_direct_small(
                     g.d_latent_in, m.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
@@ -2379,7 +2388,8 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
                         g.d_latent_in, m.moe.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                         g.d_topk_ids, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
                         E, K, L, I, cfg_.clamp_scale, g.stream,
-                        impl_->tp_exp_start[(size_t)r], impl_->tp_exp_end[(size_t)r]);
+                        impl_->tp_exp_start[(size_t)r], impl_->tp_exp_end[(size_t)r],
+                        nullptr, nullptr, nullptr, g.d_expert_partials, nc_direct_w2_deterministic());
                 } else {
                     nc_mxfp4_experts_gpu_direct_small(
                         g.d_latent_in, m.moe.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
@@ -2517,7 +2527,8 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
                 nc_mxfp4_experts_gpu_direct_t1(g.d_latent_in, m.moe.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                                                g.d_topk_ids, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
                                                E, K, L, I, cfg_.clamp_scale, g.stream,
-                                               impl_->tp_exp_start[(size_t)r], impl_->tp_exp_end[(size_t)r]);
+                                               impl_->tp_exp_start[(size_t)r], impl_->tp_exp_end[(size_t)r],
+                                               nullptr, nullptr, nullptr, g.d_expert_partials, nc_direct_w2_deterministic());
             } else {
                 nc_mxfp4_experts_gpu_direct_small(g.d_latent_in, m.moe.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                                                   g.d_topk_ids, g.d_topk_wts, g.d_groups, g.d_task_tok, g.d_task_wt,
@@ -3440,7 +3451,8 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                                                            d_e0, d_e1,
                                                            (spill_zc || phase_resident) ? m.d_tp_slot_map : nullptr,
                                                            (spill_zc || phase_resident) ? m.tp_host_spill : nullptr,
-                                                           (phase_resident && m.tp_phase_policy_enabled) ? m.d_policy_counts : nullptr);
+                                                           (phase_resident && m.tp_phase_policy_enabled) ? m.d_policy_counts : nullptr,
+                                                           g.d_expert_partials, nc_direct_w2_deterministic());
                             NC_CUDA_CHECK(cudaEventRecord(g.ev_routed_done, g.copy_stream));
                             if (phase_resident && m.tp_phase_stats_enabled &&
                                 m.d_phase_stats != nullptr && m.h_phase_stats != nullptr) {
@@ -3686,7 +3698,8 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                                                                    E, K, L, I, cfg_.clamp_scale, g.stream,
                                                                    e0_rank, e1_rank,
                                                                    (spill_zc || m.tp_phase_decode_resident) ? m.d_tp_slot_map : nullptr,
-                                                                   (spill_zc || m.tp_phase_decode_resident) ? m.tp_host_spill : nullptr);
+                                                                   (spill_zc || m.tp_phase_decode_resident) ? m.tp_host_spill : nullptr,
+                                                                   nullptr, g.d_expert_partials, nc_direct_w2_deterministic());
                                 } else {
                                     nc_mxfp4_experts_gpu_direct_small(g.d_latent_in, m.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                                                                       g.d_topk_ids, g.d_topk_wts, g.d_groups, g.d_task_tok, g.d_task_wt,

@@ -7693,6 +7693,52 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_direct_t1(
     }
 }
 
+// Diagnostic deterministic W2 accumulation for T=1: each routed task writes its
+// own FP32 partial instead of atomicAdd, then a fixed-order kernel sums tasks.
+__global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_direct_t1_det(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const uint8_t* __restrict__ expert_pool,
+    size_t eb_total, size_t off_w2, size_t off_s2,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_wts,
+    float* __restrict__ partials,
+    int exp_start, int exp_end, int latent_dim, int inter_dim, int K,
+    const int32_t* __restrict__ local_map, const uint8_t* __restrict__ host_spill) {
+    const int task_i = blockIdx.y;
+    const int e      = topk_ids[task_i];
+    if (e < exp_start || e >= exp_end) return;
+    const int wid    = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int row    = blockIdx.x * 4 + wid;
+    if (row >= latent_dim) return;
+    const int local = e - exp_start;
+    const int enc = local_map ? local_map[local] : local;
+    const uint8_t* base = (local_map && enc < 0)
+        ? host_spill + (size_t)(-enc - 1) * eb_total
+        : expert_pool + (size_t)(local_map ? enc : local) * eb_total;
+    const int n_blocks  = inter_dim >> 5;
+    const uint4* wp     = reinterpret_cast<const uint4*>(base + off_w2 + (int64_t)row * (inter_dim >> 1));
+    const uint8_t* sp   = base + off_s2 + (int64_t)row * n_blocks;
+    const uint4* xp     = reinterpret_cast<const uint4*>(inter_in + (int64_t)task_i * inter_dim);
+    float acc = 0.0f;
+    for (int blk = lane; blk < n_blocks; blk += 32) {
+        uint4 wv = nc_ld_cs_u4(wp + blk);
+        float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
+        acc += dot32_mxfp4_bf16(wv, sc_half, xp + (blk << 2));
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) partials[(size_t)task_i * (size_t)latent_dim + row] = acc * topk_wts[task_i];
+}
+
+__global__ void k_mxfp4_reduce_t1_partials(
+    const float* __restrict__ partials, int K, int latent_dim, float* __restrict__ latent_accum) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= latent_dim) return;
+    float s = 0.0f;
+    for (int k = 0; k < K; ++k) s += partials[(size_t)k * (size_t)latent_dim + row];
+    latent_accum[row] = s;
+}
+
 __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_direct_t1(
     const __nv_bfloat16* __restrict__ inter_in,
     const uint8_t* __restrict__ expert_pool,
@@ -7771,7 +7817,8 @@ void nc_mxfp4_experts_gpu_direct_t1(
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int E, int K, int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream, int exp_start, int exp_end,
-    const int32_t* d_local_map, const uint8_t* host_spill, uint64_t* policy_counts) {
+    const int32_t* d_local_map, const uint8_t* host_spill, uint64_t* policy_counts,
+    float* d_partials, bool deterministic_w2) {
     if (K <= 0) return;
     const int e1 = (exp_end < 0) ? E : exp_end;
     dim3 g1((inter_dim + 15) / 16, K);
@@ -7780,9 +7827,19 @@ void nc_mxfp4_experts_gpu_direct_t1(
         exp_start, e1, inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale, d_local_map, host_spill,
         reinterpret_cast<unsigned long long*>(policy_counts));
     dim3 g2((latent_dim + 3) / 4, K);
-    k_mxfp4_w2_accum_direct_t1<<<g2, 128, 0, stream>>>(
-        inter_scratch, d_expert_pool, eb_total, off_w2, off_s2, d_topk_ids, d_topk_wts, latent_accum,
-        exp_start, e1, latent_dim, inter_dim, d_local_map, host_spill);
+    const bool det = deterministic_w2 && d_partials != nullptr;
+    if (det) {
+        cudaMemsetAsync(d_partials, 0, (size_t)K * (size_t)latent_dim * sizeof(float), stream);
+        k_mxfp4_w2_accum_direct_t1_det<<<g2, 128, 0, stream>>>(
+            inter_scratch, d_expert_pool, eb_total, off_w2, off_s2, d_topk_ids, d_topk_wts,
+            d_partials, exp_start, e1, latent_dim, inter_dim, K, d_local_map, host_spill);
+        k_mxfp4_reduce_t1_partials<<<(latent_dim + 255) / 256, 256, 0, stream>>>(
+            d_partials, K, latent_dim, latent_accum);
+    } else {
+        k_mxfp4_w2_accum_direct_t1<<<g2, 128, 0, stream>>>(
+            inter_scratch, d_expert_pool, eb_total, off_w2, off_s2, d_topk_ids, d_topk_wts, latent_accum,
+            exp_start, e1, latent_dim, inter_dim, d_local_map, host_spill);
+    }
 }
 
 // Parallel O(1)-depth on-GPU deterministic deduplicator for T<=6, K<=16 (N<=64), EP-ranged [exp_start, exp_end)

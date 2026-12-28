@@ -399,7 +399,8 @@ void nc_mxfp4_experts_gpu_direct_t1(
     int E, int K, int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream, int exp_start = 0, int exp_end = -1,
     const int32_t* d_local_map = nullptr, const uint8_t* host_spill = nullptr,
-    uint64_t* policy_counts = nullptr);
+    uint64_t* policy_counts = nullptr, float* d_partials = nullptr,
+    bool deterministic_w2 = false);
 
 void nc_mxfp4_experts_gpu_direct_small(
     const __nv_bfloat16* latent_in,

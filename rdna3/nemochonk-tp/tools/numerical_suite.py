@@ -147,7 +147,7 @@ def sha256(path):
     return h.hexdigest()
 
 
-def base_env(force_wy=True, det=False, chunk=128):
+def base_env(force_wy=True, det=False, chunk=128, extra_env=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("STRATA_NC_")}
     env.setdefault("LD_LIBRARY_PATH", ROCM_LD)
     env.update(
@@ -167,6 +167,8 @@ def base_env(force_wy=True, det=False, chunk=128):
     if force_wy:
         env["STRATA_NC_GDP_WY_MIN_T"] = str(chunk)
         env["STRATA_NC_GDP_SCAN"] = "0"
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
@@ -178,7 +180,8 @@ def common_args(model, chunk=128):
     ]
 
 
-def run_teacher(binary, model, prompts, workdir, tag, force_wy=True, det=False, chunk=128, timeout=1800):
+def run_teacher(binary, model, prompts, workdir, tag, force_wy=True, det=False, chunk=128, timeout=1800,
+                extra_env=None):
     pfile = workdir / f"prompts_{tag}.txt"
     with open(pfile, "w", encoding="utf-8") as f:
         f.write("# Per-line prefix directives select prefill length before teacher forcing.\n")
@@ -186,7 +189,7 @@ def run_teacher(binary, model, prompts, workdir, tag, force_wy=True, det=False, 
             f.write(f"@prefix {prefix}\n")
             f.write(text.replace("\n", " ") + "\n")
     cap = workdir / f"{tag}.logits"
-    env = base_env(force_wy, det, chunk)
+    env = base_env(force_wy, det, chunk, extra_env)
     env["STRATA_NC_ENABLE_LOGIT_CAPTURE"] = "1"
     env["STRATA_NC_LOGIT_CAPTURE_PATH"] = str(cap)
     cmd = [str(binary)] + common_args(model, chunk) + ["--teacher-force-file", str(pfile)]
@@ -270,6 +273,9 @@ def compare_captures(a_res, b_res, prompts, out_prefix):
     metrics = []
     per_prompt = {}
     steps = 0
+    top1_disagreements = 0
+    first_top1_divergence = None
+    worst_kl = None
     for (sa, pa, ca, va), (sb, pb, cb, vb), (pidx, pos, target) in zip(
             parse_capture_records(a_res["cap"]), parse_capture_records(b_res["cap"]), exp):
         if (pa, ca) != (pos, 1) or (pb, cb) != (pos, 1):
@@ -314,6 +320,20 @@ def compare_captures(a_res, b_res, prompts, out_prefix):
         metrics.append(m)
         per_prompt.setdefault(pidx, []).append(m)
         steps += 1
+        if topa1 != topb1:
+            top1_disagreements += 1
+            if first_top1_divergence is None:
+                first_top1_divergence = {
+                    "prompt_index": pidx, "prompt": prompts[pidx][0], "pos": pos,
+                    "target": int(target), "ref_top1": topa1, "cand_top1": topb1,
+                    "kl_sym": float(kl_ab + kl_ba), "max_abs": max_abs,
+                }
+        if worst_kl is None or (kl_ab + kl_ba) > worst_kl["kl_sym"]:
+            worst_kl = {
+                "prompt_index": pidx, "prompt": prompts[pidx][0], "pos": pos,
+                "kl_sym": float(kl_ab + kl_ba), "kl_ab": kl_ab, "kl_ba": kl_ba,
+                "max_abs": max_abs,
+            }
     def agg(ms):
         if not ms:
             return {}
@@ -344,7 +364,12 @@ def compare_captures(a_res, b_res, prompts, out_prefix):
             "perplexity_a": perplexity_a, "perplexity_b": perplexity_b,
             "perplexity_delta": perplexity_b - perplexity_a,
         }
-    result = {"total": agg(metrics), "per_prompt": {}}
+    result = {
+        "total": agg(metrics), "per_prompt": {},
+        "top1_disagreements": top1_disagreements,
+        "first_top1_divergence": first_top1_divergence,
+        "worst_kl_position": worst_kl,
+    }
     for pidx, ms in sorted(per_prompt.items()):
         label = prompts[pidx][0]
         result["per_prompt"][label] = agg(ms)
@@ -352,8 +377,8 @@ def compare_captures(a_res, b_res, prompts, out_prefix):
 
 
 def run_generate(binary, model, prompt_file, tag, workdir, temp, top_p, seed, gen_n,
-                 force_wy=True, det=False, chunk=128, timeout=1800):
-    env = base_env(force_wy, det, chunk)
+                 force_wy=True, det=False, chunk=128, timeout=1800, extra_env=None):
+    env = base_env(force_wy, det, chunk, extra_env)
     cmd = [str(binary)] + common_args(model, chunk) + [
         "--batch-generate-file", str(prompt_file), "--gen", str(gen_n),
         "--temp", str(temp), "--top-p", str(top_p), "--min-p", "0.005", "--seed", str(seed),
@@ -394,7 +419,16 @@ def main():
     ap.add_argument("--skip-generation", action="store_true")
     ap.add_argument("--keep-captures", action="store_true")
     ap.add_argument("--gen-tokens", type=int, default=32)
+    ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra environment for both binaries (repeatable)")
+    ap.add_argument("--extra-reference-repeats", type=int, default=0)
     args = ap.parse_args()
+    extra_env = {}
+    for item in args.env:
+        if "=" not in item:
+            ap.error(f"--env expects KEY=VALUE, got {item!r}")
+        k, v = item.split("=", 1)
+        extra_env[k] = v
     prompts = prompt_set()
     args.workdir.mkdir(parents=True, exist_ok=True)
     force_wy = not args.no_force_wy
@@ -402,17 +436,25 @@ def main():
         "reference": str(args.reference), "candidate": str(args.candidate),
         "reference_sha256": sha256(args.reference), "candidate_sha256": sha256(args.candidate),
         "model": str(args.model), "force_wy": force_wy, "det": args.det, "chunk": args.chunk,
+        "extra_env": extra_env,
         "prompts": [{"label": l, "prefix": p} for l, _t, p in prompts],
     }
-    ref = run_teacher(args.reference, args.model, prompts, args.workdir, "reference", force_wy, args.det, args.chunk)
+    ref = run_teacher(args.reference, args.model, prompts, args.workdir, "reference", force_wy, args.det, args.chunk, extra_env=extra_env)
     copy_candidate = args.reference if (args.skip_candidate_repeat and args.candidate.resolve() == args.reference.resolve()) else args.candidate
-    cand = run_teacher(copy_candidate, args.model, prompts, args.workdir, "candidate", force_wy, args.det, args.chunk)
+    cand = run_teacher(copy_candidate, args.model, prompts, args.workdir, "candidate", force_wy, args.det, args.chunk, extra_env=extra_env)
     report["reference_positions"] = ref["total_pos"]
     report["candidate_positions"] = cand["total_pos"]
     report["candidate_vs_reference"] = compare_captures(ref, cand, prompts, "cand_ref")
     if args.reference_repeat:
-        ref2 = run_teacher(args.reference, args.model, prompts, args.workdir, "reference_repeat", force_wy, args.det, args.chunk)
+        ref2 = run_teacher(args.reference, args.model, prompts, args.workdir, "reference_repeat", force_wy, args.det, args.chunk, extra_env=extra_env)
         report["reference_repeat_vs_reference"] = compare_captures(ref, ref2, prompts, "ref_repeat")
+        extra_refs = []
+        for ri in range(args.extra_reference_repeats):
+            rr = run_teacher(args.reference, args.model, prompts, args.workdir,
+                             f"reference_repeat{ri + 2}", force_wy, args.det, args.chunk, extra_env=extra_env)
+            extra_refs.append(compare_captures(ref, rr, prompts, f"ref_repeat{ri + 2}"))
+        if extra_refs:
+            report["extra_reference_repeats_vs_reference"] = extra_refs
     if not args.skip_generation:
         gen_file = args.workdir / "generation_prompts.txt"
         with open(gen_file, "w", encoding="utf-8") as f:
@@ -426,9 +468,9 @@ def main():
         ]
         for name, temp, top_p, seed, ntok in modes:
             rag = run_generate(args.reference, args.model, gen_file, f"ref_{name}", args.workdir,
-                               temp, top_p, seed, ntok, force_wy, args.det, args.chunk)
+                               temp, top_p, seed, ntok, force_wy, args.det, args.chunk, extra_env=extra_env)
             cag = run_generate(args.candidate, args.model, gen_file, f"cand_{name}", args.workdir,
-                               temp, top_p, seed, ntok, force_wy, args.det, args.chunk)
+                               temp, top_p, seed, ntok, force_wy, args.det, args.chunk, extra_env=extra_env)
             per = {}
             exact = 0
             total_tokens = 0

@@ -595,6 +595,7 @@ struct GpuCtx {
     __nv_bfloat16* d_latent_in = nullptr;
     float*         d_latent_in_f32 = nullptr;
     float*         d_latent_accum = nullptr;
+    float*         d_expert_partials = nullptr; // diagnostic deterministic T=1 W2 accumulation
     float*         d_latent_cpu_in = nullptr;
     __nv_bfloat16* d_latent_normed = nullptr;
     __nv_bfloat16* d_moe_inter = nullptr;
