@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "legacy_seed": 4242,
+  "generation": "legacy seed stream frozen; each fixture loaded independently",
+  "read": {
+    "name": "25k retrieval",
+    "tag": "read_25k",
+    "prompt_file": "prompts/hamburg_prompt.txt",
+    "prompt_sha256": "a61a7c4239e4609abb9757cbc5d97e4d7b9889405a9389d33aa172bfcb5544a1",
+    "prompt_bytes": 95133,
+    "prompt_chars": 95133,
+    "expected_answer": "34236",
+    "expected_token_count": 24287,
+    "run_prefix": 0.5155437178436715,
+    "half_chars": 47500,
+    "read_chars": 25000,
+    "source_files": [
+      "session_engine.cpp",
+      "batch_round.cpp",
+      "protocol.cpp"
+    ],
+    "source_sha256": {
+      "session_engine.cpp": "7bb7294e00e5a09c21104909216b7dc14a3b333c0d21012af13dc355d31996ca",
+      "batch_round.cpp": "5e28fca77978e557bea051c6dc67c402fee223c428363b3bccf4702e23581f86",
+      "protocol.cpp": "4a721badbe1c13696ce5d20fd441984b022cfdbc5708e1ef79f8b85526f9124b"
+    }
+  },
+  "writes": [
+    {
+      "name": "reasoning 1",
+      "tag": "write_reasoning_1",
+      "thinking": true,
+      "prompt_file": "prompts/write_reasoning_1.txt",
+      "prompt_sha256": "7ae8f007be7e5cfa4ff0c2846d99ff67c8a21852096f39b0d350b2ac11fbaf05",
+      "prompt_bytes": 199
+    },
+    {
+      "name": "reasoning 2",
+      "tag": "write_reasoning_2",
+      "thinking": true,
+      "prompt_file": "prompts/write_reasoning_2.txt",
+      "prompt_sha256": "a65fbfdafdf2e23dfec089a81489825055af0e8e309e96b805354224ab253948",
+      "prompt_bytes": 181
+    },
+    {
+      "name": "new code",
+      "tag": "write_new_code",
+      "thinking": false,
+      "prompt_file": "prompts/write_new_code.txt",
+      "prompt_sha256": "e7c26ecce8d870495b1306ed9fb17a617b53dc6ff0a6602728ca23641eb49f6d",
+      "prompt_bytes": 123
+    },
+    {
+      "name": "edit a file",
+      "tag": "write_edit_a_file",
+      "thinking": false,
+      "prompt_file": "prompts/write_edit_a_file.txt",
+      "prompt_sha256": "38e18d34232acf9e31916018cca847c98e541df001c3eeefe80b7b1899b98abb",
+      "prompt_bytes": 4607
+    },
+    {
+      "name": "json",
+      "tag": "write_json",
+      "thinking": false,
+      "prompt_file": "prompts/write_json.txt",
+      "prompt_sha256": "a15f92d2be02089f19c1075bdbc874c769d2850e86c3700136fa1a5183a61428",
+      "prompt_bytes": 162
+    },
+    {
+      "name": "prose",
+      "tag": "write_prose",
+      "thinking": false,
+      "prompt_file": "prompts/write_prose.txt",
+      "prompt_sha256": "2fbace7efd261cded1750d18a118772d295ddbcbc1c96b6435f3e051471bfd4d",
+      "prompt_bytes": 87
+    }
+  ]
+}

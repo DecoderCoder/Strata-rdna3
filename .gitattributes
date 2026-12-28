@@ -25,3 +25,6 @@ docker/compose/* text eol=lf
 
 # Apple tools (codesign, plutil) read these: LF only, wherever the repository is cloned
 *.plist text eol=lf
+
+# Phase 5 Krater fixture prompts/sources are hashed byte-for-byte
+rdna3/nemochonk-tp/tools/fixtures/krater/** -text
