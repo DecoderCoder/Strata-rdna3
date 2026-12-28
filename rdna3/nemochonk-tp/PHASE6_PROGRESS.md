@@ -5,8 +5,11 @@ Updated: 2026-12-28 (final validation)
 ## Git / artifacts / binary
 
 - Branch `perf/nemochonk-phase`; preserved base `4fdb3674` plus existing docs
-  commits `b2277de7` and `21760f4c`; Phase 6 implementation/docs commit follows
-  this checkpoint (hash in final report/commit log).
+  commits `b2277de7` and `21760f4c`; Phase 6 implementation commit
+  **`9018e0764b8821aa8bba0600a513f07348c7f5cf`** (pushed to fork
+  `DecoderCoder/Strata-rdna3`). A final docs-only commit records the completed
+  validation/hashes on top of it; implementation binary hash is
+  `ce3c0048123e47aec20d9f5c57508322bc87a487c8dd598b13f78ea3a1ce9604`.
 - Frozen corrected Phase 5 reference: `results-opt/phase6/ref-phase5-4fdb3674`
   SHA-256 `69f2c534f4a4a24d98dbaf8e6dfae85d7c7122210560701125ac233f9c6c5b81`
   (Release, ROCm 10.2, gfx1100, clean `4fdb3674` source).
