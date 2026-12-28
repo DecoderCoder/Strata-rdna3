@@ -261,3 +261,39 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   account for a small fraction of decode and no CPU expert execution is active
   in the resident path.
 - Windows-specific fixes are out of scope for the Linux server.
+
+## Implemented and validated in Phase 4
+
+Full report: [PHASE4.md](PHASE4.md); trace breakdown:
+[PREFILL_BOTTLENECK_ANALYSIS.md](PREFILL_BOTTLENECK_ANALYSIS.md); source matrix:
+[KRATER_OPTIMIZATION_MATRIX.md](KRATER_OPTIMIZATION_MATRIX.md).
+
+- **Warp-private, order-preserving W2 prefill** (`2067d782`, fence fix
+  `afa811e3`, default `27ade982`): each of four warps owns 16 output rows with
+  private XOR-8 LDS staging and explicit block memory fence plus warp sync.
+  Removes CTA-wide K-loop barriers that made generic W2 3.1-3.2x slower than
+  equal-work W1. Isolated W2 1,600 ->926 us/call (1.73x); 1K trace raw kernel
+  sum per GPU 418.05 ->338.83 ms. Default-on gfx1100; opt-out
+  `STRATA_NC_W2_WARP_PRIVATE=0`.
+- **Deterministic private W2 prefill combine** (`f7c07a2b`, default `27ade982`):
+  weighted per-task FP32 rows in unused tail of `d_moe_inter`, inverse token/task
+  slots, fixed-order `k_mxfp4_w2_partial_reduce`. 890 positions bit-identical vs
+  generic private reference (top-1/5/10=1.0, KL=0, max abs=0); repeated runs
+  deterministic. Cost ~0.5% vs atomic. `STRATA_NC_PREFILL_W2_PARTIALS=0` opt-out.
+- **Dense Q4 MT=2 default** (`272056d9`, default/cleanup `27ade982`): lower
+  VGPR152/LDS vs MT4 VGPR200, ~+1.3-1.6% resident prefill; exact integer math
+  order unchanged. Selector `STRATA_NC_Q4_MT=1|2|4`.
+- **Three alternating A/B resident pairs vs frozen `2744be6a`** chunk256:
+  1K 2,077.17 ->2,506.21 tok/s (+20.65%); 4K 2,032.09 ->2,468.81 (+21.49%);
+  8K 1,983.22 ->2,398.65 (+20.95%). Candidate decode raw256 ~172.5 vs ref173.03
+  (noise), raw1024 170.62, chat256 prefill2,240.01 (+~22.7% vs Phase3 chat) /
+  decode168.87 tok/s.
+- **Phase long prompts** candidate 16K/28.65K/32.7K medians 3,014.65/2,944.37/
+  2,930.07 tok/s vs same-session ref 2,978.66/2,856.26/2,826.77 (+1.2/+3.1/
+  +3.7%, candidate twice/ref once scouting, not 3 pairs).
+- **Experimental selectable K-sliced W2** (`b5a0df8f`):
+  `STRATA_NC_W2_SLICED=1` ~2,638-2,642 tok/s at1K, but not bit-exact vs old
+  order (top1 0.997753, KL mean0.00173/0.00181; top5 overlap0.891). Opt-in only,
+  not production default, not claimed parity. `nc_w2_prefill_test` (`07580f0a`)
+  added analytic GPU regression; ctest5/5 pass. Final report documents rejected
+  atomic-only generic, Q4 W8, W1 private, GDP one-row/warp and forced WY.

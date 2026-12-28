@@ -8,6 +8,9 @@ shared Strata web UI are supplied by a separate branch so GUI integration and th
 port can be reviewed and merged independently.
 
 For the current TP2 fork, see [Phase residency and benchmark results](PHASE.md).
+Phase 4 prefill performance, validation and bottlenecks are in
+[PHASE4.md](PHASE4.md), [PREFILL_BOTTLENECK_ANALYSIS.md](PREFILL_BOTTLENECK_ANALYSIS.md)
+and [KRATER_OPTIMIZATION_MATRIX.md](KRATER_OPTIMIZATION_MATRIX.md).
 For a short request that fits entirely in VRAM, use the [resident settings](#run).
 
 ## Performance progression

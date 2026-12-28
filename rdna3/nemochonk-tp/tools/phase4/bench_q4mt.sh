@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -uo pipefail
+R=/home/decode/AI/strata-rdna3
+B=$R/build-nemochonk-phase-compact
+OUT=$B/results-opt/phase4/q4_mt
+mkdir -p "$OUT"
+cd "$B"
+export LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib:/opt/rocm/lib:${LD_LIBRARY_PATH:-}
+export HIP_VISIBLE_DEVICES=0,1 GPU_MAX_HW_QUEUES=8 STRATA_NO_ARENA_THP=1
+export STRATA_NC_DENSE_Q8=1 STRATA_NC_DENSE_Q4=1 STRATA_NC_PROGRESS=0
+export STRATA_NC_ENABLE_SPILL_STATS=0 STRATA_NC_Q4_WMMA_DECODE=0
+export STRATA_NC_TP_SPILL=0 STRATA_NC_TP_SPILL_STAGE=20 STRATA_NC_TP_PHASE_RESIDENT=0
+export STRATA_NC_W2_WARP_PRIVATE=1 STRATA_NC_W2_SLICED=0 STRATA_NC_PREFILL_W2_PARTIALS=1
+MODEL=/home/decode/AI/models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF/MXFP4_MOE
+for mt in 4 2 1; do
+  tag="mt_${mt}_$(date +%H%M%S)"
+  echo "=== q4_mt=$mt $tag ==="
+  env STRATA_NC_Q4_MT=$mt timeout -k 10 150 ./strata-nemochonk-pr --model "$MODEL" --gen 1 --gpus 2 --tp 2 --ctx 8192 --chunk 256 --mtp 0 --cuda-graph 0 --cpu-threads 32 --reasoning low --temp 0 --kv bf16 --bench --pp 1024,4096,8192 --tg 0 --repeats 1 > "$OUT/${tag}.out" 2> "$OUT/${tag}.err"
+  echo rc=$?
+  cat "$OUT/${tag}.out"
+  grep -aE 'ERROR|WARN|fault|OOM|cudaError|hipError' "$OUT/${tag}.err" | tail -3
+done
