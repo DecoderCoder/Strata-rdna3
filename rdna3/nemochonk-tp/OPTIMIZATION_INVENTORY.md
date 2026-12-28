@@ -86,6 +86,21 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   replacement. Single-CTA peer read 8.58 us remains candidate for future
   publish-only + consumer-fused reduction.
 
+## Rejected in Phase 3 (measured)
+
+- **Fused wide-RMSNorm + first Q4 dense projection**
+  (`k_q4_gemv_256_wideprep`, round 3): every CTA redundantly ran the two-pass
+  3-stream norm over 36 KiB; raw256 single 169.45 tok/s vs 170.60 baseline
+  single / 170.90 median with it off (~0.7% slower). Fully reverted, no env
+  switch shipped. Needs cross-CTA sharing/new hypothesis before retry.
+- **Direct peer multi-CTA producer epilogue**: 96-CTA ring 17.9–20.0 us vs
+  mapped-host 13.45 us; not integrated. Single-CTA peer read 8.58 us stays a
+  candidate for publish-only producer + consumer fusion.
+- **Selective dense replication** analysed and deferred: K-sharded output
+  projection replication replaces one 6 KiB reduce with a smaller input
+  all-gather, same sync count; full dense FFN replication only removes 4 of
+  72 reductions for ~19 MiB/GPU extra and doubled dense compute.
+
 ## Partially implemented / experimental
 
 - Paged host KV and compact INT8 indexer are implemented and unit-tested but

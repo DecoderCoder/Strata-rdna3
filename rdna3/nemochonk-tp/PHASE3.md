@@ -143,6 +143,21 @@ expert hits. Phase 2 chunk128 chat was ~1542 tok/s prefill and 163.35 tok/s
 decode (prefill 0.669 s + decode 1.567 s = 2.236 s vs 2.088 s here, ~6.6%
 lower request latency). This is a single run, not an alternating pair.
 
+Rejected experiment (round 3): `k_q4_gemv_256_wideprep` fused the whole
+3-stream `wide_read_rmsnorm` + first Q4 dense projection (mixer w_fused_in,
+dense/shared w1) into one kernel. Only warps 0..7 recomputed the norm in two
+passes and quantized into shared memory; every one of the 64–96 CTAs repeated
+the 36 KiB stream reads and norm arithmetic. Raw256 single run with it on was
+169.45 tok/s versus 170.60 baseline single / 170.90 three-pair median with it
+off (~0.7% slower). Source changes were fully reverted (`git reset`/checkout),
+the env switch was not shipped, and the final binary rebuild was verified.
+Do not retry this shape without sharing the norm across CTAs or another new
+hypothesis. A final-binary profile (`decode_profile_final.json`) was noisy on
+GPU 0 barrier kernels (window 562.9 ms) but showed the new float prep kernel
+on GPU 1 at 12.45 us avg versus the old float Q4 12.0 us + separate act_prep
+3.58 us, matching the measured ~1% float-extension gain; the earlier
+`decode_profile_p4_bf16.json` is the stable profiling reference.
+
 ## 2. Critical-path profile at the fixed tree
 
 `rocprofv3 --kernel-trace --memory-copy-trace` on raw64 (`--ids 1,21424 --gen
