@@ -41,6 +41,7 @@ struct NcTpAllReduce {
     static constexpr size_t LARGE_BUF_BYTES = 32 * 1024 * 1024;   // 32 MiB staging per pair master
     static constexpr int LARGE_MAX_CHUNKS = 8;
 
+    size_t large_buf_bytes = LARGE_BUF_BYTES;
     bool initialized = false;
     int tp_size = 1;                 // 1, 2, or 4
     int dev_ids[MAX_RANKS] = {0, 1, 2, 3};
@@ -76,7 +77,7 @@ struct NcTpAllReduce {
     cudaEvent_t  ev_done[2]             = {};
 
     // Initialize for 2 or 4 GPUs. Reorders nothing externally; validates peer access for pairs (0,1) and (2,3).
-    bool init(const std::vector<int>& gpus, std::string& err);
+    bool init(const std::vector<int>& gpus, std::string& err, size_t max_payload_bytes = LARGE_BUF_BYTES);
     void destroy();
 
     ~NcTpAllReduce() { destroy(); }

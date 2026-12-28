@@ -568,13 +568,17 @@ __global__ void k_ar_add_f32_bcast(float* __restrict__ dst,
 // ============================================================================
 // Host Management Methods
 // ============================================================================
-bool NcTpAllReduce::init(const std::vector<int>& gpus, std::string& err) {
+bool NcTpAllReduce::init(const std::vector<int>& gpus, std::string& err, size_t max_payload_bytes) {
     destroy();
     const int n = (int)gpus.size();
     if (n != 2 && n != 4) {
         err = "NcTpAllReduce supports tp_size 2 or 4 (got " + std::to_string(n) + ")";
         return false;
     }
+    // TP2 transfers a single BF16 or F32 tensor at a time. Larger requests
+    // are sliced below. TP4 also has host staging and keeps the full buffer.
+    large_buf_bytes = n == 2 ? std::min(LARGE_BUF_BYTES, std::max<size_t>(1u << 20, max_payload_bytes))
+                             : LARGE_BUF_BYTES;
     tp_size = n;
     for (int r = 0; r < n; ++r) dev_ids[r] = gpus[r];
 
@@ -691,7 +695,7 @@ bool NcTpAllReduce::init(const std::vector<int>& gpus, std::string& err) {
     if (n == 2) {
         for (int r = 0; r < 2; ++r) {
             cudaSetDevice(dev_ids[r]);
-            if (cudaMalloc(&d_large_peer[r], LARGE_BUF_BYTES) != cudaSuccess) {
+            if (cudaMalloc(&d_large_peer[r], large_buf_bytes) != cudaSuccess) {
                 cudaSetDevice(prev_dev);
                 destroy();
                 err = "NcTpAllReduce: cudaMalloc large peer buf failed";
@@ -886,7 +890,7 @@ void nc_ar_large_impl(const NcTpAllReduce& ar, T* const* ptrs, int64_t n_elems,
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
 
-    const int64_t max_slice_elems = (int64_t)(NcTpAllReduce::LARGE_BUF_BYTES / sizeof(T)) & ~int64_t(15);
+    const int64_t max_slice_elems = (int64_t)(ar.large_buf_bytes / sizeof(T)) & ~int64_t(15);
 
     for (int64_t slice_off = 0; slice_off < n_elems; slice_off += max_slice_elems) {
         const int64_t slice_cnt = std::min(max_slice_elems, n_elems - slice_off);

@@ -796,6 +796,12 @@ struct GpuCtx {
             if (h_promo_ring[i])  { cudaFreeHost(h_promo_ring[i]); h_promo_ring[i] = nullptr; }
         }
         for (int i = 0; i < 2; ++i) {
+            if (h_spill_groups[i]) { cudaFreeHost(h_spill_groups[i]); h_spill_groups[i] = nullptr; }
+            if (h_spill_tok[i]) { cudaFreeHost(h_spill_tok[i]); h_spill_tok[i] = nullptr; }
+            if (h_spill_wt[i]) { cudaFreeHost(h_spill_wt[i]); h_spill_wt[i] = nullptr; }
+            if (ev_spill_ready[i]) { cudaEventDestroy(ev_spill_ready[i]); ev_spill_ready[i] = nullptr; }
+            if (ev_spill_done[i]) { cudaEventDestroy(ev_spill_done[i]); ev_spill_done[i] = nullptr; }
+            if (ev_spill_desc[i]) { cudaEventDestroy(ev_spill_desc[i]); ev_spill_desc[i] = nullptr; }
             if (ev_kv_prefetch[i]) { cudaEventDestroy(ev_kv_prefetch[i]); ev_kv_prefetch[i] = nullptr; }
             if (ev_kv_stage_free[i]) { cudaEventDestroy(ev_kv_stage_free[i]); ev_kv_stage_free[i] = nullptr; }
             kv_host_stage[i] = nullptr;
@@ -3780,6 +3786,10 @@ void NcEngine::unload() {
     for (size_t rr = 0; rr < impl_->tp_blocks.size(); ++rr) {
         if (rr < impl_->gpus.size()) cudaSetDevice(impl_->gpus[rr].dev_id);
         for (auto& bw : impl_->tp_blocks[rr]) {
+            if (bw.moe.ev_spill_copy_start) { cudaEventDestroy(bw.moe.ev_spill_copy_start); bw.moe.ev_spill_copy_start = nullptr; }
+            if (bw.moe.ev_spill_copy_end) { cudaEventDestroy(bw.moe.ev_spill_copy_end); bw.moe.ev_spill_copy_end = nullptr; }
+            if (bw.moe.ev_spill_wait_start) { cudaEventDestroy(bw.moe.ev_spill_wait_start); bw.moe.ev_spill_wait_start = nullptr; }
+            if (bw.moe.ev_spill_wait_end) { cudaEventDestroy(bw.moe.ev_spill_wait_end); bw.moe.ev_spill_wait_end = nullptr; }
             if (bw.moe.ev_ring_copy_start) { cudaEventDestroy(bw.moe.ev_ring_copy_start); bw.moe.ev_ring_copy_start = nullptr; }
             if (bw.moe.ev_ring_copy_end) { cudaEventDestroy(bw.moe.ev_ring_copy_end); bw.moe.ev_ring_copy_end = nullptr; }
             if (bw.moe.tp_host_spill) {

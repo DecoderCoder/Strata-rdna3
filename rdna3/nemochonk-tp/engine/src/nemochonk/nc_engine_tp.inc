@@ -118,7 +118,11 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         return false;
     }
 
-    if (!impl_->tp_ar.init(opts.gpu_ids, err)) return false;
+    const size_t max_ar_bytes = (size_t)Tmax * std::max((size_t)H * sizeof(__nv_bfloat16),
+                                                       (size_t)L * sizeof(float));
+    if (!impl_->tp_ar.init(opts.gpu_ids, err, max_ar_bytes)) return false;
+    if (TP == 2) std::fprintf(stderr, "[nc-tp] allreduce staging per rank: %zu bytes\n",
+                              impl_->tp_ar.large_buf_bytes);
     impl_->tp_pool.start(opts.gpu_ids);
     const bool kv_host_cfg = [] {
         const char* e = std::getenv("STRATA_NC_KV_HOST");
@@ -978,6 +982,11 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
     const bool tp_eprof_ok = (tp_spill_req > 0) &&
         Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, impl_->eprof_counts);
     if (tp_spill_req > 0) {
+        // A replay would bypass host routing and reuse stale expert slots.
+        if (impl_->seg_graphs_on) {
+            impl_->seg_graphs_on = false;
+            std::fprintf(stderr, "[nc-tp] disabling graph replay for expert spill\n");
+        }
         std::fprintf(stderr, "[nc-tp] spill tier: profile=%s (%s), geometries requested spill=%d stage=%s\n",
                      impl_->eprof_path.c_str(), tp_eprof_ok ? "loaded" : "missing; hashed fallback",
                      tp_spill_req, std::getenv("STRATA_NC_TP_SPILL_STAGE") ? std::getenv("STRATA_NC_TP_SPILL_STAGE") : "default");
