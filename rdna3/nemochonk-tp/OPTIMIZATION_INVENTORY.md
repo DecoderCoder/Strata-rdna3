@@ -178,7 +178,8 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   (KL0, maxabs0, top1/5/10 1.0); ctest4/4. Raw256 chunk192 alternating 3
   pairs: off 170.89/170.47/170.77 (median170.77) vs on
   173.06/173.10/173.15 (median173.10) => **+1.36%** (+2.33 tok/s), every on
-  run faster than every off run. No accuracy change.
+  run faster than every off run. No accuracy change. Chat1032+256 single run:
+  prefill1825.77 tok/s, decode170.15 tok/s (+1.64% vs prior167.41).
 
 ## Partially implemented / experimental
 

@@ -590,8 +590,20 @@ Validation:
   B 173.06/173.10/173.15 tok/s (median **173.10**) => **+2.33 tok/s /
   +1.36%**; every on run above every off run (`results-opt/phase3/widefuse_ab/`).
 - `ctest`: 4/4 passed after the change.
+- End-to-end chat scenario (prompt1032+gen256, chunk192, MTP off, same fixture
+  as `run_chat_final.sh`), single run with fused kernel:
+  prefill **1825.77 tok/s** (1032 tok/0.565s), decode **170.15 tok/s**
+  (256 tok/1.499s), 100% VRAM hits (`chat256_widefuse.*`) versus earlier
+  round single run prefill1825.16/decode167.41: decode +1.64% end-to-end,
+  prefill unchanged within noise.
 This is production default ON, no precision change; the opt-out is the env
 var above. Combined with fused Q4 prep, decode improves on both paths.
+Cross-block fusion (FFN wide_write + next block mixer norm) was considered
+and left unfused: the next MoE block's auxiliary shortcut-norm/router on
+copy_stream can only start after streams are updated, so moving mixer norm
+into the preceding FFN write kernel would delay the overlapped router launch
+by the norm duration on 28 MoE layers per token; the measured win above is
+kept within-block only.
 
 ## 6. Final regression gate (round 17)
 
