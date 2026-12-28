@@ -346,6 +346,25 @@ The host converter `mxfp4_rows_to_cols` requires 128-row stripes and the same
 row/scale source bytes. Our existing Strata row format is used by all seven
 W2 consumers; migrating it is still required as one change and was not done.
 
+Round-5 isolated prototype (`nc_w2_col_bench`, target not in ctest; synthetic
+random MXFP4 E2M1 weights/scales, K=10 top-k with 2 local active experts,
+latent=768, inter=4096, same 1,671,168 bytes per expert in both layouts):
+the row kernel is a copy of the current direct_t1 W2 row kernel; the column
+prototype uses the same 128x32 cell geometry (128 scales + 32 columns x64
+packed row-pair bytes =2,176 B), CTA per (task,128-row stripe), 128 threads
+one row each, shared activation bits, uniform exact-zero-column skip.
+Mean of 120 launches including atomic result update, activation zero fraction
+0/0.25/0.50/0.75/0.90: row 10.12/10.12/10.01/10.07/10.15 us; column
+297.51/254.44/200.02/133.58/75.82 us; numeric max abs vs row 4.8e-6/3.8e-6/
+3.8e-6/9.5e-7/4.8e-7 (max rel <=1e-4). The zero-skip is monotonic and
+numerically close, but the naive scalar column kernel is 20-30x slower than
+the vectorized row `uint4` + `dot32` kernel even at 90% exact zeros. It must
+not be integrated as-is. Any real column-major win needs Krater-style packed
+4-column `sudot4`/INT8 activation math, 32-wave CTAs, multi-expert groups and
+quantized shared staging, plus measurement of the real ReLU2 exact-zero rate;
+without those the layout change alone is a large regression. The prototype
+is kept only as a tool and rejected baseline.
+
 ## 5. Not completed in Phase 3 / explicit follow-ups
 
 - Column-major expert W2 striped 128-row x 32-column cell format with exact
