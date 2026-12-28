@@ -382,7 +382,12 @@ void nc_mxfp4_experts_gpu_grouped(
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream, bool use_tc = false, bool deterministic = false,
-    int wmma_mtiles = 0);
+    int wmma_mtiles = 0,
+    // Optional deterministic prefill W2 path: write weighted per-task rows to
+    // w2_partials[n_tasks][latent_dim] and reduce them in task order instead of
+    // issuing global FP32 atomicAdds. Caller guarantees storage and lifetime.
+    float* w2_partials = nullptr, const int32_t* token_task_ids = nullptr,
+    int topk = 0, int n_tokens = 0);
 
 // 100%-VRAM-resident zero-host-sync GPU-direct MXFP4 MoE for T<=6 (CUDA-graph capturable, bit-exact, EP-ranged)
 void nc_kv_topk_gather(const uint8_t* host_k, const uint8_t* host_v,

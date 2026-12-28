@@ -7422,7 +7422,7 @@ __global__ void __launch_bounds__(128) k_mxfp4_wmma_grouped(
     const int32_t* __restrict__ group_tok_ids,
     const float* __restrict__ group_weights,
     __nv_bfloat16* __restrict__ inter_out,
-    float* __restrict__ latent_accum,
+    float* __restrict__ latent_accum, float* __restrict__ w2_partials,
     int N, int K, float clamp_scale, float inv_clamp) {
 #if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
     constexpr int M_ROWS = MT * 16;
@@ -7529,6 +7529,9 @@ __global__ void __launch_bounds__(128) k_mxfp4_wmma_grouped(
                 if constexpr (IS_W1) {
                     inter_out[(size_t)(grp.tok_offset + m) * (size_t)N + out_n] =
                         nc_f32_to_bf16_dev(d_clamped_relu2(acc[mi][i], clamp_scale, inv_clamp));
+                } else if (w2_partials != nullptr) {
+                    // Non-atomic prefill path: one private row per routed task.
+                    w2_partials[(size_t)(grp.tok_offset + m) * (size_t)N + out_n] = acc[mi][i] * s_wt[m];
                 } else {
                     atomicAdd(&latent_accum[(size_t)s_toks[m] * (size_t)N + out_n],
                               acc[mi][i] * s_wt[m]);
@@ -7542,21 +7545,46 @@ __global__ void __launch_bounds__(128) k_mxfp4_wmma_grouped(
 #endif
 }
 
+// Reduce private per-task FP32 W2 rows in ascending task order. token_task_ids
+// holds up to K task slots per token (or -1); the caller clears latent_accum
+// before the first batch and later spill batches add into the same rows.
+__global__ void k_mxfp4_w2_partial_reduce(
+    const float* __restrict__ partials,
+    const int32_t* __restrict__ token_task_ids,
+    int topk, float* __restrict__ latent_accum,
+    int T, int L) {
+    const int t = (int)blockIdx.x;
+    if (t >= T) return;
+    const int32_t* slots = token_task_ids + (size_t)t * (size_t)topk;
+    for (int col = (int)threadIdx.x; col < L; col += (int)blockDim.x) {
+        float s = 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            const int task = slots[k];
+            if (task >= 0) s += partials[(size_t)task * (size_t)L + (size_t)col];
+        }
+        latent_accum[(size_t)t * (size_t)L + (size_t)col] += s;
+    }
+}
+
 template <int MT>
 static void launch_mxfp4_wmma_grouped(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
-    int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
+    int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
+    float* w2_partials = nullptr, const int32_t* token_task_ids = nullptr, int topk = 0, int n_tokens = 0) {
     dim3 g1((unsigned)((inter_dim + 63) / 64), (unsigned)n_groups);
     k_mxfp4_wmma_grouped<MT, true><<<g1, 128, 0, stream>>>(
-        latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr,
+        latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr, nullptr,
         inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
     dim3 g2((unsigned)((latent_dim + 63) / 64), (unsigned)n_groups);
     k_mxfp4_wmma_grouped<MT, false><<<g2, 128, 0, stream>>>(
-        inter_scratch, d_groups, d_group_tok_ids, d_group_weights, nullptr, latent_accum,
+        inter_scratch, d_groups, d_group_tok_ids, d_group_weights, nullptr, latent_accum, w2_partials,
         latent_dim, inter_dim, 0.0f, 0.0f);
+    if (w2_partials != nullptr && token_task_ids != nullptr && topk > 0 && n_tokens > 0)
+        k_mxfp4_w2_partial_reduce<<<(unsigned)n_tokens, 256, 0, stream>>>(
+            w2_partials, token_task_ids, topk, latent_accum, n_tokens, latent_dim);
 }
 
 void nc_mxfp4_experts_gpu_grouped(
@@ -7565,7 +7593,8 @@ void nc_mxfp4_experts_gpu_grouped(
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
-    bool use_tc, bool deterministic, int wmma_mtiles) {
+    bool use_tc, bool deterministic, int wmma_mtiles,
+    float* w2_partials, const int32_t* token_task_ids, int topk, int n_tokens) {
     if (n_groups <= 0) return;
     if (deterministic) {
         // Validation mode: one expert group at a time, fixed launch order, no atomics
@@ -7588,11 +7617,14 @@ void nc_mxfp4_experts_gpu_grouped(
     if (wmma_mtiles > 0 && nc_mxfp4_gfx11_wmma_available() && (latent_dim & 63) == 0 && (inter_dim & 63) == 0) {
         const int mt = wmma_mtiles >= 8 ? 8 : (wmma_mtiles >= 4 ? 4 : 1);
         if (mt == 8) launch_mxfp4_wmma_grouped<8>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
-                                                  inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream);
+                                                  inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream,
+                                                  w2_partials, token_task_ids, topk, n_tokens);
         else if (mt == 4) launch_mxfp4_wmma_grouped<4>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
-                                                       inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream);
+                                                       inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream,
+                                                       w2_partials, token_task_ids, topk, n_tokens);
         else launch_mxfp4_wmma_grouped<1>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
-                                          inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream);
+                                          inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream,
+                                          w2_partials, token_task_ids, topk, n_tokens);
         return;
     }
     use_tc = false;  // CUDA WMMA/Tensor Core grouped kernels are compiled out (empty) on HIP

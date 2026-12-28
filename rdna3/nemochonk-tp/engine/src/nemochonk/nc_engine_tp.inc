@@ -263,9 +263,12 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         if (!(g.d_expert_partials = g.dev_alloc<float>((size_t)K * (size_t)L, err))) return false;
         if (!(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
         if (!(g.d_moe_inter     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * K * I, err))) return false;
+        g.moe_inter_bytes = (size_t)Tmax * (size_t)K * (size_t)I * sizeof(__nv_bfloat16);
 
         if (!(g.d_task_tok = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
         if (!(g.d_task_wt  = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
+        if (!(g.d_token_task_ids[0] = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
+        if (!(g.d_token_task_ids[1] = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
         if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax * K, err))) return false;
 
         const char* eagle = std::getenv("STRATA_NC_EAGLE3");
@@ -292,6 +295,8 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_wts, (size_t)Tmax * K * sizeof(float)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_task_tok, (size_t)Tmax * K * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_task_wt,  (size_t)Tmax * K * sizeof(float)));
+        NC_CUDA_CHECK(cudaMallocHost(&g.h_token_task_ids[0], (size_t)Tmax * K * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMallocHost(&g.h_token_task_ids[1], (size_t)Tmax * K * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_groups,   (size_t)Tmax * K * sizeof(GpuExpertGroup)));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_handoff, cudaEventDisableTiming));
@@ -2031,6 +2036,10 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
     const int K = cfg_.num_experts_per_tok;
     const int L = cfg_.expert_latent_dim;
     const int I = cfg_.expert_hidden_dim;
+    static const bool pref_w2_partials = [] {
+        const char* e = std::getenv("STRATA_NC_PREFILL_W2_PARTIALS");
+        return e && *e && std::atoi(e) != 0;
+    }();
 
     auto& g0 = impl_->gpus[0];
     cudaSetDevice(g0.dev_id);
@@ -2193,6 +2202,23 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
             }
         }
         if (n_groups > 0) {
+            // Optional private W2 rows use the unused tail of the inter buffer:
+            // task rows occupy tok_off*I*2 bytes, partial rows need tok_off*L*4.
+            float* w2_partials = nullptr;
+            if (pref_w2_partials && tok_off > 0 && (size_t)tok_off * (size_t)I * 2u + (size_t)tok_off * (size_t)L * 4u <= g.moe_inter_bytes) {
+                const size_t inter_bytes = (size_t)tok_off * (size_t)I * 2u;
+                w2_partials = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(g.d_moe_inter) + inter_bytes);
+                const size_t nslots = (size_t)T * (size_t)K;
+                std::fill(g.h_token_task_ids[0], g.h_token_task_ids[0] + nslots, (int32_t)-1);
+                for (int task = 0; task < tok_off; ++task) {
+                    const int t = g.h_task_tok[task];
+                    int32_t* slots = g.h_token_task_ids[0] + (size_t)t * (size_t)K;
+                    int s = 0;
+                    while (s < K && slots[s] >= 0) ++s;
+                    if (s < K) slots[s] = task;
+                }
+                cudaMemcpyAsync(g.d_token_task_ids[0], g.h_token_task_ids[0], nslots * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
+            }
             cudaMemcpyAsync(g.d_groups,   g.h_groups,   (size_t)n_groups * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream);
             cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)tok_off  * sizeof(int32_t),        cudaMemcpyHostToDevice, g.stream);
             cudaMemcpyAsync(g.d_task_wt,  g.h_task_wt,  (size_t)tok_off  * sizeof(float),          cudaMemcpyHostToDevice, g.stream);
@@ -2201,7 +2227,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
             nc_mxfp4_experts_gpu_grouped(
                 g.d_latent_in, g.d_groups, n_groups, g.d_task_tok, g.d_task_wt,
                 g.d_moe_inter, g.d_latent_accum, L, I, cfg_.clamp_scale,
-                g.stream, nc_wmma_tc_ok(g.sm_version), false, wmma_mtiles);
+                g.stream, nc_wmma_tc_ok(g.sm_version), false, wmma_mtiles,
+                w2_partials, w2_partials ? g.d_token_task_ids[0] : nullptr, K, T);
         }
         if (m.tp_spill_count > 0) {
             const size_t eb_total = m.eb.total();
@@ -2288,6 +2315,21 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                     if (i >= 2) (void)(cudaEventSynchronize(g.ev_spill_desc[h]));
                     int ng = 0, off = 0;
                     build_desc(i, h, ng, off);
+                    float* w2_partials = nullptr;
+                    if (pref_w2_partials && off > 0 && (size_t)off * (size_t)I * 2u + (size_t)off * (size_t)L * 4u <= g.moe_inter_bytes) {
+                        const size_t inter_bytes = (size_t)off * (size_t)I * 2u;
+                        w2_partials = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(g.d_moe_inter) + inter_bytes);
+                        const size_t nslots = (size_t)T * (size_t)K;
+                        std::fill(g.h_token_task_ids[h], g.h_token_task_ids[h] + nslots, (int32_t)-1);
+                        for (int task = 0; task < off; ++task) {
+                            const int t = g.h_spill_tok[h][task];
+                            int32_t* slots = g.h_token_task_ids[h] + (size_t)t * (size_t)K;
+                            int s = 0;
+                            while (s < K && slots[s] >= 0) ++s;
+                            if (s < K) slots[s] = task;
+                        }
+                        (void)(cudaMemcpyAsync(g.d_token_task_ids[h], g.h_token_task_ids[h], nslots * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream));
+                    }
                     (void)(cudaMemcpyAsync(g.d_spill_groups[h], g.h_spill_groups[h], (size_t)ng * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream));
                     (void)(cudaMemcpyAsync(g.d_spill_tok[h], g.h_spill_tok[h], (size_t)off * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream));
                     (void)(cudaMemcpyAsync(g.d_spill_wt[h], g.h_spill_wt[h], (size_t)off * sizeof(float), cudaMemcpyHostToDevice, g.stream));
@@ -2296,7 +2338,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_spill_groups[h], ng, g.d_spill_tok[h], g.d_spill_wt[h],
                         g.d_moe_inter, g.d_latent_accum, L, I, cfg_.clamp_scale,
-                        g.stream, false, false, wmma_mtiles);
+                        g.stream, false, false, wmma_mtiles,
+                        w2_partials, w2_partials ? g.d_token_task_ids[h] : nullptr, K, T);
                     (void)(cudaEventRecord(g.ev_spill_done[h], g.stream));
                     m.tp_prefill_batches++;
                     if (i + 2 < nb) {

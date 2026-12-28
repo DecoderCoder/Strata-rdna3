@@ -596,9 +596,12 @@ struct GpuCtx {
     float*         d_latent_in_f32 = nullptr;
     float*         d_latent_accum = nullptr;
     float*         d_expert_partials = nullptr; // diagnostic deterministic T=1 W2 accumulation
+    int32_t*       d_token_task_ids[2] = {};    // per-token routed task slots for private prefill W2 partials
+    int32_t*       h_token_task_ids[2] = {};
     float*         d_latent_cpu_in = nullptr;
     __nv_bfloat16* d_latent_normed = nullptr;
     __nv_bfloat16* d_moe_inter = nullptr;
+    size_t         moe_inter_bytes = 0; // capacity of d_moe_inter; W2 partials may use its unused tail
 
     const uint8_t** d_w1_ptrs = nullptr;
     const uint8_t** d_s1_ptrs = nullptr;
@@ -835,6 +838,7 @@ struct GpuCtx {
         free_host(h_w1_ptrs); free_host(h_s1_ptrs);
         free_host(h_w2_ptrs); free_host(h_s2_ptrs);
         free_host(h_task_tok); free_host(h_task_wt);
+        for (int i = 0; i < 2; ++i) { free_host(h_token_task_ids[i]); d_token_task_ids[i] = nullptr; }
         free_host(h_groups);
         free_host(h_task_pkt);
         free_host(h_group_pkt);
