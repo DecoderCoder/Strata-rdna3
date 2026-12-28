@@ -461,7 +461,20 @@ Row-Q8 is benchmark-only, not integrated.
   not started; no second pool was added.
 - Krater six-task write and 25K random-code retrieval benchmarks were not
   rerun (methodology and source comparison above only).
-- MTP/EAGLE-3 blend: untouched, remains off by default.
+- MTP/EAGLE-3: round-11 probe with `NemoChonk-MTP-EAGLE3-v10.gguf`
+  (`/home/decode/AI/models/NemoChonk-MTP-EAGLE3-v10.gguf`) on the final
+  binary. Resident load with MTP fails `cudaMalloc(816 MiB)` on GPU 0:
+  MTP raises dense_accounted from 1.23 to 1.37 GiB/GPU and needs an extra
+  expert slab; spill16/stage10 still fails at the same allocation. Only
+  spill40/stage10 (`keep=216`, mixed profile, EP 20.49 GiB/GPU, loaded
+  31.08 s) loads MTP. Same spill40 recipe MTP off raw64 = 159.74 tok/s
+  (vs 170.9 resident MTP off; spill itself ~-6.5%). MTP depth3 (adaptive
+  default1), greedy raw64: 96.59 tok/s, accepted 11/61 = **18.0%**,
+  **1.21 tok/step** => -39.5% vs same-recipe baseline. Fixed depth1
+  `--mtp-adaptive 0`: 99.33 tok/s, accepted 11/52 = **21.2%**, 1.21 tok/step
+  => -37.8% vs baseline. Acceptance is low and drafter/verify overhead
+  dominates; keep MTP/EAGLE off by default. No blend optimization or
+  Krater EAGLE tuning was ported; weights were not modified.
 - Consumer-fused direct-peer all-reduce + decoder ring: protocol measured,
   engine integration not done. Needs partial rings, publish-only epilogue and
   consumer kernels for BF16 wide_write and F32 latent RMSNorm.

@@ -142,7 +142,12 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
 - Paged host KV and compact INT8 indexer are implemented and unit-tested but
   not validated on real 64K/128K retrieval; BF16 KV resident capacity remains
   the production default.
-- EAGLE-3/MTP draft path stays experimental and disabled.
+- EAGLE-3/MTP draft path stays experimental and disabled. Round-11 measured
+  with `NemoChonk-MTP-EAGLE3-v10.gguf`: resident OOM (extra 816 MiB slab;
+  dense1.37 GiB), spill16 still OOM, only spill40 loads (EP20.49 GiB,31.08s).
+  Same spill40 MTP-off raw64 159.74 tok/s. MTP depth3 adaptive: 96.59 tok/s,
+  11/61=18.0% accepted,1.21 tok/step (-39.5%); fixed depth1:99.33 tok/s,
+  11/52=21.2%,1.21 tok/step (-37.8%). Overhead dominates; remains off.
 - Expert column-major down projection was investigated in detail but not
   enabled: W2 in the existing pool is consumed by seven kernels (batched,
   grouped scalar, grouped small, direct M=1/2..6, WMMA prefill and MTP) and
