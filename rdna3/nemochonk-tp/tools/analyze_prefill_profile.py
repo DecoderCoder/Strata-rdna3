@@ -15,7 +15,8 @@ def short(name):
     return s
 
 def category(n):
-    if "k_q4_prefill_wmma_lds" in n: return "dense_q4_wmma"
+    if "k_q4_prefill_wmma_lds" in n or "k_q4_prefill_wmma_v2" in n: return "dense_q4_wmma"
+    if "k_mxfp4_w2_wmma_col" in n: return "expert_w2_wmma"
     if "k_q4_gemv" in n: return "dense_q4_gemv"
     if "k_s8k_pp" in n or "k_s8k_gemv" in n or "k_s8k_act_prep" in n or "k_s8k_pp_xq" in n: return "dense_s8k"
     if "k_quant_bf16_to_q4" in n or "k_quant_bf16_to_s8k" in n: return "load_quant"

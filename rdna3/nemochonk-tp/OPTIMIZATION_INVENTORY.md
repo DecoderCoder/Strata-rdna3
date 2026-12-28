@@ -390,3 +390,23 @@ Full report: [PHASE4.md](PHASE4.md); trace breakdown:
   −8.7%, attention −58%, sort −99.8%. Docs: PHASE7.md,
   PHASE7_PROGRESS.md, LONG_CONTEXT_CORRECTNESS.md,
   SPARSE_ATTENTION_PROFILE.md.
+
+## Phase 8 additions (implementation/validation in progress)
+
+- **Dense Q4 v2**: `k_q4_prefill_wmma_v2` 256-thread rectangular tiles with
+  register K-prefetch; bitwise identical to Phase 7; standalone 1.45-2.31x
+  faster at M=4096; full-model strict Hamburg 4185.0 tok/s vs Phase 7 WMMA
+  3980.0 / scalar 3754.5 tok/s with byte-identical output. Original kernel
+  selectable (`STRATA_NC_Q4_TILE=old`); static shape dispatch default.
+- **Column-Major W2 path**: `ExpertW2Layout::ColumnCell128x32`, opt-in
+  `STRATA_NC_W2_COL=1`, lossless same-size on-load repack, host spill/phase
+  copy compatible, column-aware prefill W2 bitwise equal to row-major
+  warp-private, T=1 exact-zero column skip kernel over Q8 activation cells
+  with deterministic reduction. Full-model strict Hamburg Dense v2 + W2
+  column: **4387.7 tok/s** (5.535 s), strict `34236`; +0.0 GiB VRAM/spill;
+  load +~1.8 s CPU repack. Opt-in due approximate Q8 decode activation.
+- **Validation**: `nc_dense_q4_test` bitwise check; `nc_w2_col_test` layout
+  roundtrip, prefill bitwise parity, exact-zero activation; strict benchmark
+  parser tests; profiles and standalone benchmark artifacts under
+  `results-opt/phase8/`. See PHASE8_PROGRESS.md, DENSE_Q4_PROFILE.md,
+  W2_LAYOUT_DESIGN.md and PHASE8.md.

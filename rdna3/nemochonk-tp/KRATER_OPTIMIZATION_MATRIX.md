@@ -362,3 +362,33 @@ Spend the next engineering effort where the measured 1K chunk-256 prefill time i
   in reasoning). Staged retrieval after safety fix: 12/12 strict exact.
   Profile window −8.7%, attention −58%, sort −99.8%.
   See PHASE7.md, LONG_CONTEXT_CORRECTNESS.md, SPARSE_ATTENTION_PROFILE.md.
+
+## Phase 8 status (implementation/validation in progress)
+
+- **Dense Q4 (A7 / dense tile)**: implemented native 256-thread rectangular
+  register-prefetched gfx1100 `k_q4_prefill_wmma_v2` variants (64x32, 64x64,
+  128x32, 128x64, 128x128, 64x128; min-blocks-2 variants benchmarked and
+  rejected). Arithmetic stays signed-int4 x signed-int8 WMMA per K128 block
+  plus FP32 scale FMA and is bitwise identical to Phase 7. Standalone actual
+  production shapes M=4096: 1.45-2.31x; full-model strict Hamburg chunk8192
+  Dense v2+WMMA 4185.0 tok/s (5.803 s) vs Phase 7 B 3980.0 / A 3754.5 tok/s,
+  byte-identical `34236` output. Original kernel retained via
+  `STRATA_NC_Q4_TILE=old`; offline shape dispatch is default.
+- **Column-major W2 (B2)**: full-model experimental path implemented with
+  `STRATA_NC_W2_COL=1`: lossless same-size 128x32 cells repacked on-load for
+  the exact 768x4096 W2 geometry, carried through host spill/stage/phase VMM;
+  column-aware BF16 WMMA prefill kernel is bitwise identical to row-major
+  warp-private path; T=1 decode uses exact zero-column skipping over Q8
+  activation cells with deterministic partial accumulation; T=2..6 reuses
+  per-token column path. Full-model strict Hamburg with Dense v2: **4387.7
+  tok/s** (5.535 s) vs Phase 7 B 4050.1 / A 3819.2; strict `34236`; load
+  33.3 s vs 31.4 s, phase transition ~261 ms, zero persistent VRAM growth.
+  Raw profile: dense Q4 2497.3 -> 1995.7 ms both GPUs; expert W2 1675.9 ->
+  1243.3 ms both GPUs. Opt-in because T=1 Q8 activation path is approximate.
+- **Strict benchmark verification**: Phase 7 bug where `34236` anywhere in
+  stdout counted as success is fixed (commit `d913176d`); final answer must
+  appear after completed `[/THINK]`, and generation-limit truncation is
+  recorded separately. Default gen limit raised to 256.
+- **Still open**: 4610 tok/s target not yet reached (best 4387.7, +5.1% to
+  go); hierarchical top-k, WMMA indexer, attention register pressure and
+  long 8k-32k teacher-forced checkpoints remain secondary/ongoing items.
