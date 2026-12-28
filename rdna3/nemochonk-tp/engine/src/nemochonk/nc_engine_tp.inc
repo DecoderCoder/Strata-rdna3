@@ -256,7 +256,9 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         if (!(g.d_task_wt  = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
         if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax * K, err))) return false;
 
-        const int max_act_k = std::max({2 * H, l_dense_I, l_sh_I, l_q_dim, l_dg, I});
+        const char* eagle = std::getenv("STRATA_NC_EAGLE3");
+        const bool three_taps = opts.load_mtp && eagle && std::atoi(eagle) != 0;
+        const int max_act_k = std::max({(three_taps ? 3 : 2) * H, l_dense_I, l_sh_I, l_q_dim, l_dg, I});
         const size_t s8k_act_b = (size_t)6 * (size_t)max_act_k * 2u + (size_t)6 * (size_t)(max_act_k >> 7) * 4u + 256u;
         const size_t act_b = std::max((size_t)6 * nc_act_img_col_bytes(max_act_k), s8k_act_b);
         const size_t q4_pf_b = (size_t)Tmax * (size_t)max_act_k +
@@ -754,6 +756,17 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
             std::vector<uint16_t> eh_all;
             if (!read_bf16_matrix(msrc, bp + ".nextn.eh_proj.weight", H, 2 * H, eh_all, err)) return false;
 
+            const char* eagle = std::getenv("STRATA_NC_EAGLE3");
+            const bool has_fuse_tensor = eagle && std::atoi(eagle) != 0;
+            std::vector<uint16_t> fuse_all;
+            if (has_fuse_tensor) {
+                if (cfg_.num_blocks() != 40 || H != 3072 || !msrc.has(bp + ".nextn.fuse.weight")) {
+                    err = "EAGLE-3 needs the 40-block NemoChonk model and a matching three-tap draft head";
+                    return false;
+                }
+                if (!read_bf16_matrix(msrc, bp + ".nextn.fuse.weight", H, 3 * H, fuse_all, err)) return false;
+            }
+
             std::vector<DsaWeights*> mtp_dptrs((size_t)TP);
             std::vector<MoeLayerWeights*> mtp_mptrs((size_t)TP);
             for (int r = 0; r < TP; ++r) {
@@ -774,6 +787,12 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
                 if (!(g.d_mtp_concat = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * 2 * H, err))) return false;
                 if (!(g.d_mtp_x      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
                 if (!(g.d_mtp_res    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+                if (has_fuse_tensor) {
+                    if (!upload_bf16_mat(g, fuse_all.data(), H, 3 * H, m.fuse, true, err)) return false;
+                    if (!(g.d_fuse_in = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * 3 * H, err))) return false;
+                    if (!(g.d_fused_h = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+                    m.has_fuse = true;
+                }
 
                 size_t k0 = 0, k1 = 0;
                 cudaMemGetInfo(&k0, &tb);
@@ -2279,7 +2298,7 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
     impl_->stage_token_embeddings(tok_ids, T, H, cfg_.vocab_size, emb_dst);
 
     // Fast path: T <= 5 MTP draft / catchup inside ONE Whole-Step CUDA Graph per GPU!
-    if (T <= 5 && impl_->seg_graphs_on && prev_h_row_offset <= 5) {
+    if (T <= 5 && impl_->seg_graphs_on && !impl_->tp_mtp[0].has_fuse && prev_h_row_offset <= 5) {
         const bool is_sparse = (mtp_pos + T > cfg_.dsa_topk);
         const int seq_bucket = is_sparse ? std::min(opts_.max_ctx, ((mtp_pos + T + 4095) / 4096) * 4096) : 0;
         const uint64_t key = (2ULL << 60)
@@ -2415,8 +2434,10 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
         auto& g = impl_->gpus[(size_t)r];
         auto& m = impl_->tp_mtp[(size_t)r];
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-        const __nv_bfloat16* prev_h = (prev_h_mode == 0) ? g.d_saved_last_h
-                                    : ((prev_h_mode == 1) ? (g.d_final_h + (size_t)prev_h_row_offset * H) : g.d_mtp_x);
+        const size_t row = (size_t)prev_h_row_offset * H;
+        const __nv_bfloat16* prev_h = prev_h_mode == 0 ? g.d_saved_last_h :
+                                      prev_h_mode == 1 ? g.d_final_h + row :
+                                      prev_h_mode == 3 ? g.d_fused_h + row : g.d_mtp_x;
         NC_CUDA_CHECK(cudaMemcpyAsync(g.d_emb_in, emb_dst, (size_t)T * H * 2u, cudaMemcpyHostToDevice, g.stream));
         nc_rmsnorm_bf16(g.d_emb_in, m.norm_e, g.d_normed, T, H, cfg_.norm_eps, g.stream);
         nc_rmsnorm_bf16(prev_h, m.norm_h, g.d_ffn_in, T, H, cfg_.norm_eps, g.stream);
@@ -3109,6 +3130,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
         return false;
     }
 
+    const bool three_taps = !impl_->tp_mtp.empty() && impl_->tp_mtp[0].has_fuse;
     const int TP = impl_->tp_size;
     const int H  = cfg_.dim;
     const int R  = cfg_.num_residuals;
@@ -3250,7 +3272,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
 
         const bool det_validate = nc_validate_deterministic();
         // Fast path: Whole-Pass CUDA Graph per GPU for T <= 6 (ALL 40 layers + 72 AllReduces + LM head in 1 launch/GPU!)
-        if (chunk <= 6 && impl_->seg_graphs_on && !det_validate && !nc_kv_host_enabled() && !nc_idx8_enabled()) {
+        if (chunk <= 6 && impl_->seg_graphs_on && !three_taps && !det_validate && !nc_kv_host_enabled() && !nc_idx8_enabled()) {
             const bool is_sparse = (cur_pos_ + chunk > cfg_.dsa_topk);
             const int seq_bucket = is_sparse ? std::min(opts_.max_ctx, ((cur_pos_ + chunk + 4095) / 4096) * 4096) : 0;
             const uint64_t key = (1ULL << 60) | ((uint64_t)chunk << 0)
@@ -3413,6 +3435,10 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                                          bw.attn_norm, g.d_normed,
                                          chunk, H, R, cfg_.norm_eps, g.stream, pb, nullptr,
                                          mix_act_prep ? g.d_act_q8 : nullptr);
+                    if (three_taps && (b == 3 || b == 21)) {
+                        nc_tap_store_bf16(g.d_normed, g.d_fuse_in + (b == 3 ? 0 : H),
+                                          chunk, H, cfg_.norm_eps, g.stream);
+                    }
                     NcTpProducerAr mix_ar{};
                     if (fused_ar_on) mix_ar = impl_->tp_ar.producer_ar(r, nullptr, 0, g.d_mixer_out, (int64_t)chunk * H);
                     if (spec.mixer == MixerKind::GDP) {
@@ -3724,6 +3750,14 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                 } else if (lm_mode == 3) {
                     nc_linear_f32(g.cublas, g.d_final_h, g.output_w, g.d_logits, chunk, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
                 }
+                if (three_taps) {
+                    // Reuse draft scratch on the same stream before the next MTP step.
+                    // Preserve the target's hidden state and logits for verification.
+                    nc_tap_store_bf16(g.d_final_h, g.d_fuse_in + 2 * H, chunk, H, cfg_.norm_eps, g.stream);
+                    nc_linear(g.cublas, g.d_fuse_in, impl_->tp_mtp[(size_t)r].fuse,
+                              g.d_mtp_res, chunk, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+                    nc_add_bf16(g.d_final_h, g.d_mtp_res, g.d_fused_h, (int64_t)chunk * H, g.stream);
+                }
             }
         }
 
@@ -3738,7 +3772,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
             if (chunk > 1) {
                 const int mtp_batch = std::min(chunk - 1, opts_.max_ctx - impl_->mtp.pos);
                 if (mtp_batch > 0) {
-                    if (!tp_run_mtp_batch(token_ids + done + 1, 1 /*d_final_h*/, mtp_batch, false, nullptr, false, err)) return false;
+                    if (!tp_run_mtp_batch(token_ids + done + 1, three_taps ? 3 : 1, mtp_batch, false, nullptr, false, err)) return false;
                 }
             }
         }
@@ -3747,7 +3781,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
         for (int r = 0; r < TP; ++r) {
             auto& g = impl_->gpus[(size_t)r];
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-            const __nv_bfloat16* last_h = g.d_final_h + (size_t)(chunk - 1) * H;
+            const __nv_bfloat16* last_h = (three_taps ? g.d_fused_h : g.d_final_h) + (size_t)(chunk - 1) * H;
             cudaMemcpyAsync(g.d_saved_last_h, last_h, (size_t)H * 2u, cudaMemcpyDeviceToDevice, g.stream);
         }
 
@@ -4049,7 +4083,8 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
                                 std::vector<int>& out_tokens, std::string& err) {
     out_tokens.clear();
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1)));
-    const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
+    const bool three_taps = impl_->mtp.loaded && !impl_->tp_mtp.empty() && impl_->tp_mtp[0].has_fuse;
+    const bool have_lookup = !three_taps && (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
                               nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
     depth = nc_max_verify_drafts(depth, opts_.max_chunk);
     int req_depth = depth;
@@ -4221,6 +4256,13 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         }
     }
 
+    // Refresh accepted draft KV from the target taps, including full acceptance.
+    if (three_taps && accepted > 0) {
+        impl_->mtp.pos = saved_mtp_pos + 1;
+        for (auto& m : impl_->tp_mtp) m.pos = impl_->mtp.pos;
+        if (!tp_run_mtp_batch(draft_ids.data(), 3, accepted, false, nullptr, false, err)) return false;
+    }
+
     // 4. Zero-replay on-device GDP state rollback on ALL TP ranks
     if (accepted < (int)draft_ids.size()) {
         const int lh = impl_->tp_local_gdp_h;
@@ -4279,10 +4321,10 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         cudaError_t sh_errs[4] = {};
         impl_->tp_pool.run([&](int r) {
             auto& g = impl_->gpus[(size_t)r];
-            sh_errs[r] = cudaMemcpyAsync(g.d_saved_last_h, g.d_final_h + (size_t)accepted * H, (size_t)H * 2u, cudaMemcpyDeviceToDevice, g.stream);
+            sh_errs[r] = cudaMemcpyAsync(g.d_saved_last_h, (three_taps ? g.d_fused_h : g.d_final_h) + (size_t)accepted * H, (size_t)H * 2u, cudaMemcpyDeviceToDevice, g.stream);
         });
         for (int r = 0; r < TP; ++r) { NC_CUDA_CHECK(sh_errs[r]); }
-    } else if (impl_->mtp.loaded) {
+    } else if (impl_->mtp.loaded && !three_taps) {
         if (used_lookup) {
             if (impl_->mtp.pos < opts_.max_ctx) {
                 if (!tp_run_mtp_batch(&last_token, 2 /*d_mtp_x*/, 1, false, nullptr, false, err)) return false;

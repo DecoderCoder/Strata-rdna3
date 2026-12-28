@@ -72,6 +72,9 @@ void nc_clamped_relu2_inplace(__nv_bfloat16* x, int64_t n, float clamp_scale, cu
 void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
                  __nv_bfloat16* out, int64_t n, cudaStream_t stream);
 
+// Store a unit-RMS tap into the selected H-wide column of [T, 3*H].
+void nc_tap_store_bf16(const __nv_bfloat16* x, __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream);
+
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
 
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,

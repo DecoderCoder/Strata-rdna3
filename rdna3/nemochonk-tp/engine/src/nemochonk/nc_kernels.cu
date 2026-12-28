@@ -675,6 +675,37 @@ void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* 
     k_add_bf16<<<(int)((n + 255) / 256), 256, 0, stream>>>(a, b, out, n);
 }
 
+// Krater EAGLE-3 3-tap support: mix the two normalized mixer-input taps with
+// unit-RMS(h), then fuse = h + fuse_weight * [tap0 | tap1 | rms(h)].
+__global__ void k_tap_store_bf16(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out,
+                                 int H, float eps) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ float s_warp[8];
+    const __nv_bfloat16* row = x + (int64_t)r * H;
+    __nv_bfloat16* dst = out + (int64_t)r * 3 * H;
+    float sumsq = 0.0f;
+    for (int i = tid; i < H; i += blockDim.x) {
+        float v = nc_bf16_to_f32_dev(row[i]);
+        sumsq = fmaf(v, v, sumsq);
+    }
+    sumsq = warp_reduce_sum(sumsq);
+    const int lane = tid & 31, wid = tid >> 5;
+    if (lane == 0) s_warp[wid] = sumsq;
+    __syncthreads();
+    float total = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) total = warp_reduce_sum(total);
+    if (tid == 0) s_warp[0] = rsqrtf(total / (float)H + eps);
+    __syncthreads();
+    const float inv = s_warp[0];
+    for (int i = tid; i < H; i += blockDim.x)
+        dst[i] = nc_f32_to_bf16_dev(nc_bf16_to_f32_dev(row[i]) * inv);
+}
+
+void nc_tap_store_bf16(const __nv_bfloat16* x, __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream) {
+    k_tap_store_bf16<<<T, 256, 0, stream>>>(x, out, H, eps);
+}
+
 __global__ void k_add_f32(float* dst, const float* src, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += src[i];

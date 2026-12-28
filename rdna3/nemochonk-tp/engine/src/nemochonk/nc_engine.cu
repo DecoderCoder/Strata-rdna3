@@ -458,6 +458,8 @@ struct DsaCache {
 };
 
 struct MtpWeights {
+    bool has_fuse = false;
+    NcLinearWeight fuse;
     bool loaded = false;
     int gpu_slot = 0;
     __nv_bfloat16* norm_e = nullptr;
@@ -715,6 +717,8 @@ struct GpuCtx {
     __half*        d_draft_head_s = nullptr;
     __nv_bfloat16* d_final_h = nullptr;
     __nv_bfloat16* d_saved_last_h = nullptr;
+    __nv_bfloat16* d_fuse_in = nullptr;  // [Tmax, 3*H] filled directly at each tap
+    __nv_bfloat16* d_fused_h = nullptr;
     __nv_bfloat16* d_mtp_concat = nullptr;
     __nv_bfloat16* d_mtp_x = nullptr;
     __nv_bfloat16* d_mtp_res = nullptr;
