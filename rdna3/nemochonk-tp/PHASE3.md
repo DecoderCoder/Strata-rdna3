@@ -175,6 +175,7 @@ lands on the fastest currently fitting resident chunk instead of 128.
 | Spill 16, stage 10, profile mixed, chunk 128 | 128 | — | — | 153.47 | 21.79 GiB |
 | Spill 16, stage 10, profile mixed, chunk 256 | **256** | **1860.80** | **1896.86** | not re-measured at 256 | 21.79 GiB |
 | Spill 16, stage 10, profile mixed, chunk 384 | **384** | **2278.61** | **2492.91** | not re-measured at 384 | 21.79 GiB |
+| Spill 16, stage 10, profile mixed, chunk 512 | **512** | **2683.42** | **2745.82** | not re-measured at 512 | 21.79 GiB |
 
 `STRATA_NC_TP_SPILL=16 STRATA_NC_TP_SPILL_STAGE=10
 STRATA_NC_SPILL_DECODE_RING=1` with `--expert-profile
@@ -186,11 +187,13 @@ without overflow. Profile hot coverage of top 240/256 per rank per layer is
 promotes, but decode still costs ~7.5% (153.47 vs 165.86 tok/s) from ring
 checks/rare host traffic/extra copy-stream work. This is a trade, not a decode
 win: for prompt-heavy requests the chunk256 prefill gain (+7.6% at 1K,
-+10.6% at 4K over resident chunk192) and chunk384 gain (+31.7% at 1K,
-+45.3% at 4K) can outweigh the decode loss; for raw short-prompt decode stay
-resident at 192. These chunk sweep cells are single benchmark runs (1K and 4K
-each measured once); they should be treated as scouting numbers until repeated
-in alternating pairs. Rate-based break-even (not a measured
++10.6% at 4K over resident chunk192), chunk384 gain (+31.7% at 1K, +45.3% at
+4K) and chunk512 gain (+55.1% at 1K, +60.1% at 4K) can outweigh the decode
+loss; for raw short-prompt decode stay resident at 192. These chunk sweep cells
+are single benchmark runs (1K and 4K each measured once); they should be
+treated as scouting numbers until repeated in alternating pairs. At chunk512
+dense accounted was 1.21/1.23 GiB and kv+scratch 0.25 GiB/GPU; expert pools
+remained 21.79 GiB/GPU (spill16 keeps 240 + stage 10 slots per layer). Rate-based break-even (not a measured
 chat run): gen/prompt tokens ~0.36 for spill256 versus resident chunk128 with
 decode 153.47 vs 165.97; using chunk192 resident raises the bar further.
 

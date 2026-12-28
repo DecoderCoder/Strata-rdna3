@@ -56,8 +56,10 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   1730/1715 tok/s 1K/4K vs 1528/1485 at chunk 128; raw256 decode 165.86
   unchanged within noise. Fallback ladder now 192 -> 128 -> 64. Minimal cold
   spill 16/stage 10 with mixed profile frees ~535 MiB/GPU and enables chunk
-  256 (prefill 1861/1897 tok/s), at decode cost 153.47 vs 165.86 raw256.
-  Adaptive recipe is env-selected; no silent precision/context reduction.
+  256 (prefill 1861/1897 tok/s), chunk384 (2279/2493 tok/s) and chunk512
+  (2683/2746 tok/s) at chunk192 decode cost 153.47 vs 165.86 raw256 (decode
+  measured at chunk128 with spill, not re-measured at 384/512). Adaptive
+  recipe is env-selected; no silent precision/context reduction.
 
 ## Partially implemented / experimental
 
