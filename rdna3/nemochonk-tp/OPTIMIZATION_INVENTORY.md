@@ -47,6 +47,11 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   Earlier chunk256 OOMs on same server/binary confirm VRAM-state sensitivity
   at ~22.39 GiB free; auto stays on reliable192, explicit256 optional when
   measured stable.
+- **OOM fallback hardening** (`6e7e3620`): after `eng.unload()` reset HIP
+  device contexts via `hipDeviceReset()` before retry, and explicit oversized
+  fallback skips borderline192 to {128,64}. Verified `--chunk 384`: first
+  OOM on816 MiB, reset, chunk128 loaded25.53 s, WALL52.36 s rc0 (previously
+  fallback chain could fail even at64). Auto path unchanged.
 - **TP2 large all-reduce race fix** (`988725e3`): per-rank copy-done events;
   add stream waits on peer copy-done before overwriting either source. Removed
   the source-overwrite race hidden by validation host sync. Independent

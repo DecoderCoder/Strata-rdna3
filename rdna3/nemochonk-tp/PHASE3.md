@@ -370,6 +370,23 @@ branch selects **192 directly** instead of 256. Verified after fix with no
 latency fix; no math/precision change. (Explicit chunk256/smaller forced
 fallbacks were not re-benchmarked after tightening the auto branch.)
 
+Round-16 OOM fallback hardening (`6e7e3620`): a failed load can leave the
+primary HIP context fragmented/reserved so an in-process retry at a tight
+chunk fails even after `eng.unload()` (observed earlier: 256→192→128→64 all
+failed on 816 MiB slab). CLI fallback now calls `hipDeviceReset()` on every
+engine device (and peer device) after `eng.unload()` before reloading, and
+the explicit-request fallback ladder skips the borderline 192: candidates
+are {128, 64} below the previous chunk (auto-load already starts at192 when
+it fits). Verified explicit `--chunk 384`, gen1, chunk192-capable current
+state: first load OOM on 816 MiB slab, context reset, retry **chunk128 loaded
+in 25.53 s**, total **WALL 52.36 s, rc=0** (`fallback384_final.err`).
+Intermediate run without skipping192 showed 384→192 fail→128 success, so the
+skip removes one futile ~26 s retry. Successful auto-load path is unchanged
+(round-13 default loaded192 in26.34 s, raw128 171.11 tok/s); this fix makes
+explicit oversized chunk requests fail over cleanly instead of aborting.
+Note `hipDeviceReset` destroys only the primary contexts after the engine is
+fully unloaded; tokenizer/CPU state is unaffected.
+
 ## 4. Krater prefill / methodology comparison (source study)
 
 The authoritative Krater copy is `analysis/krater` (full Windows engine);
