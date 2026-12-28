@@ -506,6 +506,8 @@ struct GpuCtx {
     cudaStream_t copy_stream = nullptr;
     cublasHandle_t cublas = nullptr;
     void* d_cublas_ws = nullptr;
+    void* quant_tmp = nullptr;
+    size_t quant_tmp_bytes = 0;
     std::vector<void*> allocs;
 
     // Reusable scratch for FP8/K-quant prefill dequant (sm_80+) OR Turing sm_75 FP16 TC prefill fallback
@@ -860,6 +862,7 @@ struct GpuCtx {
         h2d_groups_pending = false;
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (d_cublas_ws) { cudaFree(d_cublas_ws); d_cublas_ws = nullptr; }
+        if (quant_tmp) { cudaFree(quant_tmp); quant_tmp = nullptr; quant_tmp_bytes = 0; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
@@ -2128,20 +2131,44 @@ struct NcEngine::Impl {
         return true;
     }
 
+    // Reuse one bounded device staging buffer for on-load quantization. Uploading a
+    // whole 131072x3072 lm_head slice as BF16 temporarily cost 768 MiB per GPU;
+    // tiled copies keep that transient peak at <=64 MiB.
+    bool ensure_quant_tmp(GpuCtx& g, size_t bytes, std::string& err) {
+        if (g.quant_tmp_bytes >= bytes && g.quant_tmp != nullptr) return true;
+        if (g.quant_tmp) { cudaFree(g.quant_tmp); g.quant_tmp = nullptr; g.quant_tmp_bytes = 0; }
+        cudaError_t ce = cudaMalloc(&g.quant_tmp, bytes);
+        if (ce != cudaSuccess) {
+            err = std::string("cudaMalloc quant tmp ") + std::to_string(bytes / (1024 * 1024)) +
+                  " MiB failed on GPU " + std::to_string(g.dev_id) + ": " + cudaGetErrorString(ce);
+            g.quant_tmp = nullptr;
+            return false;
+        }
+        g.quant_tmp_bytes = bytes;
+        return true;
+    }
+
     bool quantize_bf16_host_to_s8k(GpuCtx& g, const void* h_bf16, int N, int K, NcLinearWeight& out, std::string& err) {
         const size_t elems = (size_t)N * (size_t)K;
-        __nv_bfloat16* d_tmp = nullptr;
-        cudaError_t ce = cudaMalloc(&d_tmp, elems * 2u);
-        if (ce != cudaSuccess) { err = std::string("cudaMalloc s8k tmp: ") + cudaGetErrorString(ce); return false; }
-        ce = cudaMemcpy(d_tmp, h_bf16, elems * 2u, cudaMemcpyHostToDevice);
-        if (ce != cudaSuccess) { cudaFree(d_tmp); err = std::string("cudaMemcpy s8k tmp: ") + cudaGetErrorString(ce); return false; }
         out.s8_q  = g.dev_alloc<int8_t>(elems, err);
         out.s8_sc = out.s8_q ? g.dev_alloc<float>((size_t)N * (size_t)(K >> 6), err) : nullptr;
-        if (!out.s8_q || !out.s8_sc) { cudaFree(d_tmp); return false; }
-        nc_quant_bf16_to_s8k(d_tmp, out.s8_q, out.s8_sc, N, K, g.stream);
-        ce = cudaStreamSynchronize(g.stream);
-        cudaFree(d_tmp);
-        if (ce != cudaSuccess) { err = std::string("s8k quant sync: ") + cudaGetErrorString(ce); return false; }
+        if (!out.s8_q || !out.s8_sc) return false;
+        constexpr size_t kTmpCap = 64ull << 20;
+        const int rope = std::max(1, (int)std::min<size_t>((size_t)N, kTmpCap / ((size_t)K * 2u)));
+        if (!ensure_quant_tmp(g, (size_t)rope * (size_t)K * 2u, err)) return false;
+        const __nv_bfloat16* hp = static_cast<const __nv_bfloat16*>(h_bf16);
+        for (int r0 = 0; r0 < N; r0 += rope) {
+            const int nr = std::min(rope, N - r0);
+            cudaError_t ce = cudaMemcpy(g.quant_tmp, hp + (size_t)r0 * K, (size_t)nr * K * 2u,
+                                        cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) { err = std::string("cudaMemcpy s8k tmp: ") + cudaGetErrorString(ce); return false; }
+            nc_quant_bf16_to_s8k(static_cast<__nv_bfloat16*>(g.quant_tmp),
+                                 out.s8_q + (size_t)r0 * (size_t)K,
+                                 out.s8_sc + (size_t)r0 * (size_t)(K >> 6),
+                                 nr, K, g.stream);
+            ce = cudaStreamSynchronize(g.stream);
+            if (ce != cudaSuccess) { err = std::string("s8k quant sync: ") + cudaGetErrorString(ce); return false; }
+        }
         out.qtype = NcQuantType::BF16;
         out.bf16 = nullptr;
         out.is_s8k = true;
@@ -2150,18 +2177,25 @@ struct NcEngine::Impl {
 
     bool quantize_bf16_host_to_q4(GpuCtx& g, const void* h_bf16, int N, int K, NcLinearWeight& out, std::string& err) {
         const size_t elems = (size_t)N * (size_t)K;
-        __nv_bfloat16* d_tmp = nullptr;
-        cudaError_t ce = cudaMalloc(&d_tmp, elems * 2u);
-        if (ce != cudaSuccess) { err = std::string("cudaMalloc q4 tmp: ") + cudaGetErrorString(ce); return false; }
-        ce = cudaMemcpy(d_tmp, h_bf16, elems * 2u, cudaMemcpyHostToDevice);
-        if (ce != cudaSuccess) { cudaFree(d_tmp); err = std::string("cudaMemcpy q4 tmp: ") + cudaGetErrorString(ce); return false; }
         out.q4_q = g.dev_alloc<uint8_t>((size_t)N * (size_t)(K >> 1), err);
         out.q4_sc = out.q4_q ? g.dev_alloc<__nv_bfloat16>((size_t)N * (size_t)(K >> 7), err) : nullptr;
-        if (!out.q4_q || !out.q4_sc) { cudaFree(d_tmp); return false; }
-        nc_quant_bf16_to_q4(d_tmp, out.q4_q, out.q4_sc, N, K, g.stream);
-        ce = cudaStreamSynchronize(g.stream);
-        cudaFree(d_tmp);
-        if (ce != cudaSuccess) { err = std::string("q4 quant sync: ") + cudaGetErrorString(ce); return false; }
+        if (!out.q4_q || !out.q4_sc) return false;
+        constexpr size_t kTmpCap = 64ull << 20;
+        const int rope = std::max(1, (int)std::min<size_t>((size_t)N, kTmpCap / ((size_t)K * 2u)));
+        if (!ensure_quant_tmp(g, (size_t)rope * (size_t)K * 2u, err)) return false;
+        const __nv_bfloat16* hp = static_cast<const __nv_bfloat16*>(h_bf16);
+        for (int r0 = 0; r0 < N; r0 += rope) {
+            const int nr = std::min(rope, N - r0);
+            cudaError_t ce = cudaMemcpy(g.quant_tmp, hp + (size_t)r0 * K, (size_t)nr * K * 2u,
+                                        cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) { err = std::string("cudaMemcpy q4 tmp: ") + cudaGetErrorString(ce); return false; }
+            nc_quant_bf16_to_q4(static_cast<__nv_bfloat16*>(g.quant_tmp),
+                                out.q4_q + (size_t)r0 * (size_t)(K >> 1),
+                                out.q4_sc + (size_t)r0 * (size_t)(K >> 7),
+                                nr, K, g.stream);
+            ce = cudaStreamSynchronize(g.stream);
+            if (ce != cudaSuccess) { err = std::string("q4 quant sync: ") + cudaGetErrorString(ce); return false; }
+        }
         out.qtype = NcQuantType::BF16;
         out.bf16 = nullptr;
         out.is_q4 = true;

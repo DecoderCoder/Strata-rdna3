@@ -1185,6 +1185,17 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         return true;
     };
 
+    // Release the bounded on-load quantization staging buffer before allocating the
+    // resident expert pools; keeping it pinned here reduced headroom by up to 64 MiB.
+    for (int r = 0; r < TP; ++r) {
+        auto& g = impl_->gpus[(size_t)r];
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        if (g.quant_tmp) {
+            cudaFree(g.quant_tmp);
+            g.quant_tmp = nullptr;
+            g.quant_tmp_bytes = 0;
+        }
+    }
     int n_moe_total_layers = 0;
     for (int b = 0; b < n_blocks; ++b) {
         if (cfg_.blocks[(size_t)b].ffn != FfnKind::MOE) continue;
@@ -1265,6 +1276,15 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
             std::fprintf(stderr, "[nc-tp] compact indexer: int8 keys + fp32 scale + L1, %zu B/row, resident=%llu B/rank (%.3f GiB/card), total=%llu B\n",
                          NC_IDX8_ROW_BYTES, (unsigned long long)(idx8_total / (uint64_t)TP),
                          (double)idx8_total / (double)TP / 1073741824.0, (unsigned long long)idx8_total);
+        }
+    }
+    for (int r = 0; r < TP; ++r) {
+        auto& g = impl_->gpus[(size_t)r];
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        if (g.quant_tmp) {
+            cudaFree(g.quant_tmp);
+            g.quant_tmp = nullptr;
+            g.quant_tmp_bytes = 0;
         }
     }
     return true;
