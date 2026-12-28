@@ -3600,7 +3600,10 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
         }
     }
     const size_t per_slot_all_layers = (size_t)enabled_layers * eb;
-    const size_t decode_safety = 64ull << 20;
+    // Keep enough headroom for per-layer hipMemCreate granularity rounding
+    // and driver bookkeeping: 64 MiB occasionally let the cumulative extension
+    // run out at layer 27 on the rank with less free VRAM.
+    const size_t decode_safety = 256ull << 20;
     int ext_total = max_ext_slots;
     if (per_slot_all_layers > 0) {
         const size_t usable = free_min > decode_safety ? free_min - decode_safety : 0;
