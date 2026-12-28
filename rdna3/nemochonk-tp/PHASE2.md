@@ -1,4 +1,4 @@
-# NemoChonk RDNA3 — Phase 2 decode, validation and VRAM
+﻿# NemoChonk RDNA3 â€” Phase 2 decode, validation and VRAM
 
 This phase starts from `3f04ce37` on `perf/nemochonk-phase` and keeps all Phase 1
 prefill work. Hardware: 2x Radeon RX 7900 XTX (gfx1100), ROCm 7.17, Release
@@ -65,7 +65,7 @@ reference binary built from `3f04ce37` plus only the validation CLI changes
 (kernels identical). Reference and candidate differ only in Q4 decode tile and
 load/fallback changes.
 
-### Raw decode 256 (3 alternating A/B pairs)
+Reproducible scripts: `tools/phase2_ab.sh` (3 alternating raw256 pairs, raw1024, chat256, resident prefill) and `tools/phase2_five_loads.sh` (five clean raw64 loads).\n\n### Raw decode 256 (3 alternating A/B pairs)
 
 | Pair | Order | Reference tok/s | Candidate tok/s | Delta |
 |---:|---|---:|---:|---:|
@@ -82,8 +82,8 @@ load/fallback changes.
 | Raw `[1,21424]` 1024 tokens | 158.78 tok/s | 165.28 tok/s | +4.09% |
 | Chat 1032 prompt + 256 decode | 155.97 tok/s | 163.35 tok/s | +4.73% |
 | Same chat prefill | 1542.71 tok/s | 1542.42 tok/s | unchanged |
-| Resident `--bench` chunk128 1,024 | — | 1527.57 tok/s | prefill path unchanged |
-| Resident `--bench` chunk128 4,096 | — | 1485.31 tok/s | prefill path unchanged |
+| Resident `--bench` chunk128 1,024 | â€” | 1527.57 tok/s | prefill path unchanged |
+| Resident `--bench` chunk128 4,096 | â€” | 1485.31 tok/s | prefill path unchanged |
 
 Loading was 26.5 s warm-cache for chunk128; five consecutive fresh chunk128
 loads all succeeded, with load times 26.48-26.73 s and raw64 decode
