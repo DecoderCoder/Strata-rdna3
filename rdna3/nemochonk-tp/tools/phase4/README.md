@@ -16,6 +16,11 @@ commit). They are exploratory CLI processes and never start or stop servers.
 - `bench_gdp.sh`, `bench_w2slice.sh`, `bench_w2wp.sh`, `bench_q4mt.sh`:
   experiments behind the decision tables (some early scripts still name the
   temporary `W2_SLICED` selector; the final binary keeps that opt-in).
+- `krater_probe_p4.py` is the Phase4 copy of the six-write + 25K Hamburg read
+  probe, redirected to `results-opt/phase4/krater_probe` so Phase3 evidence is
+  not overwritten. Copy the prompt fixtures `dflash2_vocab_map.hpp`,
+  `session_engine.cpp`, `batch_round.cpp`, `protocol.cpp` there and run it with
+  the server `.venv` Python; it takes roughly 3.5 minutes including model loads.
 - `profile_prefill.sh`, `profile_w2wp.sh`: rocprofv3 kernel/copy traces for the
   frozen baseline and final default. Analyze with
   `../analyze_prefill_profile.py --kernel-csv ... --copy-csv ...`.

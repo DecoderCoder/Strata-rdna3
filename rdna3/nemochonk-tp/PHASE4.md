@@ -32,10 +32,20 @@ client-streamed numbers for one Windows RX 7900 XTX plus CPU, Mistral 5 Nano
 MXFP4 Basalt, at ~25K context, with MTP/EAGLE-3 for generation. Our baseline
 numbers are Linux ROCm, two GPUs, NemoChonk GGUF and no accepted drafter. They are
 not an equal-hardware A/B and do not by themselves identify a kernel. The local
-Phase 3 `tools/krater_local_probe.py` reproduction (same six write fixtures and
-Hamburg read construction, different tokenizer/engine) measured baseline read
-24,287 tokens at 10.218 s = 2,376.80 tok/s internal CLI prefill and six-write
-160.35 tok/s with MTP off. Source audit of original Krater (`1058033`) confirmed
+`tools/krater_local_probe.py` reproduction (same six write fixtures and
+Hamburg read construction, different tokenizer/engine) measured Phase3 baseline
+read 24,287 tokens at 10.218 s = 2,376.80 tok/s internal CLI prefill and six-write
+average 160.36 tok/s with MTP off. Phase4 reran the same frozen probe seed on the
+final candidate (`results-opt/phase4/krater_probe/phase4_results_all.json`):
+six write fixtures decoded 400 tokens each at 159.02–162.30 tok/s, average
+**161.46 tok/s** (+0.68%); prefill was 3.9–5.8% faster on the five short writes,
+while the 1,273-token edit fixture rose 1,782.43 →**2,183.31 tok/s (+22.49%)**.
+The 24,287-token read fixture returned the correct Hamburg code and improved
+2,376.80 →**2,444.38 tok/s (+2.84%)**, internal prefill 10.218 →**9.936 s
+(−2.76%)**, generation 121.85 →**127.15 tok/s (+4.35%)**, 100% expert hits.
+These are end-to-end on our own GGUF/TP2 engine, not original Krater; the gap to
+the published 4,610 tok/s and 5.3 s remains large on the long read fixture.
+Source audit of original Krater (`1058033`) confirmed
 its prompt path is already native WMMA: BF16 tile128/tile16, fused ReLU2 plus
 quantised intermediate, non-atomic down output with separate combine, device-side
 expert plan, register-held-key GDP scan and WGMMA-style attention where heads
