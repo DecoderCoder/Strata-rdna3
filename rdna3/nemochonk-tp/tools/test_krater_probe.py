@@ -39,13 +39,19 @@ def test_original_configuration_is_preserved():
 
 
 def test_chunk_presets_and_fastest_geometry():
+    # After the real Hamburg sweep, chunk4096/spill40/stage12 is the fastest
+    # reproducible configuration that still passes retrieval; chunk16384 keeps
+    # the documented spill72/stage16 geometry.
     fastest = probe.READ_CONFIGS["fastest"]
-    assert fastest["chunk"] == 16384
-    assert fastest["spill"] == 72
-    assert fastest["stage"] == 16
+    assert fastest == probe.READ_CONFIGS["chunk4096"]
+    assert fastest["chunk"] == 4096
+    assert fastest["spill"] == 40
+    assert fastest["stage"] == 12
     assert fastest["phase_resident"] == 1
     assert fastest["phase_policy"] == "krater"
     assert fastest["fast_reload"] == 1
+    c16 = probe.READ_CONFIGS["chunk16384"]
+    assert (c16["chunk"], c16["spill"], c16["stage"]) == (16384, 72, 16)
     for name, cfg in probe.READ_CONFIGS.items():
         assert 8 <= cfg["stage"] <= cfg["spill"], name
         assert cfg["ctx"] == 32768, name

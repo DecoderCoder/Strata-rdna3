@@ -46,17 +46,17 @@ READ_CONFIGS = {
         "spill_decode_ring": 1,
     },
     "chunk2048": {
-        "ctx": 32768, "gen": 500, "chunk": 2048, "spill": 24, "stage": 10,
+        "ctx": 32768, "gen": 500, "chunk": 2048, "spill": 20, "stage": 10,
         "phase_resident": 1, "phase_policy": "krater", "fast_reload": 1,
         "spill_decode_ring": 1,
     },
     "chunk4096": {
-        "ctx": 32768, "gen": 500, "chunk": 4096, "spill": 36, "stage": 12,
+        "ctx": 32768, "gen": 500, "chunk": 4096, "spill": 40, "stage": 12,
         "phase_resident": 1, "phase_policy": "krater", "fast_reload": 1,
         "spill_decode_ring": 1,
     },
     "chunk8192": {
-        "ctx": 32768, "gen": 500, "chunk": 8192, "spill": 52, "stage": 16,
+        "ctx": 32768, "gen": 500, "chunk": 8192, "spill": 46, "stage": 16,
         "phase_resident": 1, "phase_policy": "krater", "fast_reload": 1,
         "spill_decode_ring": 1,
     },
@@ -66,7 +66,7 @@ READ_CONFIGS = {
         "spill_decode_ring": 1,
     },
 }
-READ_CONFIGS["fastest"] = dict(READ_CONFIGS["chunk16384"])
+READ_CONFIGS["fastest"] = dict(READ_CONFIGS["chunk4096"])
 
 WRITE_CONFIG = {
     "ctx": 8192, "gen": 400, "chunk": 192, "spill": 0, "stage": 20,

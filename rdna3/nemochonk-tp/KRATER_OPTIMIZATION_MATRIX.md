@@ -262,3 +262,36 @@ Strata (relative to `Strata-rdna3/rdna3/nemochonk-tp/engine/src/nemochonk`):
 ## 9. Bottom line for parent
 
 Spend the next engineering effort where the measured 1K chunk-256 prefill time is: (1) MoE W2 epilogue/accumulation (42.8% of kernel sum, 3.2x slower than equal-work W1, atomicAdd is the visible difference from Krater's non-atomic scatter+latent_combine); (2) MoE W1/tile and W2 down microarchitecture from `moe_mxfp8.cu` tile128/tile16 (scale-folded LDS, register double-buffer, fused ReLU2->quantized planes); (3) dense Q4 WMMA tile/prefetch and producer-fused activation prep from `moe_mxfp8.cu` tile16 + `PromptPath::feed` ideas; (4) GDP wide scan from `ops.cu` as alternative to recurrence for T<2048 (14.7%, and do not force WY at chunk256); (5) remove host-side MoE grouping/descriptor sync and launch gaps (81.6% union busy, ~15% unprofiled non-kernel). Attention/indexer WMMA is a genuine missing Krater capability but only 2.2% at 1K and requires porting to 8 local heads; gate it on a 25K trace. Column-major W2 + fused Q8_1 up is a real decode-track port, already prototyped with isolated evidence, not a prefill fix. Ignore `krater_prefetch` and `krater_prefill.cuh` for NemoChonk; `mxfp4_up/col` are decode-only.
+
+## Phase 5 update (supersedes audit-time assumptions)
+
+- **A3/A4/A5/A7 Krater-native FP16 WMMA (experimental, implemented)**:
+  `nc_prefill_fp16.cuh` ports the d0ad0d8 128x128 FP16 tile (256 threads,
+  32 KiB XOR LDS, register prefetch, FP16 WMMA/FP32 accumulation, 2^8 folded
+  scales, 1/256 epilogue) onto NemoChonk OCP MXFP4 weights and groups, plus an
+  equivalent FP16 tile64 path. Selectors
+  `STRATA_NC_PREFILL_KERNEL=bf16|fp16|fp16_unrounded|fp16_tile128|fp16_tile128_unrounded`
+  or `STRATA_NC_PREFILL_FP16`/`STRATA_NC_MOE_TILE128`/`STRATA_NC_PREFILL_FP16_INTER`;
+  default remains corrected BF16 reference. Shape dispatch falls back to BF16
+  for tile128 buckets below `STRATA_NC_MOE_TILE128_MIN_COUNT` (default64).
+- **Real Hamburg 24,287-token baseline** frozen fixture SHA
+  `a61a7c...5544a1`, expected answer34236: corrected BF16 reference
+  chunk512/spill16/stage10/phase-off 2,485 tok/s (2,457.5 on frozen Phase4
+  binary); fastest valid tuned baseline chunk4096/spill40/stage12 3,042 tok/s;
+  chunk8192/spill46/stage16 2,856.5; chunk16384/spill72/stage16 2,792.2;
+  chunk2048/spill20 3,290.6 but deterministic retrieval failure, rejected.
+- **Real FP16 benchmark**: mode3 `fp16_tile128` 3,262.9 tok/s (+7.3% over
+  corrected ref) retrieval true; tile64 FP16 modes 3,134-3,161 retrieval true;
+  `fp16_tile128_unrounded` 3,286 prefill but failed retrieval/output checks on
+  real weights -> experimental/rejected, not default.
+- **Phase4 warp-private W2 correctness bug**: MT>1 indexed fixed `sa[4][16]`
+  beyond row15; MT1 unchanged, MT>1 now uses one CTA shared activation tile
+  (<=26 KiB LDS) with warp-private weights and unchanged FP32 order. Historical
+  long-chunk Phase4 perf claims must be revalidated; frozen binary retained.
+- **Profile supersedes 1K extrapolation**: real 24K traces at fastest show
+  dense Q4 1.23s/GPU, attention0.63s, expert W1+W2 ~1.12s, sparse indexer
+  triplet ~1.04s, GDP0.53s, exposed copy1.45-1.97s and residual idle
+  1.36-1.89s. Expert kernels cannot alone close the 8.7s->5.3s gap.
+- **A6 device-side plan / A1 dense BF16 / A2 score-stage indexer remain open**;
+  Phase5 profiling makes dense Q4, DSA indexer/top-k/sort, attention, GDP and
+  H2D/D2D copy/host gaps the priority for the next phase.

@@ -297,3 +297,25 @@ Full report: [PHASE4.md](PHASE4.md); trace breakdown:
   not production default, not claimed parity. `nc_w2_prefill_test` (`07580f0a`)
   added analytic GPU regression; ctest5/5 pass. Final report documents rejected
   atomic-only generic, Q4 W8, W1 private, GDP one-row/warp and forced WY.
+
+## Phase 5 (implemented experimental; see PHASE5.md / LONG_PREFILL_PROFILE.md)
+
+- **Native FP16 WMMA expert kernels** (`6f5d4aa8`): Krater d0ad0d8-style
+  128x128 tile and equivalent tile64, OCP MXFP4 bit-permute unpack, scale16
+  folded FP16 operands, FP32 accumulation, fused clamped-ReLU2, BF16 or FP16
+  intermediate in existing `d_moe_inter` (no extra permanent pool), selectors
+  above; deterministic W2 partial task rows/preserve combine. New CTest
+  `nc_fp16_prefill_test` passes all five modes (100 tokens x768, deterministic);
+  `nc_expert_prefill_bench` provides W1/W2 shape-scenario microbenchmark
+  (tile128 ~75-77 TFLOPS at 128-token groups vs ~43-47 BF16; loses at small
+  groups). Real Hamburg greedy: tile128 mode3 3,263 tok/s (+7.3%); mode4
+  unrounded tile128 rejected on retrieval/output.
+- **Phase 4 warp-private W2 OOB fix**: MT>1 activation staging corrected with
+  one CTA shared activation tile (LDS 26,112B at MT8) while MT1 retains original
+  private staging; frozen `ref-fdce685c` remains reference artifact.
+- **Real long-prompt profiling** (both GPUs, rocprofv3) supersedes 1K
+  extrapolation: fastest valid chunk4096/spill40/stage12 =3,042 tok/s, 8.745s
+  profiled window, 5.41s kernel union/GPU, 1.45-1.97s exposed copy/GPU, 14-22%
+  residual idle; dense Q4 (1.23s/GPU), sparse indexer/topk/sort (~1.04s),
+  attention0.63s, experts1.12s, GDP0.53s, norm/hipblas/copy major. Full final
+  A/B matrix and long-prefill numeric suite remain pending; see PHASE5.md.

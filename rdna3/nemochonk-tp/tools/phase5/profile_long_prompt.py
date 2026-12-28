@@ -47,7 +47,7 @@ def main() -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     exe = args.bin.resolve(strict=True)
     cmd = [
-        str(exe), "--model", str(probe.MODEL), "--gen", "1" if args.task == "synthetic28650" else "16",
+        str(exe), "--model", str(probe.MODEL), "--gen", "1" if args.task == "synthetic28650" else "2",
         "--gpus", "2", "--tp", "2", "--ctx", str(cfg["ctx"]), "--chunk", str(cfg["chunk"]),
         "--mtp", "0", "--cuda-graph", "0", "--cpu-threads", "32",
         "--reasoning", "low", "--temp", "0", "--top-p", "1.0", "--kv", "bf16",

@@ -30,7 +30,7 @@ static uint16_t round_bf16(float x) {
 static float bf16_to_f32(uint16_t b) { return bits_f32((uint32_t)b << 16); }
 
 int main() {
-    constexpr int T = 37, L = 768, I = 4096, K = 1;
+    constexpr int T = 100, L = 768, I = 4096, K = 1;
     constexpr float clamp_scale = 1.0f;
     if (!nc_mxfp4_gfx11_wmma_available()) {
         std::printf("nc_fp16_prefill_test: skipped (not gfx1100/gfx1101/gfx1103)\n");
@@ -115,7 +115,7 @@ int main() {
         std::vector<float> first((size_t)T * L);
         for (int pass = 0; pass < 2; ++pass) {
             ck(cudaMemset(d_acc, 0, (size_t)T * L * sizeof(float)), "zero acc");
-            const int mtiles = (mode >= 3) ? 8 : (T > 16 ? 4 : 1);
+            const int mtiles = 8;
             nc_mxfp4_experts_gpu_grouped(
                 d_in, d_grp, 1, d_tok, d_wt, d_inter, d_acc, L, I, clamp_scale,
                 nullptr, false, false, mtiles, d_part, d_slots, K, T, mode, 3);

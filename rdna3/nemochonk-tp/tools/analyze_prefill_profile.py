@@ -20,17 +20,26 @@ def category(n):
     if "k_s8k_pp" in n or "k_s8k_gemv" in n or "k_s8k_act_prep" in n or "k_s8k_pp_xq" in n: return "dense_s8k"
     if "k_quant_bf16_to_q4" in n or "k_quant_bf16_to_s8k" in n: return "load_quant"
     if "k_mxfp4_w2_partial_reduce" in n: return "expert_w2_reduce"
+    if "k_mxfp4_fp16_tile128" in n:
+        return "expert_w1_wmma" if "<true," in n else "expert_w2_wmma"
+    if "k_mxfp4_fp16_w1_tile64" in n: return "expert_w1_wmma"
+    if "k_mxfp4_fp16_w2_tile64" in n: return "expert_w2_wmma"
     if "k_mxfp4_w2_wmma_warp_private" in n or "k_mxfp4_w2_wmma_sliced" in n: return "expert_w2_wmma"
     if "k_mxfp4_wmma_grouped" in n:
         return "expert_w1_wmma" if "<1, true>" in n or "<4, true>" in n or "<8, true>" in n else "expert_w2_wmma"
     if "k_mxfp4" in n: return "expert_other"
     if "k_mqa_" in n: return "attention"
+    if "k_dsa_indexer" in n or "k_dsa_idx" in n: return "sparse_indexer"
+    if "k_dsa_radix_topk" in n or "k_dsa_topk" in n: return "sparse_index_topk"
+    if "k_dsa_sort_topk" in n: return "sparse_index_sort"
+    if "k_dsa_" in n: return "sparse_index_other"
     if "kv_cache" in n or "idx_" in n: return "kv_index"
     if "gdp_" in n: return "gdp"
     if "wide_read_rmsnorm" in n or "wide_write" in n or "rmsnorm_tmpl" in n or "layernorm" in n: return "norm_wide"
     if "clamped_relu2" in n: return "relu2"
     if "ar_add" in n or "ar_" in n: return "allreduce_kernel"
     if "router_topk" in n: return "router"
+    if n.startswith("Cijk_") or "hipblas" in n.lower() or "rocblas" in n.lower(): return "dense_bf16_hipblas"
     if "split_" in n or "add_bf16" in n or "cast" in n or "argmax" in n or "embed" in n or "sigmoid" in n or "softplus" in n or "silu" in n or "conv" in n: return "elementwise_misc"
     if "rocclr" in n: return "runtime_memop"
     return "other"
@@ -106,12 +115,54 @@ def main():
                 try:
                     s=int(r.get("Start_Timestamp","0")); e=int(r.get("End_Timestamp","0"))
                     if e>=lo and s<=hi:
-                        copies.append({"agent":r.get("Agent_Id",""),"dir":r.get("Direction",r.get("Copy_Direction", "")),"s":max(s,lo),"e":min(e,hi),"name":r.get("Name",r.get("Copy_Name",""))})
+                        src=r.get("Source_Agent_Id", r.get("Agent_Id",""))
+                        dst=r.get("Destination_Agent_Id","")
+                        copies.append({"src":src,"dst":dst,
+                                       "agent":dst or src,"dir":r.get("Direction",r.get("Copy_Direction", "")),
+                                       "s":max(s,lo),"e":min(e,hi),"name":r.get("Name",r.get("Copy_Name",""))})
                 except ValueError: continue
         crep=defaultdict(lambda:[0,0.0,0.0])
         for c in copies:
-            k=(c["agent"],c["dir"]); crep[k][0]+=1; d=(c["e"]-c["s"])/1e6; crep[k][1]+=d; crep[k][2]=max(crep[k][2],d)
-        rep["memory_copies"]=[{"agent":k[0],"direction":k[1],"calls":v[0],"sum_ms":round(v[1],3),"max_us":round(v[2]*1000,2)} for k,v in crep.items()]
+            k=(c["src"],c["dst"],c["dir"]); crep[k][0]+=1; d=(c["e"]-c["s"])/1e6; crep[k][1]+=d; crep[k][2]=max(crep[k][2],d)
+        rep["memory_copies"]=[{"source_agent":k[0],"dest_agent":k[1],"direction":k[2],"calls":v[0],"sum_ms":round(v[1],3),"max_us":round(v[2]*1000,2)} for k,v in sorted(crep.items())]
+        # Copy-engine activity is not kernel compute.  For each GPU, attribute
+        # copies where it is the GPU destination (H2D/D2D) or source (D2H) and
+        # measure overlap with that GPU's compute-kernel union and the residual
+        # wall-clock outside kernels+copies.
+        copy_by_agent={}
+        for ag in agents:
+            iv=[(c["s"],c["e"]) for c in copies if c["dst"]==ag or c["src"]==ag]
+            st_c,gaps_c=merge_stats(iv,lo,hi)
+            kiv=[(r["s"],r["e"]) for r in sel if r["agent"]==ag]
+            # Subtract kernel intervals from merged copy intervals.
+            kmerged=[]
+            for ks,ke in sorted(kiv):
+                if not kmerged or ks>kmerged[-1][1]: kmerged.append([ks,ke])
+                elif ke>kmerged[-1][1]: kmerged[-1][1]=ke
+            cmerged=[]
+            for cs,ce in sorted((max(s,lo),min(e,hi)) for s,e in iv if min(e,hi)>max(s,lo)):
+                if not cmerged or cs>cmerged[-1][1]: cmerged.append([cs,ce])
+                elif ce>cmerged[-1][1]: cmerged[-1][1]=ce
+            exposed=0.0
+            for cs,ce in cmerged:
+                cur=cs
+                for ks,ke in kmerged:
+                    if ke<=cur: continue
+                    if ks>=ce: break
+                    if ks>cur: exposed+=ks-cur
+                    cur=max(cur,ke)
+                    if cur>=ce: break
+                if cur<ce: exposed+=ce-cur
+            st_all,_=merge_stats(kiv+iv,lo,hi)
+            copy_by_agent[ag]={"calls":len(iv),"copy_sum_ms":round(st_c["raw_kernel_sum_ms"],3),
+                               "copy_union_ms":round(st_c["union_busy_ms"],3),
+                               "copy_overlap_kernel_ms":round(st_c["union_busy_ms"]-exposed/1e6,3),
+                               "copy_exposed_ms":round(exposed/1e6,3),
+                               "kernel_plus_copy_union_ms":round(st_all["union_busy_ms"],3),
+                               "residual_idle_ms":round(st_all["idle_gap_ms"],3),
+                               "residual_idle_pct":round(st_all["busy_pct"] and 100*(1-st_all["busy_pct"]/100),2)}
+            copy_by_agent[ag]["residual_idle_pct"]=round(100*st_all["idle_gap_ms"]/rep["window_ms"],2)
+        rep["copy_by_agent"]=copy_by_agent
         rep["copy_columns_sample"]=copies[0] if copies else None
     txt=json.dumps(rep,indent=2)
     if a.json: open(a.json,"w",encoding="utf-8").write(txt)
@@ -124,7 +175,9 @@ def main():
         print(f"--- top kernels {ag}")
         for v in rep["top_by_agent"][ag][:22]: print(f"{v['sum_ms']:9.3f} ms {v['pct_busy']:5.1f}% {v['calls']:5d} calls avg {v['avg_us']:8.2f} us  {v['kernel'][:105]}  {v['sample_launch']}")
         print("gaps top:", rep["largest_gaps"][ag][:6])
-    if "memory_copies" in rep: print("--- copies", rep["memory_copies"], rep["copy_columns_sample"])
+    if "memory_copies" in rep:
+        print("--- copies", rep["memory_copies"], rep["copy_columns_sample"])
+        print("--- copy_by_agent", json.dumps(rep.get("copy_by_agent", {}), sort_keys=True))
     print("--- deciles (ms per category)")
     for ag in agents:
         print(ag)
