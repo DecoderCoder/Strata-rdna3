@@ -19,6 +19,7 @@ namespace strata::nemochonk {
 bool nc_device_has_bf16_tc(int dev_id);
 bool nc_use_fp32_prefill(int dev_id);
 int  nc_device_sm_version(int dev_id);
+bool nc_mxfp4_gfx11_wmma_available();
 
 inline void nc_check_cublas(cublasStatus_t st, const char* where) {
     if (st != CUBLAS_STATUS_SUCCESS) {
@@ -369,7 +370,8 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false, bool deterministic = false);
+    cudaStream_t stream, bool use_tc = false, bool deterministic = false,
+    int wmma_mtiles = 0);
 
 // 100%-VRAM-resident zero-host-sync GPU-direct MXFP4 MoE for T<=6 (CUDA-graph capturable, bit-exact, EP-ranged)
 void nc_kv_topk_gather(const uint8_t* host_k, const uint8_t* host_v,

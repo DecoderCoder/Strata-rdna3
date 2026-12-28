@@ -7215,13 +7215,221 @@ __global__ void __launch_bounds__(128, 3) k_mxfp4_w2_tc_grouped_sm75(
 #endif
 }
 
+// ============================================================================
+// gfx1100 native BF16 WMMA for grouped MXFP4 experts (GGUF OCP packed layout)
+// ============================================================================
+// The GGUF loader converts each 32-value MXFP4 block to 16 packed bytes in
+// value order (low nibble first) plus one UE8M0 scale byte.  E2M1 magnitudes
+// {0,.5,1,1.5,2,3,4,6} scaled by two are exact BF16 values, so PRMT converts
+// eight nibbles to eight BF16 weights with no per-weight multiply.  WMMA
+// accumulates two K=16 halves of a 32-value block unscaled, then the scalar
+// block scale is applied once to the FP32 fragment.  Blocks with <= MT*16
+// tokens run with MT=1 for small chunks and MT=4/8 for long prompts.
+#if defined(STRATA_USE_HIP)
+static int g_mxfp4_wmma_dev_cache[32] = {};
+bool nc_mxfp4_gfx11_wmma_available() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) return false;
+    if (g_mxfp4_wmma_dev_cache[dev] == 0) {
+        cudaDeviceProp prop{};
+        const char* arch = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) ? prop.gcnArchName : "";
+        const bool ok = arch && (std::strstr(arch, "gfx1100") || std::strstr(arch, "gfx1101") ||
+                                 std::strstr(arch, "gfx1102") || std::strstr(arch, "gfx1103"));
+        g_mxfp4_wmma_dev_cache[dev] = ok ? 1 : 2;
+    }
+    return g_mxfp4_wmma_dev_cache[dev] == 1;
+}
+#else
+bool nc_mxfp4_gfx11_wmma_available() { return false; }
+#endif
+
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+using nc_bf16x16 = __bf16 __attribute__((ext_vector_type(16)));
+using nc_f32x8 = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ nc_f32x8 nc_wmma_bf16(nc_bf16x16 a, nc_bf16x16 b, nc_f32x8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+
+__device__ __forceinline__ nc_f32x8 nc_wmma_bf16_zero() {
+    return nc_f32x8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+}
+
+// Eight E2M1 nibbles in p (low nibble first) -> eight BF16 values of 2*E2M1.
+__device__ __forceinline__ void nc_mxfp4_u32_to_bf16x8(uint32_t p, uint32_t* o) {
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint32_t n = p >> (16 * j);
+        const uint32_t kk = n & 0x7777u;
+        const uint32_t lo = __byte_perm(0x40008000u, 0x4000c080u, kk);
+        uint32_t hi = __byte_perm(0x40403f00u, 0x41414040u, kk);
+        const uint32_t sgn = __byte_perm(0x80008000u, 0x80008000u, (n >> 3) & 0x1111u);
+        hi |= sgn;
+        o[2 * j]     = __byte_perm(lo, hi, 0x5140u);
+        o[2 * j + 1] = __byte_perm(lo, hi, 0x7362u);
+    }
+}
+
+__device__ __forceinline__ nc_bf16x16 nc_lds_bf16_frag(const uint4* row, int ks, int row_id) {
+    const int swz = row_id & 7;
+    const uint4 vv[2] = {row[(ks * 2) ^ swz], row[(ks * 2 + 1) ^ swz]};
+    nc_bf16x16 r;
+    __builtin_memcpy(&r, vv, sizeof(r));
+    return r;
+}
+#endif
+
+template <int MT, bool IS_W1>
+__global__ void __launch_bounds__(128) k_mxfp4_wmma_grouped(
+    const __nv_bfloat16* __restrict__ x_in,
+    const GpuExpertGroup* __restrict__ groups,
+    const int32_t* __restrict__ group_tok_ids,
+    const float* __restrict__ group_weights,
+    __nv_bfloat16* __restrict__ inter_out,
+    float* __restrict__ latent_accum,
+    int N, int K, float clamp_scale, float inv_clamp) {
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+    constexpr int M_ROWS = MT * 16;
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = grp.count;
+    if (cnt <= 0) return;
+    __shared__ int32_t s_toks[M_ROWS];
+    __shared__ float s_wt[M_ROWS];
+    if (threadIdx.x < cnt) {
+        s_toks[threadIdx.x] = group_tok_ids[grp.tok_offset + threadIdx.x];
+        if constexpr (!IS_W1) s_wt[threadIdx.x] = group_weights[grp.tok_offset + threadIdx.x];
+    }
+    __syncthreads();
+
+    // 64 weight rows x K64 BF16 in XOR-8 swizzled LDS, plus MT*16 token
+    // rows x K64.  Coalesced 16-byte global weight loads feed the unpack;
+    // WMMA fragments read LDS with no bank conflicts.
+    __shared__ __align__(16) uint4 sw[64][8];
+    __shared__ __align__(16) uint4 sa[M_ROWS][8];
+    __shared__ uint8_t s_sc[2][64];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
+    const int b_row = warp * 16 + lane_lo;
+    const int out_n = blockIdx.x * 64 + b_row;
+    const bool valid_n = out_n < N;
+    const uint8_t* wp = IS_W1 ? grp.w1_packed : grp.w2_packed;
+    const uint8_t* sp = IS_W1 ? grp.w1_scale : grp.w2_scale;
+    const int wrow_id = tid >> 1;
+    const int whalf = tid & 1;
+    const int gr = blockIdx.x * 64 + wrow_id;
+    const bool wvalid = gr < N;
+    const uint8_t* gw = wp + (wvalid ? (size_t)gr * (size_t)(K >> 1) : 0);
+    const uint8_t* gs = sp + (wvalid ? (size_t)gr * (size_t)(K >> 5) : 0);
+    const int swz = wrow_id & 7;
+    const int active_mt = (cnt + 15) >> 4;
+
+    nc_f32x8 acc[MT];
+    #pragma unroll
+    for (int mi = 0; mi < MT; ++mi) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[mi][i] = 0.0f;
+    }
+    for (int kb = 0; kb < (K >> 6); ++kb) {
+        const uint4 raw = wvalid
+            ? __ldg(reinterpret_cast<const uint4*>(gw + (size_t)kb * 32u + (size_t)whalf * 16u))
+            : make_uint4(0u, 0u, 0u, 0u);
+        uint32_t ow[4][4];
+        nc_mxfp4_u32_to_bf16x8(raw.x, ow[0]);
+        nc_mxfp4_u32_to_bf16x8(raw.y, ow[1]);
+        nc_mxfp4_u32_to_bf16x8(raw.z, ow[2]);
+        nc_mxfp4_u32_to_bf16x8(raw.w, ow[3]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sw[wrow_id][(whalf * 4 + j) ^ swz] = make_uint4(ow[j][0], ow[j][1], ow[j][2], ow[j][3]);
+        }
+        s_sc[whalf][wrow_id] = wvalid ? __ldg(gs + (size_t)kb * 2u + (size_t)whalf) : (uint8_t)0;
+
+        #pragma unroll
+        for (int it = tid; it < M_ROWS * 8; it += 128) {
+            const int row = it >> 3;
+            const int chunk = it & 7;
+            uint4 av = make_uint4(0u, 0u, 0u, 0u);
+            if (row < cnt) {
+                const int xrow = IS_W1 ? s_toks[row] : (grp.tok_offset + row);
+                av = __ldg(reinterpret_cast<const uint4*>(
+                    x_in + (size_t)xrow * (size_t)K + (size_t)(kb << 6) + (size_t)(chunk << 3)));
+            }
+            sa[row][chunk ^ (row & 7)] = av;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const nc_bf16x16 b0 = nc_lds_bf16_frag(sw[b_row], half * 2, b_row);
+            const nc_bf16x16 b1 = nc_lds_bf16_frag(sw[b_row], half * 2 + 1, b_row);
+            const float sc = valid_n ? 0.5f * d_e8m0_to_f32(s_sc[half][b_row]) : 0.0f;
+            #pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+                if (mi >= active_mt) break;
+                const int a_row = mi * 16 + lane_lo;
+                const nc_bf16x16 a0 = nc_lds_bf16_frag(sa[a_row], half * 2, a_row);
+                const nc_bf16x16 a1 = nc_lds_bf16_frag(sa[a_row], half * 2 + 1, a_row);
+                nc_f32x8 part = nc_wmma_bf16_zero();
+                part = nc_wmma_bf16(a0, b0, part);
+                part = nc_wmma_bf16(a1, b1, part);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[mi][i] = fmaf(part[i], sc, acc[mi][i]);
+            }
+        }
+        __syncthreads();
+    }
+    if (!valid_n) return;
+    #pragma unroll
+    for (int mi = 0; mi < MT; ++mi) {
+        if (mi >= active_mt) break;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = mi * 16 + 2 * i + lane_hi;
+            if (m < cnt) {
+                if constexpr (IS_W1) {
+                    inter_out[(size_t)(grp.tok_offset + m) * (size_t)N + out_n] =
+                        nc_f32_to_bf16_dev(d_clamped_relu2(acc[mi][i], clamp_scale, inv_clamp));
+                } else {
+                    atomicAdd(&latent_accum[(size_t)s_toks[m] * (size_t)N + out_n],
+                              acc[mi][i] * s_wt[m]);
+                }
+            }
+        }
+    }
+#else
+    (void)x_in; (void)groups; (void)group_tok_ids; (void)group_weights;
+    (void)inter_out; (void)latent_accum; (void)N; (void)K; (void)clamp_scale; (void)inv_clamp;
+#endif
+}
+
+template <int MT>
+static void launch_mxfp4_wmma_grouped(
+    const __nv_bfloat16* latent_in,
+    const GpuExpertGroup* d_groups, int n_groups,
+    const int32_t* d_group_tok_ids, const float* d_group_weights,
+    __nv_bfloat16* inter_scratch, float* latent_accum,
+    int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
+    dim3 g1((unsigned)((inter_dim + 63) / 64), (unsigned)n_groups);
+    k_mxfp4_wmma_grouped<MT, true><<<g1, 128, 0, stream>>>(
+        latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr,
+        inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+    dim3 g2((unsigned)((latent_dim + 63) / 64), (unsigned)n_groups);
+    k_mxfp4_wmma_grouped<MT, false><<<g2, 128, 0, stream>>>(
+        inter_scratch, d_groups, d_group_tok_ids, d_group_weights, nullptr, latent_accum,
+        latent_dim, inter_dim, 0.0f, 0.0f);
+}
+
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
-    bool use_tc, bool deterministic) {
+    bool use_tc, bool deterministic, int wmma_mtiles) {
     if (n_groups <= 0) return;
     if (deterministic) {
         // Validation mode: one expert group at a time, fixed launch order, no atomics
@@ -7241,7 +7449,17 @@ void nc_mxfp4_experts_gpu_grouped(
         return;
     }
 #if defined(STRATA_USE_HIP)
-    use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
+    if (wmma_mtiles > 0 && nc_mxfp4_gfx11_wmma_available() && (latent_dim & 63) == 0 && (inter_dim & 63) == 0) {
+        const int mt = wmma_mtiles >= 8 ? 8 : (wmma_mtiles >= 4 ? 4 : 1);
+        if (mt == 8) launch_mxfp4_wmma_grouped<8>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
+                                                  inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream);
+        else if (mt == 4) launch_mxfp4_wmma_grouped<4>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
+                                                       inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream);
+        else launch_mxfp4_wmma_grouped<1>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
+                                          inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream);
+        return;
+    }
+    use_tc = false;  // CUDA WMMA/Tensor Core grouped kernels are compiled out (empty) on HIP
 #endif
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         const int sm = current_device_sm();

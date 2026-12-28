@@ -2024,7 +2024,12 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
         }
     }
 
-    const size_t max_g = (T >= 32 && nc_wmma_tc_ok(g0.sm_version)) ? 64u : 8u;
+    // Small T=128 groups average ~2.5 tokens; the scalar grouped kernel is faster there.
+    const bool gfx11_mxfp4_wmma = !nc_validate_deterministic() && nc_mxfp4_gfx11_wmma_available() && T >= 192;
+    const int wmma_mtiles = gfx11_mxfp4_wmma ? ((T >= 1024) ? 8 : ((T > 256) ? 4 : 1)) : 0;
+    const size_t max_g = gfx11_mxfp4_wmma
+        ? (size_t)(wmma_mtiles * 16)
+        : ((T >= 32 && nc_wmma_tc_ok(g0.sm_version)) ? 64u : 8u);
     for (int r = 0; r < TP; ++r) {
         auto& g = impl_->gpus[(size_t)r];
         auto& m = is_mtp ? impl_->tp_mtp[(size_t)r].moe : impl_->tp_blocks[(size_t)r][(size_t)b].moe;
@@ -2123,7 +2128,7 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_groups + ng, 1, g.d_task_tok + toff, g.d_task_wt + toff,
                         g.d_moe_inter, g.d_latent_accum, L, I, cfg_.clamp_scale,
-                        g.stream, false, true);
+                        g.stream, false, true, 0);
                     toff += cnt;
                     ng++;
                 }
@@ -2166,7 +2171,7 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
             nc_mxfp4_experts_gpu_grouped(
                 g.d_latent_in, g.d_groups, n_groups, g.d_task_tok, g.d_task_wt,
                 g.d_moe_inter, g.d_latent_accum, L, I, cfg_.clamp_scale,
-                g.stream, nc_wmma_tc_ok(g.sm_version));
+                g.stream, nc_wmma_tc_ok(g.sm_version), false, wmma_mtiles);
         }
         if (m.tp_spill_count > 0) {
             const size_t eb_total = m.eb.total();
@@ -2261,7 +2266,7 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_spill_groups[h], ng, g.d_spill_tok[h], g.d_spill_wt[h],
                         g.d_moe_inter, g.d_latent_accum, L, I, cfg_.clamp_scale,
-                        g.stream, false);
+                        g.stream, false, false, wmma_mtiles);
                     (void)(cudaEventRecord(g.ev_spill_done[h], g.stream));
                     m.tp_prefill_batches++;
                     if (i + 2 < nb) {
