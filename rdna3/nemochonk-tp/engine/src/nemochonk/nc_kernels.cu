@@ -7693,6 +7693,48 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_direct_t1(
     }
 }
 
+// Optional diagnostic (STRATA_NC_MOE_ZERO_STATS=1): exact-zero statistics of
+// routed T1 W1 outputs entering W2. Counts all values and zero 32-value blocks.
+__device__ unsigned long long g_moe_zero_stats[4];
+__global__ void k_moe_zero_stats(const __nv_bfloat16* __restrict__ x, const int32_t* __restrict__ topk_ids,
+                                 int K, int inter_dim, int exp_start, int exp_end) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const uint16_t* xb = reinterpret_cast<const uint16_t*>(x);
+    unsigned long long vt = 0, vz = 0, bt = 0, bz = 0;
+    const int nb_task = inter_dim >> 5;
+    for (int t = 0; t < K; ++t) {
+        const int e = topk_ids[t];
+        if (e < exp_start || e >= exp_end) continue;
+        const uint16_t* xt = xb + (size_t)t * inter_dim;
+        for (int i = tid; i < inter_dim; i += stride) {
+            vt++;
+            if ((xt[i] & 0x7fffu) == 0u) vz++;
+        }
+        for (int b = tid; b < nb_task; b += stride) {
+            bt++;
+            bool any = false;
+            #pragma unroll
+            for (int c = 0; c < 32; ++c)
+                if ((xt[b * 32 + c] & 0x7fffu) != 0u) { any = true; break; }
+            if (!any) bz++;
+        }
+    }
+    if (vt) atomicAdd(&g_moe_zero_stats[0], vt);
+    if (vz) atomicAdd(&g_moe_zero_stats[1], vz);
+    if (bt) atomicAdd(&g_moe_zero_stats[2], bt);
+    if (bz) atomicAdd(&g_moe_zero_stats[3], bz);
+}
+void nc_moe_zero_stats_dump() {
+    unsigned long long h[4] = {0, 0, 0, 0};
+    if (cudaMemcpyFromSymbol(h, g_moe_zero_stats, sizeof(h)) == cudaSuccess && h[0] > 0) {
+        std::fprintf(stderr,
+            "[nc] MoE T1 W2 input zero stats: values=%llu zero=%llu (%.3f%% zeros); blocks32=%llu all-zero=%llu (%.4f%%)\n",
+            h[0], h[1], 100.0 * (double)h[1] / (double)h[0],
+            h[2], h[3], 100.0 * (double)h[3] / std::max<unsigned long long>(1, h[2]));
+    }
+}
+
 // Diagnostic deterministic W2 accumulation for T=1: each routed task writes its
 // own FP32 partial instead of atomicAdd, then a fixed-order kernel sums tasks.
 __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_direct_t1_det(
@@ -7826,6 +7868,11 @@ void nc_mxfp4_experts_gpu_direct_t1(
         latent_in, d_expert_pool, eb_total, off_s1, d_topk_ids, inter_scratch,
         exp_start, e1, inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale, d_local_map, host_spill,
         reinterpret_cast<unsigned long long*>(policy_counts));
+    static const bool zero_stats = [] {
+        const char* e = std::getenv("STRATA_NC_MOE_ZERO_STATS");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    if (zero_stats) k_moe_zero_stats<<<64, 256, 0, stream>>>(inter_scratch, d_topk_ids, K, inter_dim, exp_start, e1);
     dim3 g2((latent_dim + 3) / 4, K);
     const bool det = deterministic_w2 && d_partials != nullptr;
     if (det) {

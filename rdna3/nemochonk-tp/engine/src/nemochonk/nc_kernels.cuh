@@ -150,6 +150,7 @@ void nc_quant_bf16_to_s8k(const __nv_bfloat16* src, int8_t* dst_q, float* dst_sc
                           int N, int K, cudaStream_t stream);
 void nc_quant_bf16_to_q4(const __nv_bfloat16* src, uint8_t* dst_q, __nv_bfloat16* dst_sc,
                          int N, int K, cudaStream_t stream);
+void nc_moe_zero_stats_dump();
 void nc_q4_linear(const __nv_bfloat16* A, const NcLinearWeight& W,
                   __nv_bfloat16* C, int M, uint8_t* act_scratch, cudaStream_t stream,
                   const NcTpProducerAr* ar = nullptr, bool act_prepared = false);

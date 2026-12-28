@@ -1314,5 +1314,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
     }
+    nc_moe_zero_stats_dump();
     return 0;
 }
