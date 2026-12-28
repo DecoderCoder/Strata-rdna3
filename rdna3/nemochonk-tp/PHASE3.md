@@ -527,13 +527,25 @@ change shipped.
 ## 5. Not completed in Phase 3 / explicit follow-ups
 
 - Column-major expert W2 striped 128-row x 32-column cell format with exact
-  zero-column skipping: no migration and no isolated microbenchmark were run.
-  All consumers (direct M=1, grouped small/batched, grouped scalar, WMMA
-  prefill, MTP, phase reload, CPU fallback) still use the existing row layout.
+  zero-column skipping: isolated benchmark and Krater-style optimized
+  prototype ARE done (`nc_w2_col_bench`: 1.65–1.84x on W2 at 75–90% exact
+  zeros; real ReLU2 measured 91.333% zeros) and row-Q8 comparison done, but
+  **production migration is not done**. All consumers (direct M=1, grouped
+  small/batched, grouped scalar, WMMA prefill, MTP, phase reload, CPU
+  fallback) still use the existing row layout. Remaining: multi-expert
+  grouping for the optimized kernel, full-model validation of Q8_0 activation
+  numerics, migration of upload/phase/CPU/all consumers, and validation that
+  the W2-only speedup survives aux-stream overlap; no production matmul was
+  switched and no second weight pool was added.
 - Native gfx1100 M=1/prefill shared layouts beyond existing Phase 1/2 WMMA:
   not started; no second pool was added.
-- Krater six-task write and 25K random-code retrieval benchmarks were not
-  rerun (methodology and source comparison above only).
+- Krater gap: round 9 DID rerun the exact six write fixtures and the ~25K
+  Hamburg-code read fixture (`tools/krater_local_probe.py`, results in
+  section 4 and `results-opt/phase3/krater_probe/`): local write average
+  160.35 tok/s MTP-off, read 2,376.80 tok/s / TTFT10.218 s versus author
+  4,610 / 5.3 s => local prefill 1.94x slower on that fixture. Further
+  prefill-gap engineering (Krater-style optimized column/INT8 prefill, layout
+  fusion) remains open.
 - MTP/EAGLE-3: round-11 probe with `NemoChonk-MTP-EAGLE3-v10.gguf`
   (`/home/decode/AI/models/NemoChonk-MTP-EAGLE3-v10.gguf`) on the final
   binary. Resident load with MTP fails `cudaMalloc(816 MiB)` on GPU 0:
