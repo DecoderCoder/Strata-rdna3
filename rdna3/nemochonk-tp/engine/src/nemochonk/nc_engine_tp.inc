@@ -832,12 +832,13 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         // All TP dense linears are quantized (S8_K or packed INT4): the BF16
         // dequant scratch is never read, so do not reserve ~60-80 MiB per GPU.
-        if (impl_->dense_q8 || dense_q4) continue;
-        size_t need = std::max(g.max_linear_elems + (size_t)Tmax * g.max_linear_io,
-                               (size_t)2 * (size_t)Tmax * g.max_linear_io);
-        if (need > 0) {
-            if (!(g.d_fp8_deq = g.dev_alloc<__nv_bfloat16>(need, err))) return false;
-            g.fp8_deq_elems = need;
+        if (!(impl_->dense_q8 || dense_q4)) {
+            size_t need = std::max(g.max_linear_elems + (size_t)Tmax * g.max_linear_io,
+                                   (size_t)2 * (size_t)Tmax * g.max_linear_io);
+            if (need > 0) {
+                if (!(g.d_fp8_deq = g.dev_alloc<__nv_bfloat16>(need, err))) return false;
+                g.fp8_deq_elems = need;
+            }
         }
         if (cfg_.num_gdp_layers > 0 && cfg_.gdp_qk_head_dim == 128 && cfg_.gdp_v_head_dim == 64 && cfg_.gdp_num_householder == 3) {
             const size_t wy_min = nc_gdp_wy_workspace_bytes(32, l_gdp_h);
@@ -849,6 +850,12 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
             } else if (g.d_idx_scores != nullptr && idx_bytes >= wy_min) {
                 g.d_gdp_wy = g.d_idx_scores;
                 g.gdp_wy_bytes = idx_bytes;
+            } else if (g.d_moe_inter != nullptr &&
+                       (size_t)Tmax * (size_t)K * (size_t)I * sizeof(__nv_bfloat16) >= wy_min) {
+                // Routed-expert intermediates are live only in the FFN stage; the mixer GDP
+                // WY workspace can reuse the same VRAM on the same stream (no extra allocation).
+                g.d_gdp_wy = g.d_moe_inter;
+                g.gdp_wy_bytes = (size_t)Tmax * (size_t)K * (size_t)I * sizeof(__nv_bfloat16);
             } else if ((g.d_gdp_wy = g.dev_alloc<uint8_t>(wy_compact, err)) != nullptr) {
                 g.gdp_wy_bytes = wy_compact;
             } else {
