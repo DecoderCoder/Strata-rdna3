@@ -555,9 +555,9 @@ Row-Q8 is benchmark-only, not integrated.
 Round-23 Q4 plain activation-load experiment: replacing the plain
 `k_q4_gemv_256` activation `uint4/uint2` loads with `__ldg` gave **173.01
 tok/s** on a single raw256 run versus fused-kernel baseline median
-**173.10 tok/s** (range173.06–173.15): neutral within noise on this build
-(10.23 GiB? no change to bandwidth; compiler/cache behavior already near
-optimal for read-only activations). Reverted, no code shipped; Q4 plain
+**173.10 tok/s** (range173.06–173.15): neutral within noise on this build; compiler/cache
+behavior is already near optimal for read-only activations. Reverted, no
+code shipped; Q4 plain
 remains the largest kernel class (~58% raw kernel time), but this micro-change
 is not a lever.
 
