@@ -348,3 +348,45 @@ Full report: [PHASE4.md](PHASE4.md); trace breakdown:
   indexer/GDP/W2 bottlenecks; TP2 all-reduce race fix preserved (raw~139 ms in
   final trace); phase transition overhead +~70 ms candidate; Phase 7 should
   target determinism, dense/attention/indexer kernels and better spill cache.
+
+## Phase 7 (implemented, validated; see PHASE7.md / PHASE7_PROGRESS.md)
+
+- **Correctness (`3ef7b6a5`)**: fixed resident/first-spill `token_task_ids`
+  overwrite by reserving slot 2 for resident (host + device), kept spill
+  double buffers 0/1; made deterministic T=1 W2 partial accumulation default.
+  Frozen corrected Phase 7 reference:
+  `results-opt/phase7/ref-phase7-3ef7b6a5`, SHA-256
+  `f0d6610a8f44a455e43263dff699cce2c7b993eb2e62653cf32a58d000e78412`.
+  Hamburg high/low greedy return strict `34236`; llama.cpp b13445 oracle
+  returns `34236` on the same 24,287-token chat prompt (short-chat 22 tokens
+  and response opening match). Repeated 890-position teacher-forced suite is
+  bitwise identical (100% top-1/5/10, KL 0).
+- **Retrieval suite**: `tools/phase7/retrieval_suite.py` with 10 families,
+  fixed seeds/SHA-256 prompt hashes, lengths 512..32000, placements 5/25/50/
+  75/95%, strict exact-match + present/echo/invalid/empty/repeat metrics and
+  staged 12-case run.
+- **Indexer**: exact-arithmetic 64-key/256-thread BF16 scorer with Q reuse;
+  old 8-key/128-thread scorer selectable via `STRATA_NC_IDX_REF=1`.
+  Standalone test shows exact selected indices vs CPU double reference
+  (N=4008, T=8, topk=2048).
+- **Top-k/sort**: causal padding rewritten in final sorted layout and the
+  redundant 2048-key prefill bitonic sort skipped; bitwise first-token parity;
+  `STRATA_NC_TOPK_KEEP_SORT=1` restores old pass for ablation.
+- **RDNA3 WMMA attention**: `k_mqa_attn_wmma_bf16<2>` adapted from Krater
+  `sdsa_attend_mx.cuh` for 8 local heads, BF16 KV, FP32 accumulation and hi+lo
+  probability residual; opt-in `STRATA_NC_ATTN_WMMA=1` (default remains
+  byte-identical scalar). Isolated microbench 4.5x faster than scalar
+  reference; 890-pos hi+lo top-1 99.78%, mean KL 0.00279; retrieval correct.
+  Added `nc_sparse_attention_test` to CTest (9/9 total).
+- **Phase decode safety (`6fc69442`)**: 256 MiB extension headroom prevents
+  intermittent layer-27 `hipMemCreate(ext)` OOM on tight VRAM; 23 extension
+  slots with 7 mapped-host fallback at chunk4096; repeated runs pass.
+- **Final Hamburg A/B (3 alternating pairs)**: ref median 3470.6 tok/s
+  (6.998 s) → combined 3827.2 tok/s (6.346 s), +10.3%; all strict `34236`,
+  byte-identical output. Attribution: indexer +0.9%, sort skip +3.5%, WMMA
+  +5.6%. Chunk8192 3-pair median 4048.3 vs 3656.9 tok/s (+10.7%), all strict
+  `34236`; chunk16384 single run 3989 tok/s (gen64, answer in reasoning).
+  Staged retrieval after safety fix: 12/12 strict exact. Profile window
+  −8.7%, attention −58%, sort −99.8%. Docs: PHASE7.md,
+  PHASE7_PROGRESS.md, LONG_CONTEXT_CORRECTNESS.md,
+  SPARSE_ATTENTION_PROFILE.md.

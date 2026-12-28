@@ -320,3 +320,45 @@ Spend the next engineering effort where the measured 1K chunk-256 prefill time i
   long chunk (repeat returned false); c2048/mode4 failures show comparable
   numerical drift without OOB evidence; deterministic long-chunk path and
   mode4 isolation are Phase 7 priority before trusting single-run retrieval.
+
+## Phase 7 update
+
+- **Correctness root cause fixed (`3ef7b6a5`)**: the deterministic W2-partial
+  combine reused `token_task_ids[0]` for resident and first spill batch. A
+  third host/device slot now reserves slot 2 for resident; spill keeps 0/1.
+  Deterministic T=1 routed W2 partial accumulation is default. Hamburg greedy
+  high/low retrieves strict `34236`; two high-reasoning runs are byte-identical.
+  Independent llama.cpp NemoChonk oracle also returns `34236` on the identical
+  24,287-token prompt. Updated reference SHA-256
+  `f0d6610a8f44a455e43263dff699cce2c7b993eb2e62653cf32a58d000e78412`.
+- **Determinism**: corrected-reference 890-position teacher-forced repeat is
+  bitwise identical (top-1 100%, KL 0). Previous Phase 6 drift eliminated.
+- **Indexer (A2 partial)**: BF16 scorer CTA widened from 8 keys/128 threads
+  to 64 keys/256 threads with Q reuse; per-key arithmetic order preserved
+  bitwise. `STRATA_NC_IDX_REF=1` keeps old scorer selectable. Indexer top-k
+  selected indices equal CPU reference in `nc_sparse_attention_test`.
+- **Top-k/sort**: `k_dsa_radix_topk` already emits ascending key ids; causal
+  padding now matches old sorted layout and the full 2048-key bitonic sort is
+  skipped for prefill (`STRATA_NC_TOPK_KEEP_SORT=1` restores it). First-token
+  logits remain bitwise identical.
+- **Attention (D)**: native gfx1100 WMMA sparse attention ported from Krater
+  `sdsa_attend_mx.cuh` to 8 local TP2 heads (active WMMA columns 0..7), BF16
+  KV, FP32 online softmax and two-pass hi+lo BF16 probability residual.
+  `nc_sparse_attention_test` covers tie/-inf top-k, partial tiles, irregular
+  repeated KV ids and deterministic repeat; microbench T64/topk2048 scalar
+  1.000 ms vs WMMA 0.221 ms/call. 890-pos hi+lo top-1 99.78%, mean KL 0.00279,
+  max symmetric KL 0.324; opt-in `STRATA_NC_ATTN_WMMA=1`, default scalar.
+- **Phase decode safety (`6fc69442`)**: 64 MiB pool headroom intermittently
+  hit `hipMemCreate(ext)` OOM at layer 27; 256 MiB headroom selects 23/25
+  extension slots (33/40 resident cold experts, 7 mapped-host fallback) and
+  repeated transitions/benchmark runs all passed.
+- **Measured combined** (indexer + sort skip + WMMA): 3 alternating pairs
+  Hamburg 24,287-token greedy high: reference median 3469–3470.6 tok/s
+  (6.998 s) → combined 3827.2 tok/s (6.346 s), +10.3% prefill; all strict
+  `34236`, byte-identical output. Attribution single runs: indexer +0.9%,
+  sort skip +3.5%, WMMA attention +5.6%. Chunk8192 3 alternating pairs:
+  reference median 3656.9 tok/s (6.641 s) → combined 4048.3 tok/s (5.999 s),
+  +10.7%, all strict `34236`; chunk16384 single run 3989 tok/s (gen64, answer
+  in reasoning). Staged retrieval after safety fix: 12/12 strict exact.
+  Profile window −8.7%, attention −58%, sort −99.8%.
+  See PHASE7.md, LONG_CONTEXT_CORRECTNESS.md, SPARSE_ATTENTION_PROFILE.md.
