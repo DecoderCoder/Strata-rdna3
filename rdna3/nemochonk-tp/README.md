@@ -7,6 +7,9 @@ does not change the existing server, Qwen, or DeepSeek targets. Hardware telemet
 shared Strata web UI are supplied by a separate branch so GUI integration and the engine
 port can be reviewed and merged independently.
 
+For the current TP2 fork, see [Phase residency and benchmark results](PHASE.md).
+For a short request that fits entirely in VRAM, use the [resident settings](#run).
+
 ## Performance progression
 
 All decode numbers are pure base decode with MTP disabled and no suffix lookup, on
@@ -66,7 +69,7 @@ launcher or default engine path. Measured on 2x RX 7900 XTX with the engine stop
 | Condition | Engine `Loaded` | Wall time |
 |---|---:|---:|
 | Cold after `--evict` | 117.30 s | 117.82 s |
-| Explicit preload from SSD (53.38 GB) | — | 99.06 s (0.54 GB/s) |
+| Explicit preload from SSD (53.38 GB) | â€” | 99.06 s (0.54 GB/s) |
 | Warm from page cache run 1 | 25.66 s | 26.16 s |
 | Warm from page cache run 2 | 26.10 s | 26.60 s |
 
@@ -90,30 +93,29 @@ a speed win. `STRATA_NC_TP_SPILL=0` with MTP currently needs more VRAM than the 
 ```bash
 cmake -G Ninja -S rdna3/nemochonk-tp/engine/src/nemochonk/hip \
   -B build-nemochonk-tp -DCMAKE_BUILD_TYPE=Release -DNC_HIP_ARCH="gfx1100" \
-  -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++
-ninja -C build-nemochonk-tp strata-nemochonk-pr
+  -DCMAKE_PREFIX_PATH=/opt/rocm -DBUILD_TESTING=ON
+cmake --build build-nemochonk-tp -j 16
+ctest --test-dir build-nemochonk-tp --output-on-failure
 ```
 
 The executable is `build-nemochonk-tp/strata-nemochonk-pr`.
 
 ## Run
 
+For two 24 GiB RX 7900 XTX cards and the MXFP4_MOE model, set the environment
+before launching the engine. Run these commands from the repository root.
+
 ```bash
+export HIP_VISIBLE_DEVICES=0,1 GPU_MAX_HW_QUEUES=8 STRATA_NO_ARENA_THP=1
+export STRATA_NC_DENSE_Q8=1 STRATA_NC_DENSE_Q4=1
+export STRATA_NC_TP_SPILL=0 STRATA_NC_TP_PHASE_RESIDENT=0
 build-nemochonk-tp/strata-nemochonk-pr \
   --model /path/to/MXFP4_MOE --host 127.0.0.1 --port 8091 \
   --gpus 2 --tp 2 --ctx 8192 --chunk 128 --mtp 0 --cuda-graph 0 \
   --cpu-threads 32 --reasoning low
 ```
 
-Runtime switches used for the measured configuration:
-
-```bash
-export HIP_VISIBLE_DEVICES=0,1 GPU_MAX_HW_QUEUES=8 STRATA_NO_ARENA_THP=1
-export STRATA_NC_DENSE_Q8=1 STRATA_NC_DENSE_Q4=1
-export STRATA_NC_TP_SPILL=0 STRATA_NC_TP_SPILL_STAGE=20
-```
-
-## Validation
+## Earlier validation
 
 The final prototype binary produced coherent chat responses and continued the baseline
 raw prompt correctly. The fork port was compiled from this tree on the server with ROCm:
@@ -125,5 +127,5 @@ at **157.27 tok/s**, with 100% routed-expert VRAM hits and coherent continuation
 ("Ready to continue your informative journey with us?"). The two new commits above
 were ported after that validation; the standalone CMake build was re-run successfully
 from the fork branch after the port. Production remains on BF16 KV, chunk 128, MTP off.
-The pinned-host KV probe is kept on a separate experimental branch only: it is not
-parity-verified, slows prefill ~16%, and frees only ~36/22 MiB actual VRAM.
+The earlier pinned-host KV probe slowed prefill by about 16%. This fork now includes
+optional paged host KV and a compact indexer. Both stay off in the resident example.
