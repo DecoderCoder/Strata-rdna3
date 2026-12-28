@@ -103,6 +103,12 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   but Q8_0 math has 0.3–0.5% RMS error on synthetic dot and requires full
   model validation + all-consumer migration + real sparsity capture. No
   production code changed; single-expert-per-CTA prototype occupancy low.
+- **Real ReLU2 sparsity measurement** (`74225d5a`, env
+  `STRATA_NC_MOE_ZERO_STATS=1`): T1 W2 inputs, local routed tasks only,
+  raw128 chunk192: 72,900,608 values, 91.333% exact BF16 zeros; 2,278,144
+  blocks32, 13.98% all-zero. Diagnostic has one extra counting kernel only
+  when enabled; default unchanged. Confirms column-major W2 high-end payoff
+  (~1.84x isolated at 90% synthetic zeros); migration still open.
 - **Direct peer multi-CTA producer epilogue**: 96-CTA ring 17.9–20.0 us vs
   mapped-host 13.45 us; not integrated. Single-CTA peer read 8.58 us stays a
   candidate for publish-only producer + consumer fusion.

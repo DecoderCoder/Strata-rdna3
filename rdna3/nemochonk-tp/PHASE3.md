@@ -381,10 +381,23 @@ kernel has an isolated potential of roughly **1.65–1.84x on W2**, about
 is only neutral (1.02x). The naive scalar column kernel is 10–27x slower and
 must not be integrated. Q8_0 activation math introduces ~0.3–0.5% RMS error
 on this synthetic dot product; before any production switch it must be
-validated on the full model teacher-forced suite and the exact ReLU2 zero
-rate measured on real activations. No production code was changed: this is
-an isolated potential measurement only. A full migration still has to move
-all W2 consumers/upload/phase/CPU fallback and add multi-expert grouping.
+validated on the full model teacher-forced suite.
+
+Round-7 real-activation measurement: env-gated diagnostic
+`STRATA_NC_MOE_ZERO_STATS=1` (`nc_moe_zero_stats_dump` called at CLI exit;
+one extra counting kernel on the copy stream only when enabled, default
+binary has no extra launch and prints nothing). It scans T1 W1 outputs for
+**local** routed tasks only (`topk_ids` inside `[exp_start, exp_end)`);
+non-local task scratch is excluded. Raw128 greedy decode, chunk192, fp16/var
+env as above: 72,900,608 values, 66,582,440 exact zeros = **91.333% zeros**;
+2,278,144 blocks of32 values, 318,477 all-zero = **13.98% all-zero blocks**.
+This is at the high end of the synthetic curve (90% row: col_opt 1.84x on
+W2), so the column potential is real and not an artifact of optimistic
+synthetic sparsity. The diagnostic run itself was slower (165.87 tok/s vs
+~170.9 normal) because of the added counting kernel, as expected; env off is
+unchanged. No production matmul was switched: Q8_0 activation error, full
+teacher-forced validation, and migration of all W2 consumers/upload/phase/
+CPU fallback plus multi-expert grouping remain required.
 
 ## 5. Not completed in Phase 3 / explicit follow-ups
 
