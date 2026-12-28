@@ -332,6 +332,23 @@ remained 21.79 GiB/GPU (spill16 keeps 240 + stage 10 slots per layer). Rate-base
 chat run): gen/prompt tokens ~0.36 for spill256 versus resident chunk128 with
 decode 153.47 vs 165.97; using chunk192 resident raises the bar further.
 
+Round-14 VRAM state re-measurement: after the auto-heuristic fix, explicit
+`--chunk 256` (resident, no spill, same binary) loaded cleanly **three
+consecutive times** in the current driver/runtime state: load 26.38/26.26 s,
+prefill bench **2,066.02 tok/s at 1K / 2,034.28 tok/s at 4K** (single
+`--repeats 1` run, chunk256 resident) versus chunk192's 1,730/1,715 single
+runs: **+19.4% / +18.6% prefill**; raw128 decode **171.13 tok/s**, same as
+chunk192 ~171.1, 100% VRAM expert hits. This does not invalidate the earlier
+observed OOMs: chunk256 failed in 816 MiB slab earlier on this same server
+for both current and `ref-3f04-numval` binaries, and the allocator/runtime
+reservation can vary by tens of MiB while all stage logs still round to
+22.39 GiB free. The default auto branch therefore stays on the reliable 192
+(avoiding a first-attempt OOM that can also poison in-process fallback);
+operators with measured stable state may pass `--chunk 256` explicitly for
+~19% higher prefill and equal decode. Chunk384/512 resident still require
+spill or fail; spill16 numbers above remain the reliable route for larger
+prefill chunks.
+
 Round-13 default-load fix (`5dde0bd1`): with no `--chunk`, the auto heuristic
 in `nc_engine.cu` used `allow_1024 = n_gpus > 1` without requiring positive
 headroom. For this 2x24 GiB host, `headroom` is zero (raw GGUF `model_bytes`

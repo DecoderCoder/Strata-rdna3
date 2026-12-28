@@ -40,6 +40,13 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   Require headroom>=1GiB for1024 and choose192 directly for tight multi-GPU.
   Verified default no-chunk: loaded192 in26.34 s (WALL27.60 s), raw128
   171.11 tok/s, no OOM. Startup fix only, no math change.
+- **Round-14 resident chunk256 re-measurement**: explicit `--chunk 256`
+  loaded cleanly three consecutive times in the current runtime state
+  (26.38/26.26 s load), prefill 2066.02/2034.28 tok/s at 1K/4K (single run)
+  vs chunk192 1730/1715 = +19.4%/+18.6%; raw128 decode 171.13 tok/s equal.
+  Earlier chunk256 OOMs on same server/binary confirm VRAM-state sensitivity
+  at ~22.39 GiB free; auto stays on reliable192, explicit256 optional when
+  measured stable.
 - **TP2 large all-reduce race fix** (`988725e3`): per-rank copy-done events;
   add stream waits on peer copy-done before overwriting either source. Removed
   the source-overwrite race hidden by validation host sync. Independent
