@@ -434,11 +434,11 @@ __global__ void __launch_bounds__(NW * 32, (NW <= 4) ? 4 : ((NW == 32) ? 1 : 2))
 // Each warp quantizes its 128-wide K chunk(s) into shared memory with the exact same
 // quant128_warp<false> arithmetic as k_s8k_act_prep, then all warps run the unchanged
 // per-row dp4a/FP32 accumulation. Bit-identical output to prep+GEMV, one launch less.
-template <int NW, bool FusedAr>
+template <int NW, typename OutT, bool FusedAr>
 __global__ void __launch_bounds__(NW * 32, (NW == 32) ? 1 : 2) k_q4_gemv_256_prep(
     const uint8_t* __restrict__ q, const __nv_bfloat16* __restrict__ sc,
     const __nv_bfloat16* __restrict__ A,
-    int N, int K, __nv_bfloat16* __restrict__ y, NcTpProducerAr ar) {
+    int N, int K, OutT* __restrict__ y, NcTpProducerAr ar) {
     extern __shared__ uint8_t smem[];
     int8_t* xh = reinterpret_cast<int8_t*>(smem);
     float* xsc = reinterpret_cast<float*>(smem + (((size_t)K + 15u) & ~size_t(15)));
@@ -525,7 +525,12 @@ __global__ void __launch_bounds__(NW * 32, (NW == 32) ? 1 : 2) k_q4_gemv_256_pre
         }
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-        if (lane == 0) y[row] = nc_f32_to_bf16_dev(acc);
+        if (lane == 0) {
+            if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
+                y[row] = nc_f32_to_bf16_dev(acc);
+            else
+                y[row] = acc;
+        }
     }
     if constexpr (FusedAr) nc_tp_producer_epilogue(ar);
 }
@@ -1425,7 +1430,7 @@ inline void launch_q4_decode_impl(
     const NcTpProducerAr* ar, bool act_prepared = false) {
     int8_t* xh = reinterpret_cast<int8_t*>(act_scratch);
     float* xsc = reinterpret_cast<float*>(xh + (size_t)M * (size_t)K);
-    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+    {
         static const bool fused_prep_on = [] {
             const char* e = std::getenv("STRATA_NC_Q4_FUSED_PREP");
             return !(e && *e) || std::atoi(e) != 0;
@@ -1439,9 +1444,15 @@ inline void launch_q4_decode_impl(
             const bool ar_on = (ar != nullptr && ar->enabled);
 #define NC_Q4_PREP_CASE(NWV) \
             if (nw == (NWV)) { \
-                if (ar_on) s8k::k_q4_gemv_256_prep<(NWV), true><<<go, (NWV) * 32, (int)prep_smem, stream>>>(wq, wsc, A, N, K, C, *ar); \
-                else s8k::k_q4_gemv_256_prep<(NWV), false><<<go, (NWV) * 32, (int)prep_smem, stream>>>(wq, wsc, A, N, K, C, NcTpProducerAr{}); \
-                return; \
+                if (ar_on) { \
+                    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) { \
+                        s8k::k_q4_gemv_256_prep<(NWV), OutT, true><<<go, (NWV) * 32, (int)prep_smem, stream>>>(wq, wsc, A, N, K, C, *ar); \
+                        return; \
+                    } \
+                } else { \
+                    s8k::k_q4_gemv_256_prep<(NWV), OutT, false><<<go, (NWV) * 32, (int)prep_smem, stream>>>(wq, wsc, A, N, K, C, NcTpProducerAr{}); \
+                    return; \
+                } \
             }
             NC_Q4_PREP_CASE(4)
             NC_Q4_PREP_CASE(8)
