@@ -2584,6 +2584,24 @@ __global__ void __launch_bounds__(128, 4) k_gdp_scan_prompt_sep(
     head_state4[(size_t)(dv0 + wid * 2 + 1) * 32 + lane] = s1;
 }
 
+// Load both cuBLAS SGEMM shape instantiations while the model is still loading,
+// so the first long-prompt GDP layer does not pay a ~100 ms kernel-load bubble.
+void nc_gdp_wy_warmup(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
+                      int n_heads, cudaStream_t stream) {
+    if (!cublas || !workspace || n_heads <= 0 || workspace_bytes < sizeof(GdpWyBlock)) return;
+    GdpWyBlock* z = static_cast<GdpWyBlock*>(workspace);
+    const long long stride = (long long)(sizeof(GdpWyBlock) / sizeof(float));
+    const float one = 1.0f, zero = 0.0f;
+    cublasSetStream(cublas, stream);
+    cublasSgemmStridedBatched(cublas, CUBLAS_OP_T, CUBLAS_OP_N, 96, 128, 128, &one,
+                              &z->qk[0][0], 128, stride, &z->qk[0][0], 128, stride,
+                              &zero, &z->gram[0][0], 96, stride, 1);
+    cublasSgemmStridedBatched(cublas, CUBLAS_OP_N, CUBLAS_OP_N, 192, 96, 96, &one,
+                              &z->rhs[0][0], 192, stride, &z->gram[0][0], 96, stride,
+                              &zero, &z->wu[0][0], 192, stride, 1);
+    cudaStreamSynchronize(stream);
+}
+
 bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_bytes,
                        const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,

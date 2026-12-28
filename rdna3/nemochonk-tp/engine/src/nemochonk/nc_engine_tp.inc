@@ -861,14 +861,8 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
             } else {
                 err.clear();
             }
-            if (g.d_gdp_wy != nullptr && g.cublas != nullptr) {
-                float* wf = static_cast<float*>(g.d_gdp_wy);
-                const float one = 1.0f, zero = 0.0f;
-                cudaMemsetAsync(wf, 0, 768u * sizeof(float), g.stream);
-                cublasSetStream(g.cublas, g.stream);
-                cublasSgemmStridedBatched(g.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                                          16, 16, 16, &one, wf, 16, 256, wf + 256, 16, 256, &zero, wf + 512, 16, 256, 1);
-                cudaStreamSynchronize(g.stream);
+            if (g.d_gdp_wy != nullptr && g.cublas != nullptr && Tmax >= 2048) {
+                nc_gdp_wy_warmup(g.cublas, g.d_gdp_wy, g.gdp_wy_bytes, l_gdp_h, g.stream);
             }
         }
     }
