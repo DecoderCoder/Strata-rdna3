@@ -151,6 +151,9 @@ void print_usage() {
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
+        "  --teacher-force-file F Score prompt lines teacher-forced (capture logits per position)\n"
+        "  --prefill-prefix N     Prefix tokens prefilled before teacher forcing (default 0)\n"
+        "  --batch-generate-file F Generate --gen tokens for each prompt line and print token IDs\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
@@ -733,6 +736,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, ids_file, image_path;
+    std::string teacher_file, generate_file;
+    int prefill_prefix = 0;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -818,6 +823,9 @@ int main(int argc, char** argv) {
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
+        else if (a == "--teacher-force-file") teacher_file = nx();
+        else if (a == "--prefill-prefix") prefill_prefix = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--batch-generate-file") generate_file = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
@@ -890,9 +898,132 @@ int main(int argc, char** argv) {
     }
 
     NcEngine eng;
-    if (!eng.load(opts, err)) {
+    bool eng_loaded = eng.load(opts, err);
+    while (!eng_loaded && (opts.max_chunk == 0 || opts.max_chunk > 64) &&
+           (err.find("out of memory") != std::string::npos || err.find("cudaMalloc") != std::string::npos)) {
+        eng.unload();
+        const int prev_chunk = (opts.max_chunk > 0) ? opts.max_chunk : 256;
+        const int next_chunk = (prev_chunk >= 256) ? 128 : 64;
+        std::fprintf(stderr, "[nc] load out of memory at chunk %d; retrying with chunk %d (%s)\n",
+                     prev_chunk, next_chunk, err.c_str());
+        opts.max_chunk = next_chunk;
+        err.clear();
+        eng_loaded = eng.load(opts, err);
+    }
+    if (!eng_loaded) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
         return 1;
+    }
+
+    if (!teacher_file.empty()) {
+        std::ifstream tf(teacher_file);
+        if (!tf) {
+            std::fprintf(stderr, "ERROR: cannot open --teacher-force-file %s\n", teacher_file.c_str());
+            return 2;
+        }
+        std::string line;
+        int pidx = 0;
+        int cur_prefix = prefill_prefix;
+        size_t total_pos = 0;
+        while (std::getline(tf, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.size() >= 3 && (unsigned char)line[0] == 0xEF &&
+                (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF) line.erase(0, 3);
+            if (line.empty() || line[0] == '#') continue;
+            if (line.rfind("@prefix ", 0) == 0) {
+                cur_prefix = std::max(0, std::atoi(line.c_str() + 8));
+                continue;
+            }
+            std::vector<int> ids;
+            ids.push_back(TekkenTokenizer::ID_BOS);
+            const auto enc = tok.encode_plain(line);
+            ids.insert(ids.end(), enc.begin(), enc.end());
+            if (ids.size() < 2) continue;
+            eng.reset_state();
+            int start = 0;
+            int dummy = 0;
+            if (cur_prefix > 0) {
+                start = std::min(cur_prefix, (int)ids.size() - 1);
+                if (start > 0 && !eng.forward_tokens(ids.data(), start, false, nullptr, nullptr, err)) {
+                    std::fprintf(stderr, "ERROR in teacher prefix: %s\n", err.c_str());
+                    return 1;
+                }
+            }
+            std::printf("PROMPT %d %zu", pidx, ids.size());
+            for (int id : ids) std::printf(" %d", id);
+            std::printf("\n");
+            std::fflush(stdout);
+            size_t forced = 0;
+            for (int i = start; i + 1 < (int)ids.size(); ++i) {
+                int arg = 0;
+                if (!eng.forward_tokens(&ids[i], 1, false, nullptr, &arg, err)) {
+                    std::fprintf(stderr, "ERROR in teacher force p=%d i=%d: %s\n", pidx, i, err.c_str());
+                    return 1;
+                }
+                ++forced;
+                ++total_pos;
+            }
+            std::fprintf(stderr, "[teacher] prompt=%d tokens=%zu prefix=%d forced=%zu\n",
+                         pidx, ids.size(), start, forced);
+            ++pidx;
+        }
+        std::printf("TOTAL %zu\n", total_pos);
+        std::fflush(stdout);
+        return 0;
+    }
+
+    if (!generate_file.empty()) {
+        std::ifstream gf(generate_file);
+        if (!gf) {
+            std::fprintf(stderr, "ERROR: cannot open --batch-generate-file %s\n", generate_file.c_str());
+            return 2;
+        }
+        std::mt19937_64 rng(seed);
+        std::string line;
+        int pidx = 0;
+        while (std::getline(gf, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.size() >= 3 && (unsigned char)line[0] == 0xEF &&
+                (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF) line.erase(0, 3);
+            if (line.empty() || line[0] == '#') continue;
+            std::vector<int> ids;
+            ids.push_back(TekkenTokenizer::ID_BOS);
+            const auto enc = tok.encode_plain(line);
+            ids.insert(ids.end(), enc.begin(), enc.end());
+            if (ids.size() < 2) continue;
+            eng.reset_state();
+            const bool need_logits = (temp > 0.0f);
+            std::vector<float> logits;
+            int next_id = 0;
+            if (!eng.forward_tokens(ids.data(), (int)ids.size(), need_logits,
+                                    need_logits ? &logits : nullptr, &next_id, err)) {
+                std::fprintf(stderr, "ERROR in batch generate prefill p=%d: %s\n", pidx, err.c_str());
+                return 1;
+            }
+            if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+            std::vector<int> gen;
+            for (int g = 0; g < gen_n; ++g) {
+                gen.push_back(next_id);
+                if (next_id == TekkenTokenizer::ID_EOS || g + 1 >= gen_n) break;
+                if (temp <= 0.0f) {
+                    if (!eng.forward_tokens(&next_id, 1, false, nullptr, &next_id, err)) {
+                        std::fprintf(stderr, "ERROR in batch generate decode p=%d: %s\n", pidx, err.c_str());
+                        return 1;
+                    }
+                } else {
+                    if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                        std::fprintf(stderr, "ERROR in batch generate sample p=%d: %s\n", pidx, err.c_str());
+                        return 1;
+                    }
+                }
+            }
+            std::printf("GEN %d %zu", pidx, gen.size());
+            for (int id : gen) std::printf(" %d", id);
+            std::printf("\n");
+            std::fflush(stdout);
+            ++pidx;
+        }
+        return 0;
     }
 
     if (do_serve) return run_serve(eng, opts);
