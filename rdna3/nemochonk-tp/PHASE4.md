@@ -253,6 +253,7 @@ No second permanent expert pool was allocated; original GGUF unchanged.
 | Atomic-free generic W2 only (`W2_PARTIALS=1`, old kernel) | W2 1,552 us unchanged; 1K 2055 vs 2083 tok/s (-1.3%) | Hypothesis rejected; private combine kept only as deterministic infrastructure |
 | K-sliced W2 | 2637–2642 tok/s at1K, +26–27% vs baseline; quality changed vs exact path | Experimental opt-in, not default |
 | 256-thread 128-token Q4 tile W8 | 2619–2624 vs 2637–2640 sliced-control at1K; 4096/8192 also ~0.5–1% slower | Removed from final tree |
+| Q4 `__launch_bounds__(128,4)` forced occupancy | Two runs 2499–2502 / 2469–2474 / 2401–2403 vs final baseline medians 2506 / 2469 / 2399 tok/s: 1K slightly worse, other lengths within noise | Reverted `bb53f635`; no claimed gain |
 | W1 warp-private | 2410 vs 2487 base at1K (-3.1%); all lengths slower | Reverted `da956c31`, removed |
 | GDP one-row/warp 256 threads | 2498.5 vs2487.3 at1K neutral, equal 4K/8K | Removed; latency hiding didn't beat extra normalization work |
 | Force WY/scan at chunk256 (`WY_MIN_T=0/128`) | 1738–1751 vs2078–2091 tok/s | Keep default recurrence threshold for small chunks |
