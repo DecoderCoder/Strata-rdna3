@@ -144,3 +144,23 @@ enumeration. The original source version is `E2D5B1AADC9CCDF8C90B651`.
 Stop if either board is missing or the images still match. Verify sustained
 operation through idle and load transitions before attributing the losses
 to VFCT.
+
+## First reboot check, Dec 28 at 18:54 UTC
+
+The sudo journal shows an install attempt at 18:38:40 UTC. Its session
+closed after 0.58 seconds, before the reboot command at 18:38:46. No
+trial backup directory exists. The module and initramfs metadata still
+date to Dec 9 and 11. The installer did not reach the replacement step.
+The journal did not capture the script's terminal output.
+
+The boot starting at 18:39:44 used the original driver. Both the installed
+and running modules reported `E2D5B1AADC9CCDF8C90B651`. Sapphire logged the
+same VFCT mismatch and both cards reported `113-APM6238-100`. The two
+render nodes were open in the same compute process. No new bus loss,
+SDMA timeout or GPU recovery failure appeared during the first 14 minutes.
+This boot provides no evidence about the effectiveness of the candidate.
+
+The bundle hashes and the nonprivileged check passed. At the next planned
+maintenance window, capture the full installation output and exit status.
+Before rebooting, verify that `modinfo -F srcversion amdgpu` on disk reports
+`F7075501F3E1157C040AC50`. The running module should change only after reboot.
