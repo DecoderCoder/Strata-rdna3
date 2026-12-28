@@ -24,6 +24,7 @@ def logit_digest(path, steps):
     if not data.startswith(b"NCLOGIT1"):
         raise ValueError(f"{path}: missing logit header")
     off = 8
+    prompt_tokens = None
     for step in range(steps):
         for rank in (0, 1):
             if off + 20 > len(data):
@@ -31,6 +32,10 @@ def logit_digest(path, steps):
             i, r, width, pos, chunk = struct.unpack_from("<5I", data, off)
             if (i, r, width) != (step, rank, 131072) or not chunk:
                 raise ValueError(f"{path}: unexpected shard at step {step}, rank {rank}")
+            if prompt_tokens is None:
+                prompt_tokens = chunk
+            if pos != prompt_tokens + step - 1 or chunk != (prompt_tokens if step == 0 else 1):
+                raise ValueError(f"{path}: wrong position or chunk at step {step}, rank {rank}")
             off += 20 + 4 * width
     if off != len(data):
         raise ValueError(f"{path}: truncated or extra logit data")
@@ -38,13 +43,15 @@ def logit_digest(path, steps):
 
 
 def parse_log(log, fast, steps, reverse):
-    if "(loaded)" not in log or "policy decayed-LFU" not in log:
+    if not re.search(r"spill tier: profile=.* \(loaded\)", log) or "policy decayed-LFU" not in log:
         raise ValueError("Missing mixed expert profile or Krater policy")
     times = re.findall(r"prefill->decode resident: total_ms=([\d.]+).*?extend_bytes=(\d+) reload_bytes=(\d+)", log)
     copies = re.findall(r"fast_reload=(\d+) copies=(\d+)", log)
     count = 1 + (steps - 2) // reverse if reverse else 1
     if len(times) != count or len(copies) != count or any(int(f) != fast for f, _ in copies):
         raise ValueError("Unexpected number or type of reloads")
+    if any(int(c) <= 0 for _, c in copies):
+        raise ValueError("No expert copies submitted")
     geometry = {(int(extension), int(reload)) for _, extension, reload in times}
     if len(geometry) != 1 or any(n <= 0 for n in next(iter(geometry))):
         raise ValueError(f"Inconsistent reload geometry: {geometry}")
