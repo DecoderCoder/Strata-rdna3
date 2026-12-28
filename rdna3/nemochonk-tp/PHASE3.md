@@ -136,6 +136,13 @@ extension adds another ~1.0%, consistent with confirming 170.60 tok/s in the
 first single run. Prefill is untouched (`M>1` uses WMMA/S8K paths). `ctest`
 after the kernel change: 4/4 passed.
 
+Chat1032+256 single run on the final binary at chunk192
+(`results-opt/phase3/chat256_final.*`): prefill 1032 tokens in 0.565 s
+(1825.16 tok/s), decode 256 tokens in 1.523 s (**167.41 tok/s**), 100% VRAM
+expert hits. Phase 2 chunk128 chat was ~1542 tok/s prefill and 163.35 tok/s
+decode (prefill 0.669 s + decode 1.567 s = 2.236 s vs 2.088 s here, ~6.6%
+lower request latency). This is a single run, not an alternating pair.
+
 ## 2. Critical-path profile at the fixed tree
 
 `rocprofv3 --kernel-trace --memory-copy-trace` on raw64 (`--ids 1,21424 --gen

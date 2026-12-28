@@ -72,6 +72,9 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   `STRATA_NC_Q4_FUSED_PREP=0` restores old path. Prefill untouched. Post-BF16
   profile (`decode_profile_p4.json`): Agent 1 busy 352.10 ms vs 387.17 ms,
   remaining 12.26 ms both-agent act_prep was float output, now fused.
+  Chat1032+256 single final run at chunk192: prefill 1825.16 tok/s (0.565 s),
+  decode 167.41 tok/s (1.523 s); Phase2 chunk128 ~1542/163.35, ~6.6% lower
+  total request latency from these components (single run, not A/B).
 - **Krater methodology/source comparison**: author 4,610 tok/s prompt is
   single-card Windows hybrid CPU/GPU Mistral at ~25K via streamed bench.py
   read task; 160 tok/s generation includes MTP/EAGLE-3. Local 1.7–3.0K
