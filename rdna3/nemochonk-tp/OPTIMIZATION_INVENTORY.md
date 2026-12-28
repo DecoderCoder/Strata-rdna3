@@ -183,6 +183,15 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   Round-21 fused-ON self-repeat `DET_W2=1` 890 positions deterministic
   (KL0,maxabs0; `fused_self_detw2.json`).
 
+- Final profile after both fused kernels (round 22):
+  `results-opt/phase3/decode_profile_final_fused.json`; profiled window
+  527.54 ms/63 (inflated vs ~374 ms unprofiled), Agent1 union busy405.25 ms
+  (76.8%), Agent2 328.03 ms(62.2%). Both-agent category sums: Q4 fused-AR
+  270.15, Q4 plain245.43, wide110.77, W2 76.07, W1 56.24, GDP40.96, router
+  36.07, attention25.78, misc20.66 ms. Fused write+norm2014 calls avg
+  9.56/9.70 us; old write_v4 still2517 calls. Profiler per-kernel asymmetry
+  noted; wall claims from unprofiled A/B only.
+
 ## Partially implemented / experimental
 
 - Paged host KV and compact INT8 indexer are implemented and unit-tested but

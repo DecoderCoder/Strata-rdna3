@@ -387,6 +387,40 @@ explicit oversized chunk requests fail over cleanly instead of aborting.
 Note `hipDeviceReset` destroys only the primary contexts after the engine is
 fully unloaded; tokenizer/CPU state is unaffected.
 
+## 3b. Final profile after both fused production kernels (round 22)
+
+Raw64 greedy decode, chunk192, final binary with fused Q4 activation prep and
+fused mixer write+FFN norm default ON; rocprofv3 kernel+copy trace
+(`results-opt/prof-decode-final/`, analysis
+`results-opt/phase3/decode_profile_final_fused.json`, script
+`run_prof_final.sh`). Profiling perturbs the run and inflates the window:
+reported window **527.54 ms** /63 forwards, while the same unfused-by-profiler
+raw64 wall is ~0.37 s; use these numbers for relative kernel mix, not as wall
+time.
+
+- Agent1 (GPU0): union busy **405.25 ms (76.8%)**, raw kernel sum496.41 ms,
+  overlap91.16 ms, idle gaps122.29 ms (max gap0.619 ms).
+- Agent2 (GPU1): union busy **328.03 ms (62.2%)**, raw kernel sum394.56 ms,
+  overlap66.53 ms, idle gaps199.51 ms (max gap0.641 ms).
+- Both-agent category sums (ms): Q4 fused-AR **270.15**, Q4 plain
+  **245.43**, wide norm/write **110.77**, routed W2 **76.07**, routed W1
+  **56.24**, GDP40.96, router top-k36.07, attention/KV25.78, small misc
+  20.66. Q4 GEMV remains the largest class (~58% of raw kernel time);
+  routed W1+W2 ~15%; wide norm/write ~12% after the fused kernel.
+- Fused `k_wide_write_read_norm_v4`: **2014 calls**, avg **9.56 us** on
+  Agent1 / **9.70 us** on Agent2 (sum19.25/19.53 ms); old
+  `k_wide_write_v4` still runs **2517 calls** (FFN writes and branches not
+  eligible for the within-block mixer+FFN-norm fusion). `k_wide_read_rmsnorm_v4`
+  has 4342 calls (shortcut/attention/final/etc.).
+- Per-kernel averages vary asymmetrically under profiling (e.g. Agent1
+  `k_q4_gemv_256_prep<32,bf16,true>` avg62.3 us vs Agent2 avg15.7 us, and
+  union busy differs by77 ms), so use the unprofiled A/B wall measurements
+  for performance claims: fused Q4 prep +3.11% raw256 and fused wide_write
+  norm +1.36% raw256; fused default path bit-identical on 890 positions.
+  Next largest actionable decode categories after this update:
+  Q4 dense GEMV (~58% raw kernel time), routed W2 (column-major prototype
+  ready, not migrated), router top-k (~4%).
+
 ## 4. Krater prefill / methodology comparison (source study)
 
 The authoritative Krater copy is `analysis/krater` (full Windows engine);
