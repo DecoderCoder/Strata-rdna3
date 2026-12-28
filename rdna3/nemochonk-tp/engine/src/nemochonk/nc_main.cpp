@@ -903,11 +903,30 @@ int main(int argc, char** argv) {
            (err.find("out of memory") != std::string::npos || err.find("cudaMalloc") != std::string::npos)) {
         const int prev_chunk = (opts.max_chunk > 0) ? opts.max_chunk : 256;
         int next_chunk = 0;
-        for (int cand : {192, 128, 64}) {
+        // Auto-load already selects 192 directly when it fits. If an explicit
+        // larger request OOMs, a retry at the borderline 192 usually fails
+        // again after the failed load; drop straight to the reliable 128.
+        for (int cand : {128, 64}) {
             if (cand < prev_chunk) { next_chunk = cand; break; }
         }
         if (next_chunk == 0) break;
         eng.unload();
+        // A failed load can leave the primary context's runtime reservations
+        // and freed slabs fragmented enough that the retry's 816 MiB expert
+        // slab fails even though cudaMemGetInfo reports more free bytes.
+        // Reset all engine device contexts after full unload so the retry
+        // starts from a clean allocator state.
+#if defined(STRATA_USE_HIP)
+        for (int gid : opts.gpu_ids) {
+            if (cudaSetDevice(gid) == cudaSuccess) (void)hipDeviceReset();
+        }
+        if (opts.peer_device >= 0 && cudaSetDevice(opts.peer_device) == cudaSuccess) (void)hipDeviceReset();
+#else
+        for (int gid : opts.gpu_ids) {
+            if (cudaSetDevice(gid) == cudaSuccess) (void)cudaDeviceReset();
+        }
+        if (opts.peer_device >= 0 && cudaSetDevice(opts.peer_device) == cudaSuccess) (void)cudaDeviceReset();
+#endif
         std::fprintf(stderr, "[nc] load out of memory at chunk %d; retrying with chunk %d (%s)\n",
                      prev_chunk, next_chunk, err.c_str());
         opts.max_chunk = next_chunk;
