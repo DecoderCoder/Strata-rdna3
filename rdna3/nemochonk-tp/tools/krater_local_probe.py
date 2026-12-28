@@ -197,6 +197,7 @@ def _parse_spill_stats(path: Path) -> dict | None:
     keys = (
         "h2d_bytes", "h2d_calls", "ring_gpu_bytes", "ring_gpu_copies", "ring_gpu_hits",
         "ring_gpu_misses", "sel_resident", "sel_spilled", "prefill_copies", "prefill_batches",
+        "prefill_cache_hits", "prefill_cache_bytes_saved",
         "wait_count", "phase_hot_hits", "phase_base_cold_hits", "phase_ext_cold_hits",
         "phase_missing_host_hits", "phase_local_lookups",
     )

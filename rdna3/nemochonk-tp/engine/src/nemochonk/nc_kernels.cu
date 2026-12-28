@@ -6050,6 +6050,401 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
 }
 
 // ============================================================================
+// 6a. Phase 6 GPU-resident MoE routing plan (deterministic, local-expert EP)
+// ============================================================================
+__device__ __forceinline__ int nc_plan_category(
+        int cnt, int p5_mode, int dims128, int tile128_min_count, int adaptive) {
+    if (p5_mode == 4) return 3; // rejected experimental path keeps old all-tile128 behavior
+    if (!adaptive) return p5_mode >= 3 ? 3 : 2;
+    if (p5_mode >= 3 && dims128 && (tile128_min_count <= 0 || cnt >= tile128_min_count))
+        return 3;
+    if (cnt <= 16) return 0;
+    if (cnt <= 64) return 1;
+    return 2;
+}
+
+__global__ void k_moe_plan_hist(
+        const int32_t* __restrict__ ids, int n_tasks,
+        int e0, int local_E, int32_t* __restrict__ counts) {
+    int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int stride = (int)(gridDim.x * blockDim.x);
+    for (; idx < n_tasks; idx += stride) {
+        const int loc = ids[idx] - e0;
+        if ((unsigned)loc < (unsigned)local_E) atomicAdd(&counts[(size_t)loc], 1);
+    }
+}
+
+__global__ void k_moe_plan_prefix(
+        const int32_t* __restrict__ counts, int local_E,
+        int32_t* __restrict__ offsets) {
+    if (threadIdx.x != 0) return;
+    int s = 0;
+    for (int i = 0; i < local_E; ++i) {
+        offsets[(size_t)i] = s;
+        s += counts[(size_t)i];
+    }
+    offsets[(size_t)local_E] = s;
+}
+
+static constexpr int NC_PLAN_MAX_LOCAL_E = 1024;
+
+// Stable counting-sort stages: each 256-task chunk builds a shared local
+// histogram, a per-expert prefix turns chunk counts into absolute bucket
+// offsets, and the final scatter computes an exact within-chunk rank in
+// task order. This matches the legacy CPU order (expert ascending, then
+// token-major, then k) without one CTA scanning the entire route array.
+__global__ void __launch_bounds__(256) k_moe_plan_chunk_hist(
+        const int32_t* __restrict__ ids, int n_tasks,
+        int e0, int local_E, int32_t* __restrict__ chunk_hist) {
+    __shared__ int s_counts[NC_PLAN_MAX_LOCAL_E];
+    const int tid = (int)threadIdx.x;
+    for (int i = tid; i < local_E; i += 256) s_counts[i] = 0;
+    __syncthreads();
+    const int idx = (int)blockIdx.x * 256 + tid;
+    if (idx < n_tasks) {
+        const int loc = ids[idx] - e0;
+        if ((unsigned)loc < (unsigned)local_E) atomicAdd(&s_counts[loc], 1);
+    }
+    __syncthreads();
+    for (int i = tid; i < local_E; i += 256)
+        chunk_hist[(size_t)blockIdx.x * (size_t)local_E + (size_t)i] = s_counts[i];
+}
+
+__global__ void k_moe_plan_chunk_prefix(
+        const int32_t* __restrict__ offsets, int local_E, int n_chunks,
+        int32_t* __restrict__ chunk_hist) {
+    const int e = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (e >= local_E) return;
+    int run = offsets[(size_t)e];
+    for (int c = 0; c < n_chunks; ++c) {
+        const size_t at = (size_t)c * (size_t)local_E + (size_t)e;
+        const int v = chunk_hist[at];
+        chunk_hist[at] = run;
+        run += v;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_moe_plan_stable_scatter(
+        const int32_t* __restrict__ ids, const float* __restrict__ wts,
+        int n_tasks, int K, int e0, int local_E,
+        const int32_t* __restrict__ chunk_hist,
+        int32_t* __restrict__ out_tok, float* __restrict__ out_wt,
+        int32_t* __restrict__ route_pos) {
+    __shared__ int s_loc[256];
+    const int tid = (int)threadIdx.x;
+    const int idx = (int)blockIdx.x * 256 + tid;
+    int loc = -1;
+    if (idx < n_tasks) {
+        const int cand = ids[idx] - e0;
+        if ((unsigned)cand < (unsigned)local_E) loc = cand;
+    }
+    s_loc[tid] = loc;
+    __syncthreads();
+    if (loc >= 0) {
+        int rank = 0;
+        for (int j = 0; j < tid; ++j) rank += (s_loc[j] == loc) ? 1 : 0;
+        const int pos = chunk_hist[(size_t)blockIdx.x * (size_t)local_E + (size_t)loc] + rank;
+        out_tok[pos] = idx / K;
+        out_wt[pos] = wts[idx];
+        route_pos[idx] = pos;
+    }
+}
+
+__global__ void k_mxfp4_w2_partial_reduce(
+        const float* __restrict__ partials,
+        const int32_t* __restrict__ token_task_ids,
+        int topk, float* __restrict__ latent_accum,
+        int T, int L);
+
+void nc_moe_plan_prepare(
+        const int32_t* d_topk_ids, const float* d_topk_wts,
+        int T, int K, int e0, int local_E,
+        int32_t* d_counts, int32_t* d_offsets,
+        int32_t* d_bucket_tok, float* d_bucket_wt,
+        int32_t* d_chunk_hist, int32_t* d_route_pos, cudaStream_t stream) {
+    if (!d_topk_ids || !d_topk_wts || T <= 0 || K <= 0 || local_E <= 0) return;
+    const int n_tasks = T * K;
+    const int n_chunks = (n_tasks + 255) / 256;
+    cudaMemsetAsync(d_counts, 0, (size_t)local_E * sizeof(int32_t), stream);
+    const int hist_blocks = std::min(1024, std::max(1, n_chunks));
+    k_moe_plan_hist<<<hist_blocks, 256, 0, stream>>>(
+        d_topk_ids, n_tasks, e0, local_E, d_counts);
+    k_moe_plan_prefix<<<1, 1, 0, stream>>>(d_counts, local_E, d_offsets);
+    k_moe_plan_chunk_hist<<<n_chunks, 256, 0, stream>>>(
+        d_topk_ids, n_tasks, e0, local_E, d_chunk_hist);
+    const int pref_blocks = (local_E + 255) / 256;
+    k_moe_plan_chunk_prefix<<<pref_blocks, 256, 0, stream>>>(
+        d_offsets, local_E, n_chunks, d_chunk_hist);
+    k_moe_plan_stable_scatter<<<n_chunks, 256, 0, stream>>>(
+        d_topk_ids, d_topk_wts, n_tasks, K, e0, local_E, d_chunk_hist,
+        d_bucket_tok, d_bucket_wt, d_route_pos);
+}
+
+__global__ void __launch_bounds__(256) k_moe_plan_build_resident(
+        const int32_t* __restrict__ counts,
+        const int32_t* __restrict__ bucket_off,
+        const int32_t* __restrict__ bucket_tok,
+        const float* __restrict__ bucket_wt,
+        const int32_t* __restrict__ d_slot_map,
+        int local_E, int spill_on,
+        const uint8_t* __restrict__ expert_pool, size_t eb_total,
+        size_t off_s1, size_t off_w2, size_t off_s2,
+        int max_group, int p5_mode, int dims128, int tile128_min_count, int adaptive,
+        int32_t* __restrict__ out_tok, float* __restrict__ out_wt,
+        GpuExpertGroup* __restrict__ out_groups, int cap_groups,
+        int32_t* __restrict__ bucket_to_task,
+        int32_t* __restrict__ out_meta) {
+    __shared__ int s_task_base[NC_PLAN_MAX_LOCAL_E];
+    __shared__ int s_cat_base[NC_PLAN_MAX_LOCAL_E][4];
+    const int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        int tasks = 0;
+        int cat_run[4] = {0, 0, 0, 0};
+        for (int i = 0; i < local_E; ++i) {
+            s_task_base[i] = tasks;
+            s_cat_base[i][0] = cat_run[0];
+            s_cat_base[i][1] = cat_run[1];
+            s_cat_base[i][2] = cat_run[2];
+            s_cat_base[i][3] = cat_run[3];
+            const int c = counts[i];
+            const bool resident = !spill_on || d_slot_map[i] >= 0;
+            if (resident && c > 0) {
+                for (int off = 0; off < c; off += max_group) {
+                    const int cnt = std::min(max_group, c - off);
+                    ++cat_run[nc_plan_category(cnt, p5_mode, dims128, tile128_min_count, adaptive)];
+                }
+                tasks += c;
+            }
+        }
+        out_meta[0] = cat_run[0]; out_meta[1] = cat_run[1];
+        out_meta[2] = cat_run[2]; out_meta[3] = cat_run[3];
+        out_meta[4] = tasks;
+    }
+    __syncthreads();
+    for (int i = tid; i < local_E; i += (int)blockDim.x) {
+        const int c = counts[i];
+        if (c <= 0) continue;
+        const bool resident = !spill_on || d_slot_map[i] >= 0;
+        if (!resident) continue;
+        const int slot = spill_on ? d_slot_map[i] : i;
+        const uint8_t* base = expert_pool + (size_t)slot * eb_total;
+        const int task0 = s_task_base[i];
+        const int boff = bucket_off[i];
+        for (int q = 0; q < c; ++q) {
+            out_tok[task0 + q] = bucket_tok[boff + q];
+            out_wt[task0 + q] = bucket_wt[boff + q];
+            bucket_to_task[boff + q] = task0 + q;
+        }
+        int cat_pos[4] = { s_cat_base[i][0], s_cat_base[i][1], s_cat_base[i][2], s_cat_base[i][3] };
+        for (int off = 0; off < c; off += max_group) {
+            const int cnt = std::min(max_group, c - off);
+            const int cat = nc_plan_category(cnt, p5_mode, dims128, tile128_min_count, adaptive);
+            GpuExpertGroup& grp = out_groups[(size_t)cat * (size_t)cap_groups + (size_t)cat_pos[cat]++];
+            grp.w1_packed = base;
+            grp.w1_scale = base + off_s1;
+            grp.w2_packed = base + off_w2;
+            grp.w2_scale = base + off_s2;
+            grp.tok_offset = task0 + off;
+            grp.count = cnt;
+        }
+    }
+    (void)bucket_to_task;
+}
+
+__global__ void __launch_bounds__(256) k_moe_plan_build_batch(
+        const int32_t* __restrict__ counts,
+        const int32_t* __restrict__ bucket_off,
+        const int32_t* __restrict__ bucket_tok,
+        const float* __restrict__ bucket_wt,
+        const int32_t* __restrict__ batch_experts,
+        const int32_t* __restrict__ batch_slots, int n_exp,
+        int stage_base_slot,
+        const uint8_t* __restrict__ expert_pool, size_t eb_total,
+        size_t off_s1, size_t off_w2, size_t off_s2,
+        int max_group, int p5_mode, int dims128, int tile128_min_count, int adaptive,
+        int32_t* __restrict__ out_tok, float* __restrict__ out_wt,
+        GpuExpertGroup* __restrict__ out_groups, int cap_groups,
+        int32_t* __restrict__ bucket_to_task) {
+    __shared__ int s_task_base[NC_PLAN_MAX_LOCAL_E];
+    __shared__ int s_cat_base[NC_PLAN_MAX_LOCAL_E][4];
+    const int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        int tasks = 0;
+        int cat_run[4] = {0, 0, 0, 0};
+        for (int j = 0; j < n_exp; ++j) {
+            s_task_base[j] = tasks;
+            s_cat_base[j][0] = cat_run[0];
+            s_cat_base[j][1] = cat_run[1];
+            s_cat_base[j][2] = cat_run[2];
+            s_cat_base[j][3] = cat_run[3];
+            const int idx = batch_experts[j];
+            const int c = counts[idx];
+            for (int off = 0; off < c; off += max_group) {
+                const int cnt = std::min(max_group, c - off);
+                ++cat_run[nc_plan_category(cnt, p5_mode, dims128, tile128_min_count, adaptive)];
+            }
+            tasks += c;
+        }
+    }
+    __syncthreads();
+    for (int j = tid; j < n_exp; j += (int)blockDim.x) {
+        const int idx = batch_experts[j];
+        const int c = counts[idx];
+        if (c <= 0) continue;
+        const int slot = stage_base_slot + (batch_slots ? batch_slots[j] : j);
+        const uint8_t* base = expert_pool + (size_t)slot * eb_total;
+        const int task0 = s_task_base[j];
+        const int boff = bucket_off[idx];
+        for (int q = 0; q < c; ++q) {
+            out_tok[task0 + q] = bucket_tok[boff + q];
+            out_wt[task0 + q] = bucket_wt[boff + q];
+            bucket_to_task[boff + q] = task0 + q;
+        }
+        int cat_pos[4] = { s_cat_base[j][0], s_cat_base[j][1], s_cat_base[j][2], s_cat_base[j][3] };
+        for (int off = 0; off < c; off += max_group) {
+            const int cnt = std::min(max_group, c - off);
+            const int cat = nc_plan_category(cnt, p5_mode, dims128, tile128_min_count, adaptive);
+            GpuExpertGroup& grp = out_groups[(size_t)cat * (size_t)cap_groups + (size_t)cat_pos[cat]++];
+            grp.w1_packed = base;
+            grp.w1_scale = base + off_s1;
+            grp.w2_packed = base + off_w2;
+            grp.w2_scale = base + off_s2;
+            grp.tok_offset = task0 + off;
+            grp.count = cnt;
+        }
+    }
+    (void)bucket_to_task;
+}
+
+void nc_moe_plan_build_resident(
+        const int32_t* d_counts, const int32_t* d_bucket_off,
+        const int32_t* d_bucket_tok, const float* d_bucket_wt,
+        const int32_t* d_slot_map, int local_E, int spill_on,
+        const uint8_t* d_expert_pool, size_t eb_total,
+        size_t off_s1, size_t off_w2, size_t off_s2,
+        int max_group, int p5_mode, int tile128_min_count, int adaptive,
+        int32_t* d_task_tok, float* d_task_wt,
+        GpuExpertGroup* d_groups, int cap_groups,
+        int32_t* d_bucket_to_task, int32_t* d_meta, cudaStream_t stream) {
+    if (local_E <= 0) return;
+    const int dims128 = (p5_mode >= 3) ? 1 : 0;
+    k_moe_plan_build_resident<<<1, 256, 0, stream>>>(
+        d_counts, d_bucket_off, d_bucket_tok, d_bucket_wt,
+        d_slot_map, local_E, spill_on, d_expert_pool, eb_total,
+        off_s1, off_w2, off_s2, max_group, p5_mode, dims128, tile128_min_count, adaptive,
+        d_task_tok, d_task_wt, d_groups, cap_groups,
+        d_bucket_to_task, d_meta);
+}
+
+void nc_moe_plan_build_batch(
+        const int32_t* d_counts, const int32_t* d_bucket_off,
+        const int32_t* d_bucket_tok, const float* d_bucket_wt,
+        const int32_t* d_batch_experts, const int32_t* d_batch_slots,
+        int n_exp, int stage_base_slot,
+        const uint8_t* d_expert_pool, size_t eb_total,
+        size_t off_s1, size_t off_w2, size_t off_s2,
+        int max_group, int p5_mode, int tile128_min_count, int adaptive,
+        int32_t* d_task_tok, float* d_task_wt,
+        GpuExpertGroup* d_groups, int cap_groups,
+        int32_t* d_bucket_to_task, cudaStream_t stream) {
+    if (n_exp <= 0) return;
+    const int dims128 = (p5_mode >= 3) ? 1 : 0;
+    k_moe_plan_build_batch<<<1, 256, 0, stream>>>(
+        d_counts, d_bucket_off, d_bucket_tok, d_bucket_wt,
+        d_batch_experts, d_batch_slots, n_exp, stage_base_slot,
+        d_expert_pool, eb_total, off_s1, off_w2, off_s2,
+        max_group, p5_mode, dims128, tile128_min_count, adaptive,
+        d_task_tok, d_task_wt, d_groups, cap_groups, d_bucket_to_task);
+}
+
+__global__ void __launch_bounds__(256) k_moe_plan_map_tokens_resident(
+        const int32_t* __restrict__ topk_ids, const int32_t* __restrict__ route_pos,
+        const int32_t* __restrict__ bucket_to_task, const int32_t* __restrict__ slot_map,
+        int spill_on, int T, int K, int e0, int local_E,
+        int32_t* __restrict__ token_task_ids) {
+    const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n_tasks = T * K;
+    if (idx >= n_tasks) return;
+    const int loc = topk_ids[idx] - e0;
+    if ((unsigned)loc >= (unsigned)local_E) return;
+    if (spill_on && slot_map[loc] < 0) return;
+    const int task = bucket_to_task[route_pos[idx]];
+    const int t = idx / K;
+    const int base = t * K;
+    int rank = 0;
+    for (int k2 = 0; k2 < K; ++k2) {
+        const int loc2 = topk_ids[base + k2] - e0;
+        if ((unsigned)loc2 >= (unsigned)local_E) continue;
+        if (spill_on && slot_map[loc2] < 0) continue;
+        const int task2 = bucket_to_task[route_pos[base + k2]];
+        if (task2 < task) ++rank;
+    }
+    token_task_ids[base + rank] = task;
+}
+
+__global__ void __launch_bounds__(256) k_moe_plan_map_tokens_batch(
+        const int32_t* __restrict__ topk_ids, const int32_t* __restrict__ route_pos,
+        const int32_t* __restrict__ bucket_to_task,
+        const int32_t* __restrict__ batch_experts, int n_exp,
+        int T, int K, int e0, int local_E,
+        int32_t* __restrict__ token_task_ids) {
+    const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n_tasks = T * K;
+    if (idx >= n_tasks) return;
+    const int loc = topk_ids[idx] - e0;
+    if ((unsigned)loc >= (unsigned)local_E) return;
+    bool member = false;
+    for (int j = 0; j < n_exp; ++j) if (batch_experts[j] == loc) { member = true; break; }
+    if (!member) return;
+    const int task = bucket_to_task[route_pos[idx]];
+    const int t = idx / K;
+    const int base = t * K;
+    int rank = 0;
+    for (int k2 = 0; k2 < K; ++k2) {
+        const int loc2 = topk_ids[base + k2] - e0;
+        if ((unsigned)loc2 >= (unsigned)local_E) continue;
+        bool member2 = false;
+        for (int j = 0; j < n_exp; ++j) if (batch_experts[j] == loc2) { member2 = true; break; }
+        if (!member2) continue;
+        const int task2 = bucket_to_task[route_pos[base + k2]];
+        if (task2 < task) ++rank;
+    }
+    token_task_ids[base + rank] = task;
+}
+
+void nc_moe_plan_map_tokens_resident(
+        const int32_t* d_topk_ids, const int32_t* d_route_pos,
+        const int32_t* d_bucket_to_task, const int32_t* d_slot_map,
+        int spill_on, int T, int K, int e0, int local_E,
+        int32_t* d_token_task_ids, cudaStream_t stream) {
+    const int n = T * K;
+    if (n <= 0 || !d_token_task_ids) return;
+    k_moe_plan_map_tokens_resident<<<(n + 255) / 256, 256, 0, stream>>>(
+        d_topk_ids, d_route_pos, d_bucket_to_task, d_slot_map,
+        spill_on, T, K, e0, local_E, d_token_task_ids);
+}
+
+void nc_moe_plan_map_tokens_batch(
+        const int32_t* d_topk_ids, const int32_t* d_route_pos,
+        const int32_t* d_bucket_to_task, const int32_t* d_batch_experts,
+        int n_exp, int T, int K, int e0, int local_E,
+        int32_t* d_token_task_ids, cudaStream_t stream) {
+    const int n = T * K;
+    if (n <= 0 || n_exp <= 0 || !d_token_task_ids) return;
+    k_moe_plan_map_tokens_batch<<<(n + 255) / 256, 256, 0, stream>>>(
+        d_topk_ids, d_route_pos, d_bucket_to_task, d_batch_experts, n_exp,
+        T, K, e0, local_E, d_token_task_ids);
+}
+
+void nc_mxfp4_w2_partial_reduce_external(
+        const float* w2_partials, const int32_t* token_task_ids,
+        int topk, float* latent_accum, int T, int L, cudaStream_t stream) {
+    if (!w2_partials || !token_task_ids || !latent_accum || T <= 0 || L <= 0 || topk <= 0) return;
+    k_mxfp4_w2_partial_reduce<<<(unsigned)T, 256, 0, stream>>>(
+        w2_partials, token_task_ids, topk, latent_accum, T, L);
+}
+
+// ============================================================================
 // 6b. Roofline 0B-SMEM, 128-bit uint4, Register-Only E2M1 Native CUDA MXFP4 Experts
 //     - Zero constant-memory serialization (3-instruction 0xC8643210u ALU decode)
 //     - Zero shared memory (100% SM occupancy), L2-cached uint4 activations

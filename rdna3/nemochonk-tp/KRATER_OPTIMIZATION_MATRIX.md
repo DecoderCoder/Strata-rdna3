@@ -295,3 +295,28 @@ Spend the next engineering effort where the measured 1K chunk-256 prefill time i
 - **A6 device-side plan / A1 dense BF16 / A2 score-stage indexer remain open**;
   Phase5 profiling makes dense Q4, DSA indexer/top-k/sort, attention, GDP and
   H2D/D2D copy/host gaps the priority for the next phase.
+
+## Phase 6 update
+
+- **A6 GPU routing plan implemented** (`nc_moe_plan_*`, T≥1024 default):
+  deterministic stable sort/descriptors/task maps verified bitwise vs CPU plan;
+  dedicated plan stream overlaps attention/shared FFN; descriptor uploads from
+  host eliminated; plan kernels 679 ms raw-sum both GPUs in final trace. CPU
+  active host work 149→73 ms; spill descriptor host sync wait removed.
+- **A4/A5 adaptive geometry implemented** per group (BF16 MT1/MT4/MT8,
+  W1/W2 geometry separated for ≤16; FP16 tile128 mode3 threshold) with bitwise
+  parity test; Hamburg padding efficiency 81.77% useful vs ~52.9% uniform MT8.
+- **Measured final**: BF16 Hamburg 2990.3→3485.6 tok/s (+16.6%), 8.122→6.968 s;
+  mode3 3217.8→3617.9 (+12.4%); chunk8192 2797.4→3658.0 (+30.8%); phase
+  16K/28.65K/32.7K 3786/3604/3527 tok/s; resident/raw/chat preserved; CTest8/8.
+  Profiled candidate window 7.546 s / union73% vs frozen baseline8.818 s/62%.
+- **Transfer/communication**: stage cache only 0.55% H2D saving on Hamburg
+  (57 hits/190.5 MB); Phase3 all-reduce race fix retained and stress-tested;
+  all-reduce now ~0.14 s both agents raw in final trace. Further overlap must
+  target dense/W2 epilogues; remaining profile burden is dense Q4 (~2.5 s),
+  expert W2 (~1.58 s), attention (~1.25 s), GDP (~1.05 s), sparse indexer/
+  top-k/sort (~2.0 s), norm (~0.65 s), hipblas (~0.65 s).
+- **Residual risk**: frozen baseline greedy retrieval nondeterministic on
+  long chunk (repeat returned false); c2048/mode4 failures show comparable
+  numerical drift without OOB evidence; deterministic long-chunk path and
+  mode4 isolation are Phase 7 priority before trusting single-run retrieval.

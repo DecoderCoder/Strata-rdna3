@@ -389,6 +389,54 @@ void nc_mxfp4_experts_gpu_grouped(
     float* w2_partials = nullptr, const int32_t* token_task_ids = nullptr,
     int topk = 0, int n_tokens = 0, int p5_mode = 0, int p5_stage_mask = 3);
 
+// Phase 6 GPU-resident MoE routing plan: local histogram/prefix/stable scatter
+// followed by deterministic compact descriptors and token->task mapping.
+void nc_moe_plan_prepare(
+    const int32_t* d_topk_ids, const float* d_topk_wts,
+    int T, int K, int e0, int local_E,
+    int32_t* d_counts, int32_t* d_offsets,
+    int32_t* d_bucket_tok, float* d_bucket_wt,
+    int32_t* d_chunk_hist, int32_t* d_route_pos, cudaStream_t stream);
+
+void nc_moe_plan_build_resident(
+    const int32_t* d_counts, const int32_t* d_bucket_off,
+    const int32_t* d_bucket_tok, const float* d_bucket_wt,
+    const int32_t* d_slot_map, int local_E, int spill_on,
+    const uint8_t* d_expert_pool, size_t eb_total,
+    size_t off_s1, size_t off_w2, size_t off_s2,
+    int max_group, int p5_mode, int tile128_min_count, int adaptive,
+    int32_t* d_task_tok, float* d_task_wt,
+    GpuExpertGroup* d_groups, int cap_groups,
+    int32_t* d_bucket_to_task, int32_t* d_meta, cudaStream_t stream);
+
+void nc_moe_plan_build_batch(
+    const int32_t* d_counts, const int32_t* d_bucket_off,
+    const int32_t* d_bucket_tok, const float* d_bucket_wt,
+    const int32_t* d_batch_experts, const int32_t* d_batch_slots,
+    int n_exp, int stage_base_slot,
+    const uint8_t* d_expert_pool, size_t eb_total,
+    size_t off_s1, size_t off_w2, size_t off_s2,
+    int max_group, int p5_mode, int tile128_min_count, int adaptive,
+    int32_t* d_task_tok, float* d_task_wt,
+    GpuExpertGroup* d_groups, int cap_groups,
+    int32_t* d_bucket_to_task, cudaStream_t stream);
+
+void nc_moe_plan_map_tokens_resident(
+    const int32_t* d_topk_ids, const int32_t* d_route_pos,
+    const int32_t* d_bucket_to_task, const int32_t* d_slot_map,
+    int spill_on, int T, int K, int e0, int local_E,
+    int32_t* d_token_task_ids, cudaStream_t stream);
+
+void nc_moe_plan_map_tokens_batch(
+    const int32_t* d_topk_ids, const int32_t* d_route_pos,
+    const int32_t* d_bucket_to_task, const int32_t* d_batch_experts,
+    int n_exp, int T, int K, int e0, int local_E,
+    int32_t* d_token_task_ids, cudaStream_t stream);
+
+void nc_mxfp4_w2_partial_reduce_external(
+    const float* w2_partials, const int32_t* token_task_ids,
+    int topk, float* latent_accum, int T, int L, cudaStream_t stream);
+
 // 100%-VRAM-resident zero-host-sync GPU-direct MXFP4 MoE for T<=6 (CUDA-graph capturable, bit-exact, EP-ranged)
 void nc_kv_topk_gather(const uint8_t* host_k, const uint8_t* host_v,
                        const int32_t* d_selected, uint8_t* stage_k, uint8_t* stage_v,

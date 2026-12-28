@@ -319,3 +319,32 @@ Full report: [PHASE4.md](PHASE4.md); trace breakdown:
   residual idle; dense Q4 (1.23s/GPU), sparse indexer/topk/sort (~1.04s),
   attention0.63s, experts1.12s, GDP0.53s, norm/hipblas/copy major. Full final
   A/B matrix and long-prefill numeric suite remain pending; see PHASE5.md.
+
+## Phase 6 (implemented, validated; see PHASE6.md / PHASE6_PROGRESS.md)
+
+- **GPU-resident MoE routing plan** (`nc_moe_plan_*`): local-expert histogram,
+  prefix, chunk-histogram stable counting scatter, deterministic compact
+  per-category descriptors/tasks, parallel token→task mapper; runs on dedicated
+  plan stream overlapping attention/shared FFN for T≥1024; legacy CPU plan
+  selected by `STRATA_NC_GPU_PLAN=0` and used below threshold. `nc_moe_plan_test`
+  verifies bitwise equality with CPU plan (11 scenarios incl. spill batches).
+- **Adaptive per-group dispatch**: BF16 MT1≤16, MT4 17–64, MT8 65–128 (W2 MT8
+  ≤16), FP16 tile128 mode3 per-group threshold; opt-out
+  `STRATA_NC_ADAPTIVE_DISPATCH=0`. `nc_adaptive_dispatch_test` proves bitwise
+  parity vs rank-wide MT8. Hamburg padding efficiency 81.77% vs ~52.9% MT8.
+- **Prefill stage cache/slot remap** with safe invalidation; modest measured
+  transfer saving (0.55%, 190.5 MB on Hamburg because spilled set varies by
+  chunk). Plan scratch allocated after pools/lazy stream, freed during decode
+  and restored safely on reverse phase transition (~0.7 MiB chunk4096).
+- **Final measured**: BF16 Hamburg 3-pair median 2990.33→3485.58 tok/s (+16.6%),
+  8.122→6.968 s (−14.2%); mode3 +12.4%; chunk8192 +30.8%; phase16K/28.65K/32.7K
+  3785.96/3604.23/3527.39 tok/s; resident1K/4K/8K preserved ±0.3%; raw
+  256/1024 171.57/169.86, chat prefill2231.58/decode167.80. CTest 8/8.
+- **Correctness gap recorded**: frozen baseline long-chunk greedy retrieval is
+  nondeterministic (same binary/config false on repeat); teacher captures show
+  failed c2048/mode4 close to baseline on synthetic prompt, within comparable
+  drift on real prompt. No memory-corruption evidence; mode4 stays rejected.
+- **Remaining**: deterministic long-chunk prefill, dense Q4/attention/sparse
+  indexer/GDP/W2 bottlenecks; TP2 all-reduce race fix preserved (raw~139 ms in
+  final trace); phase transition overhead +~70 ms candidate; Phase 7 should
+  target determinism, dense/attention/indexer kernels and better spill cache.

@@ -19,6 +19,7 @@ def category(n):
     if "k_q4_gemv" in n: return "dense_q4_gemv"
     if "k_s8k_pp" in n or "k_s8k_gemv" in n or "k_s8k_act_prep" in n or "k_s8k_pp_xq" in n: return "dense_s8k"
     if "k_quant_bf16_to_q4" in n or "k_quant_bf16_to_s8k" in n: return "load_quant"
+    if "k_moe_plan_" in n: return "routing_plan"
     if "k_mxfp4_w2_partial_reduce" in n: return "expert_w2_reduce"
     if "k_mxfp4_fp16_tile128" in n:
         return "expert_w1_wmma" if "<true," in n else "expert_w2_wmma"

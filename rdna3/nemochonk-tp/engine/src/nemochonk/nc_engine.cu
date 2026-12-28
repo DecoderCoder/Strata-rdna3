@@ -352,6 +352,10 @@ struct MoeLayerWeights {
     std::vector<int> tp_host_expert;  // host spill slot -> local expert
     std::vector<uint64_t> tp_route_counts; // online per-local-expert routing counters
     std::vector<int> tp_stage_expert; // spilled local expert currently in each staging slot (-1 empty)
+    // Prefill-only cache of which spilled expert occupies each staging slot
+    // across prompt chunks. Invalidated whenever decode paths reuse the slots.
+    std::vector<int> tp_prefill_stage_expert;
+    uint64_t tp_prefill_cache_hits = 0, tp_prefill_cache_bytes_saved = 0;
     std::vector<uint64_t> tp_stage_last_use;
     int tp_stage_next = 0;            // round-robin replacement cursor
     uint64_t tp_stage_seq = 0;
@@ -504,6 +508,7 @@ struct GpuCtx {
     std::string dev_name;
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
+    cudaStream_t plan_stream = nullptr;
     cublasHandle_t cublas = nullptr;
     void* d_cublas_ws = nullptr;
     void* quant_tmp = nullptr;
@@ -514,8 +519,12 @@ struct GpuCtx {
     uint8_t*       d_act_q8_aux = nullptr;  // activation scratch for aux-stream router GEMVs
     __nv_bfloat16* d_fp8_deq = nullptr;
     size_t         fp8_deq_elems = 0;
-    void*          d_gdp_wy = nullptr;       // Exact FP32 WY chunked GDP prefill scratch (aliased to d_fp8_deq when large enough)
+    void*          d_gdp_wy = nullptr;       // Exact FP32 WY chunked GDP prefill scratch (aliased when large enough)
     size_t         gdp_wy_bytes = 0;
+    // 0 none, 1 d_fp8_deq, 2 d_idx_scores, 3 d_moe_inter (phase-resized!), 4 own allocation.
+    // Required to rebind d_gdp_wy and refresh gdp_wy_bytes after tp_phase_resize_scratch.
+    int            gdp_wy_owner = 0;
+    size_t         idx_scores_bytes = 0;
     uint8_t*       d_act_q8 = nullptr;       // decode Q8_1 activation image scratch (M<=4 DP4A)
     uint8_t*       d_moe_lat_q8 = nullptr;   // MoE latent Q8_1 activation scratch
     uint8_t*       d_moe_glat_q8 = nullptr;  // MoE grouped latent Q8_1 scratch (prefill)
@@ -610,6 +619,34 @@ struct GpuCtx {
     int32_t*        d_task_tok = nullptr;
     float*          d_task_wt = nullptr;
     GpuExpertGroup* d_groups = nullptr;
+    // Phase 6 GPU-resident routing-plan scratch (small, bounded by chunk/K).
+    int32_t*        d_plan_counts = nullptr;
+    int32_t*        d_plan_offsets = nullptr;
+    int32_t*        d_plan_bucket_tok = nullptr;
+    float*          d_plan_bucket_wt = nullptr;
+    int32_t*        d_plan_chunk_hist = nullptr;
+    int32_t*        d_plan_route_pos = nullptr;
+    int32_t*        d_plan_bucket_to_task = nullptr;
+    int32_t*        d_plan_meta = nullptr;
+    GpuExpertGroup* d_plan_groups_res = nullptr;
+    GpuExpertGroup* d_plan_groups_spill[2] = {};
+    int32_t*        d_plan_batch_experts[2] = {};
+    int32_t*        d_plan_batch_slots[2] = {};
+    int32_t*        h_plan_counts = nullptr;
+    int32_t*        h_plan_offsets = nullptr;
+    int32_t*        h_plan_meta = nullptr;
+    int32_t*        h_plan_batch_lists = nullptr;
+    int32_t*        h_plan_batch_slot_lists = nullptr;
+    int             plan_cap_groups = 0;
+    int             plan_local_E = 0;
+    cudaEvent_t     ev_plan_start = nullptr;
+    cudaEvent_t     ev_plan_work_start = nullptr;
+    cudaEvent_t     ev_plan_work_end = nullptr;
+    cudaEvent_t     ev_plan_meta = nullptr;
+    cudaEvent_t     ev_plan_res = nullptr;
+    cudaEvent_t     ev_plan_reuse = nullptr; // main stream finished reading plan descriptors/tasks
+    bool            plan_inflight = false;
+    cudaEvent_t     ev_plan_spill[2] = {};
 
     int32_t* h_topk_ids = nullptr;
     float*   h_topk_wts = nullptr;
@@ -796,6 +833,7 @@ struct GpuCtx {
     void free_all() {
         cudaSetDevice(dev_id);
         if (copy_stream) cudaStreamSynchronize(copy_stream);
+        if (plan_stream) cudaStreamSynchronize(plan_stream);
         if (stream) cudaStreamSynchronize(stream);
         for (int i = 0; i < PROMO_RING; ++i) {
             if (promo_ring_ev[i]) { cudaEventDestroy(promo_ring_ev[i]); promo_ring_ev[i] = nullptr; }
@@ -840,6 +878,17 @@ struct GpuCtx {
         free_host(h_task_tok); free_host(h_task_wt);
         for (int i = 0; i < 2; ++i) { free_host(h_token_task_ids[i]); d_token_task_ids[i] = nullptr; }
         free_host(h_groups);
+        free_host(h_plan_counts); free_host(h_plan_offsets); free_host(h_plan_meta);
+        free_host(h_plan_batch_lists); free_host(h_plan_batch_slot_lists);
+        if (ev_plan_start) { cudaEventDestroy(ev_plan_start); ev_plan_start = nullptr; }
+        if (ev_plan_reuse) { cudaEventDestroy(ev_plan_reuse); ev_plan_reuse = nullptr; }
+        if (ev_plan_work_start) { cudaEventDestroy(ev_plan_work_start); ev_plan_work_start = nullptr; }
+        if (ev_plan_work_end) { cudaEventDestroy(ev_plan_work_end); ev_plan_work_end = nullptr; }
+        if (ev_plan_meta) { cudaEventDestroy(ev_plan_meta); ev_plan_meta = nullptr; }
+        if (ev_plan_res) { cudaEventDestroy(ev_plan_res); ev_plan_res = nullptr; }
+        for (int i = 0; i < 2; ++i) {
+            if (ev_plan_spill[i]) { cudaEventDestroy(ev_plan_spill[i]); ev_plan_spill[i] = nullptr; }
+        }
         free_host(h_task_pkt);
         free_host(h_group_pkt);
         free_host(h_router_d2h);
@@ -868,6 +917,7 @@ struct GpuCtx {
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (d_cublas_ws) { cudaFree(d_cublas_ws); d_cublas_ws = nullptr; }
         if (quant_tmp) { cudaFree(quant_tmp); quant_tmp = nullptr; quant_tmp_bytes = 0; }
+        if (plan_stream) { cudaStreamDestroy(plan_stream); plan_stream = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
@@ -4312,6 +4362,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads, err))) return false;
         const size_t idx_tile_rows = (size_t)std::min(Tmax, GpuCtx::IDX_TILE);
         if (!(g.d_idx_scores       = g.dev_alloc<float>(idx_tile_rows * (size_t)opts.max_ctx, err))) return false;
+        g.idx_scores_bytes = idx_tile_rows * (size_t)opts.max_ctx * sizeof(float);
         if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>((size_t)2052 + (size_t)opts.max_ctx, err))) return false;
         if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmax * cfg_.dsa_topk, err))) return false;
         const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 256u);
@@ -4658,14 +4709,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const size_t wy_min = nc_gdp_wy_workspace_bytes(32, cfg_.gdp_n_v_heads);
             const size_t wy_compact = nc_gdp_wy_workspace_bytes(64, cfg_.gdp_n_v_heads);
             const size_t idx_bytes = (size_t)std::min(Tmax, GpuCtx::IDX_TILE) * (size_t)opts.max_ctx * sizeof(float);
+            g.gdp_wy_owner = 0;
             if (g.d_fp8_deq != nullptr && g.fp8_deq_elems * sizeof(__nv_bfloat16) >= wy_min) {
                 g.d_gdp_wy = g.d_fp8_deq;
                 g.gdp_wy_bytes = g.fp8_deq_elems * sizeof(__nv_bfloat16);
+                g.gdp_wy_owner = 1;
             } else if (g.d_idx_scores != nullptr && idx_bytes >= wy_min) {
                 g.d_gdp_wy = g.d_idx_scores;
                 g.gdp_wy_bytes = idx_bytes;
+                g.gdp_wy_owner = 2;
             } else if ((g.d_gdp_wy = g.dev_alloc<uint8_t>(wy_compact, err)) != nullptr) {
                 g.gdp_wy_bytes = wy_compact;
+                g.gdp_wy_owner = 4;
             } else {
                 err.clear(); // non-fatal: fall back seamlessly to sequential k_gdp_recurrence_128x8
             }
