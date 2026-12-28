@@ -181,6 +181,21 @@ byte-identical to baseline. `ctest` passed 3/3; final benchmark telemetry record
 Warm-cache resident load took 26.3 s and peak host RSS under `/usr/bin/time -v` was
 6.04 GiB; end-to-end chat (prefill + 256 decode) took 2.12 s and raw64 took 0.412 s.
 
+## Phase 2 decode, VRAM and numerical validation
+
+Phase 2 work starts at `3f04ce37` and is documented in detail in
+[PHASE2.md](PHASE2.md) with the Krater inventory in
+[OPTIMIZATION_INVENTORY.md](OPTIMIZATION_INVENTORY.md).  Key results: Q4 GEMV
+M=1 now uses 32 warps per CTA, lifting raw256 from 159.43 to 165.97 tok/s
+(+4.1%, three alternating pairs) and chat256 decode from 155.97 to 163.35
+tok/s. On-load quantization staging is bounded to 64 MiB per GPU (from 768
+MiB temporary for the vocabulary shard) and released before expert pools.
+Teacher-forced regression covers 890 positions on six prompts and quantifies
+baseline atomic-add nondeterminism (top-1 ~98.5-99.1%, mean KL ~0.008-0.013).
+Resident chunk256 hits OOM in today's free-VRAM state even on the unmodified
+`3f04ce37` reference binary; `--chunk 256` now safely falls back to 128/64,
+so chunk128 is the recommended resident configuration on this 24 GiB pair.
+
 ## Experimental features
 
 - `STRATA_NC_Q4_WMMA_DECODE=1` selects the experimental sliced Q4 kernel ported

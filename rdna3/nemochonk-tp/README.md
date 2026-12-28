@@ -32,12 +32,15 @@ median of repeated runs.
 | Overlapped shared-FFN all-reduce (`0b0a8b0`) | 157.3 tok/s | 155.8 tok/s | TP=2 chunked prefill runs shared-FFN BF16 all-reduce on each rank's copy stream while routed experts compute, then all-reduces FP32 latent only. Same-session A/B prefill median 1454 -> 1488 tok/s (+2.3%). |
 | gfx1100 WMMA MXFP4 experts + dense Q4 LDS tiles (`f686b994`, `915da6b4`) | 159.2 tok/s | 156.0 tok/s | Routed MXFP4 expert prefill uses coalesced XOR-8 LDS staging and native BF16 WMMA with 16/64/128-token tiles; dense Q4 projection uses signed-INT4 x INT8 WMMA in a 64x64 LDS-staged tile. Phase 16K/28.65K prefill reaches ~2,637/2,521 tok/s; resident chunk256 reaches ~2,075 tok/s at 1K. |
 | Exact GDP WY reuse + cuBLAS shape warmup (`84bc3cbe`, `329a550e`) | 159.2 tok/s | 156.0 tok/s | For quantized dense configs, alias the exact FP32 GDP WY workspace onto routed-expert intermediate scratch and warm both WY SGEMM shape instantiations during load. Phase 16K/28.65K prefill reaches ~2,972/2,820 tok/s; 28,650-token AMBER retrieval still answers correctly. |
+| Phase 2: Q4 decode NW32 + bounded load staging + chunk fallback | 165.97 tok/s raw256 | 163.35 tok/s chat256 | Q4 GEMV M=1 now runs 32 warps/CTA (1024 threads) for every projection. Three alternating A/B raw256 pairs: reference 158.82/159.43/159.47 -> candidate 166.01/165.97/165.50 (+4.1% median). Five clean raw64 loads: 165.12 tok/s median (164.69-165.48). Chat decode 155.97 -> 163.35; raw1024 158.78 -> 165.28. Teacher-forced numerical suite and full Phase 2 notes: [PHASE2.md](PHASE2.md); inventory: [OPTIMIZATION_INVENTORY.md](OPTIMIZATION_INVENTORY.md). |
 
-Final decode is ~**159 tok/s raw** and ~**156 tok/s chat** (MTP off), about **5.3x** the
-~30 tok/s original reference. Final prefill is **2,097 tok/s** median at 1K, **2,029** at
-4K and **1,971** at 8K with resident chunk 256 (from 1,448/1,413/1,380 tok/s at chunk
-128), and **2,972 / 2,820 / 2,798 tok/s** at 16K/28.65K/32.7K in phase mode (from
-1,157/1,128 tok/s at 16K/28.65K).
+Phase 2 decode is **165.97 tok/s** median on raw256, **165.12 tok/s** on raw64
+(five clean loads) and **163.35 tok/s** on chat256 (MTP off). Phase 1 prefill is **2,097 tok/s** median at 1K,
+**2,029** at 4K and **1,971** at 8K with resident chunk 256 (from
+1,448/1,413/1,380 tok/s at chunk 128), and **2,972 / 2,820 / 2,798 tok/s** at
+16K/28.65K/32.7K in phase mode (from 1,157/1,128 tok/s at 16K/28.65K).
+On the current server state chunk256 can hit HIP OOM during expert loading; the
+CLI now falls back to chunk128 automatically (see PHASE2.md).
 
 ### 2026-12-28 prefill optimization results
 
