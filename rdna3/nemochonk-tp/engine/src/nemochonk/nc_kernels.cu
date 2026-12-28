@@ -381,6 +381,124 @@ __global__ void k_wide_read_rmsnorm(const float* __restrict__ streams,
     }
 }
 
+// T=1 fused mixer wide_write + subsequent FFN wide_read_rmsnorm. One 256-thread
+// CTA updates all three FP32 streams exactly like k_wide_write_v4 (R=3), writes
+// them back, then computes the FFN norm + optional S8K image in registers with
+// the same arithmetic and reduction order as k_wide_read_rmsnorm_v4.
+__global__ void k_wide_write_read_norm_v4(float* __restrict__ streams,
+                                          const __nv_bfloat16* __restrict__ update,
+                                          const float* __restrict__ write_param,
+                                          const float* __restrict__ ret_param,
+                                          float max_forget,
+                                          const float* __restrict__ read_param,
+                                          const __nv_bfloat16* __restrict__ norm_w,
+                                          __nv_bfloat16* __restrict__ out,
+                                          int H, float eps, bool prebaked,
+                                          int8_t* __restrict__ out_s8k,
+                                          float* __restrict__ out_s8k_sc) {
+    const int tid = threadIdx.x; // 0..255, one CTA for T=1
+    const int H4 = H >> 2;
+    __shared__ float s_warp[8];
+    const float w0 = prebaked ? write_param[0] : (2.0f * d_sigmoid(write_param[0]));
+    const float w1 = prebaked ? write_param[1] : (2.0f * d_sigmoid(write_param[1]));
+    const float w2 = prebaked ? write_param[2] : (2.0f * d_sigmoid(write_param[2]));
+    const float r0 = prebaked ? ret_param[0] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[0]));
+    const float r1 = prebaked ? ret_param[1] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[1]));
+    const float r2 = prebaked ? ret_param[2] : (1.0f - max_forget + max_forget * d_sigmoid(ret_param[2]));
+    const float f0 = prebaked ? read_param[0] : d_sigmoid(read_param[0]);
+    const float f1 = prebaked ? read_param[1] : d_sigmoid(read_param[1]);
+    const float f2 = prebaked ? read_param[2] : d_sigmoid(read_param[2]);
+    float4* st0 = reinterpret_cast<float4*>(streams);
+    float4* st1 = st0 + H4;
+    float4* st2 = st1 + H4;
+    const uint2* up = reinterpret_cast<const uint2*>(update);
+    const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
+    float4 xr[6];
+    float sumsq = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        const int i = tid + k * 256;
+        if (i < H4) {
+            const uint2 u = up[i];
+            const float2 u01 = nc_bf162_to_f32x2_dev(u.x);
+            const float2 u23 = nc_bf162_to_f32x2_dev(u.y);
+            float4 a = st0[i];
+            float4 b = st1[i];
+            float4 c = st2[i];
+            a.x = fmaf(a.x, r0, w0 * u01.x); a.y = fmaf(a.y, r0, w0 * u01.y);
+            a.z = fmaf(a.z, r0, w0 * u23.x); a.w = fmaf(a.w, r0, w0 * u23.y);
+            b.x = fmaf(b.x, r1, w1 * u01.x); b.y = fmaf(b.y, r1, w1 * u01.y);
+            b.z = fmaf(b.z, r1, w1 * u23.x); b.w = fmaf(b.w, r1, w1 * u23.y);
+            c.x = fmaf(c.x, r2, w2 * u01.x); c.y = fmaf(c.y, r2, w2 * u01.y);
+            c.z = fmaf(c.z, r2, w2 * u23.x); c.w = fmaf(c.w, r2, w2 * u23.y);
+            st0[i] = a; st1[i] = b; st2[i] = c;
+            float4 m;
+            m.x = d_bf16_round(fmaf(a.x, f0, fmaf(b.x, f1, c.x * f2)));
+            m.y = d_bf16_round(fmaf(a.y, f0, fmaf(b.y, f1, c.y * f2)));
+            m.z = d_bf16_round(fmaf(a.z, f0, fmaf(b.z, f1, c.z * f2)));
+            m.w = d_bf16_round(fmaf(a.w, f0, fmaf(b.w, f1, c.w * f2)));
+            xr[k] = m;
+            sumsq = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, sumsq))));
+        }
+    }
+    sumsq = warp_reduce_sum(sumsq);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) s_warp[wid] = sumsq;
+    __syncthreads();
+    float total = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) total = warp_reduce_sum(total);
+    if (tid == 0) s_warp[0] = rsqrtf(total / (float)H + eps);
+    __syncthreads();
+    const float inv_rms = s_warp[0];
+    uint2* out4 = reinterpret_cast<uint2*>(out);
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        const int i = tid + k * 256;
+        if (i < H4) {
+            const uint2 wbits = nw4[i];
+            const float2 w01 = nc_bf162_to_f32x2_dev(wbits.x);
+            const float2 w23 = nc_bf162_to_f32x2_dev(wbits.y);
+            const float4 m = xr[k];
+            uint2 ob;
+            ob.x = nc_f32x2_to_bf162_bits(m.x * inv_rms * w01.x, m.y * inv_rms * w01.y);
+            ob.y = nc_f32x2_to_bf162_bits(m.z * inv_rms * w23.x, m.w * inv_rms * w23.y);
+            out4[i] = ob;
+            if (out_s8k != nullptr) {
+                const float2 y01 = nc_bf162_to_f32x2_dev(ob.x);
+                const float2 y23 = nc_bf162_to_f32x2_dev(ob.y);
+                const float amax = warp_reduce_max(fmaxf(fmaxf(fabsf(y01.x), fabsf(y01.y)),
+                                                           fmaxf(fabsf(y23.x), fabsf(y23.y))));
+                const float scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+                const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                const int q0 = max(-127, min(127, __float2int_rn(y01.x * inv)));
+                const int q1 = max(-127, min(127, __float2int_rn(y01.y * inv)));
+                const int q2 = max(-127, min(127, __float2int_rn(y23.x * inv)));
+                const int q3 = max(-127, min(127, __float2int_rn(y23.y * inv)));
+                const uint32_t qw = ((uint32_t)(q0 & 255))
+                                  | ((uint32_t)(q1 & 255) << 8)
+                                  | ((uint32_t)(q2 & 255) << 16)
+                                  | ((uint32_t)(q3 & 255) << 24);
+                *reinterpret_cast<uint32_t*>(out_s8k + (size_t)i * 4) = qw;
+                if ((i & 31) == 0) out_s8k_sc[i >> 5] = scale;
+            }
+        }
+    }
+}
+
+void nc_wide_write_read_norm(float* streams, const __nv_bfloat16* update,
+                             const float* d_write_param, const float* d_ret_param,
+                             float max_forget, const float* d_read_param,
+                             const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                             int H, float eps, cudaStream_t stream, bool prebaked,
+                             uint8_t* out_s8k_act) {
+    int8_t* s8k_q = out_s8k_act ? reinterpret_cast<int8_t*>(out_s8k_act) : nullptr;
+    float* s8k_sc = out_s8k_act ? reinterpret_cast<float*>(out_s8k_act + (size_t)H) : nullptr;
+    ncpdl::launch(k_wide_write_read_norm_v4, dim3(1), dim3(256), 0, stream,
+        streams, update, d_write_param, d_ret_param, max_forget,
+        d_read_param, norm_w, out, H, eps, prebaked, s8k_q, s8k_sc);
+}
+
 void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                           int T, int H, int R, float eps, cudaStream_t stream, bool prebaked,

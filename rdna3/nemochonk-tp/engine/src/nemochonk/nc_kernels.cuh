@@ -47,6 +47,14 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           bool prebaked = false, uint8_t* out_act_q8 = nullptr,
                           uint8_t* out_s8k_act = nullptr);
 
+// T=1 fused R=3 wide_write (update streams) + subsequent wide_read_rmsnorm.
+void nc_wide_write_read_norm(float* streams, const __nv_bfloat16* update,
+                             const float* d_write_param, const float* d_ret_param,
+                             float max_forget, const float* d_read_param,
+                             const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                             int H, float eps, cudaStream_t stream, bool prebaked,
+                             uint8_t* out_s8k_act);
+
 void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const __nv_bfloat16* extra_update,
                    const float* d_write_param, const float* d_ret_param,

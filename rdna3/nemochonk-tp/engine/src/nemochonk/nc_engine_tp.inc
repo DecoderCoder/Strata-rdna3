@@ -3377,6 +3377,10 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
             const bool spill_ring = spill_on && !spill_zc && spill_ring_env;
             const bool direct_moe  = !det_validate && (chunk <= 6) && (!spill_on || (chunk == 1 && K <= spill_stage_cfg));
             const bool fused_ar_on = !det_validate && (chunk == 1) && use_fast_ar && direct_moe && impl_->tp_ar.producer_supported();
+            static const bool wide_fuse_wr_on = [] {
+                const char* e = std::getenv("STRATA_NC_WIDE_FUSE_WR");
+                return !(e && *e) || std::atoi(e) != 0;
+            }();
             const bool overlap_sh_ar = (TP == 2) && !direct_moe && !use_fast_ar && !fused_ar_on && !det_validate;
 
             for (int r = 0; r < TP; ++r) {
@@ -3574,15 +3578,28 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                     NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
                     if (fused_ar_on && spec.ffn == FfnKind::MOE && (bw.moe.tp_spill_count == 0 || spill_zc || spill_ring))
                         NC_CUDA_CHECK(cudaStreamWaitEvent(g.stream, g.ev_aux_read_done, 0));
-                    nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
-                                  bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
-                                  cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                    const bool wide_fuse_here = wide_fuse_wr_on && fused_ar_on && chunk == 1 &&
+                        R == 3 && (H & 3) == 0 && H <= 6144 &&
+                        (spec.ffn == FfnKind::DENSE || spec.ffn == FfnKind::MOE);
+                    if (!wide_fuse_here) {
+                        nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
+                                      bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
+                                      cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                    }
                     if (spec.ffn == FfnKind::DENSE) {
                         const bool dense_prep = fused_ar_on && bw.dense.w1.is_q4;
-                        nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
-                                             bw.ffn_norm, g.d_ffn_in,
-                                             chunk, H, R, cfg_.norm_eps, g.stream, pb, nullptr,
-                                             dense_prep ? g.d_act_q8 : nullptr);
+                        if (wide_fuse_here) {
+                            nc_wide_write_read_norm(g.d_streams, g.d_mixer_out,
+                                bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
+                                cfg_.wide_max_forget, bw.ffn_conn.d_read_logit, bw.ffn_norm,
+                                g.d_ffn_in, H, cfg_.norm_eps, g.stream, pb,
+                                dense_prep ? g.d_act_q8 : nullptr);
+                        } else {
+                            nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
+                                                 bw.ffn_norm, g.d_ffn_in,
+                                                 chunk, H, R, cfg_.norm_eps, g.stream, pb, nullptr,
+                                                 dense_prep ? g.d_act_q8 : nullptr);
+                        }
                         nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, chunk, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems,
                                   nullptr, dense_prep);
                         const bool dense_act_prep = fused_ar_on && bw.dense.w2.is_q4;
@@ -3596,10 +3613,18 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                     } else if (spec.ffn == FfnKind::MOE) {
                         auto& m = bw.moe;
                         const bool shared_prep = fused_ar_on && m.shared_w1.is_q4;
-                        nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
-                                             bw.ffn_norm, g.d_ffn_in,
-                                             chunk, H, R, cfg_.norm_eps, g.stream, pb, nullptr,
-                                             shared_prep ? g.d_act_q8 : nullptr);
+                        if (wide_fuse_here) {
+                            nc_wide_write_read_norm(g.d_streams, g.d_mixer_out,
+                                bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
+                                cfg_.wide_max_forget, bw.ffn_conn.d_read_logit, bw.ffn_norm,
+                                g.d_ffn_in, H, cfg_.norm_eps, g.stream, pb,
+                                shared_prep ? g.d_act_q8 : nullptr);
+                        } else {
+                            nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
+                                                 bw.ffn_norm, g.d_ffn_in,
+                                                 chunk, H, R, cfg_.norm_eps, g.stream, pb, nullptr,
+                                                 shared_prep ? g.d_act_q8 : nullptr);
+                        }
                         nc_linear(g.cublas, g.d_ffn_in, m.shared_w1, g.d_shared_inter, chunk, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems,
                                   nullptr, shared_prep);
                         const bool shared_act_prep = fused_ar_on && m.shared_w2.is_q4;
