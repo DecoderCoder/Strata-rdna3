@@ -80,3 +80,24 @@ cat /sys/module/amdgpu/version 2>/dev/null || uname -r
 journalctl -k -b --utc -o short-iso --no-pager \
   -g 'VFCT|ATOM BIOS|device lost from bus|ring .*timeout|GPU Recovery Failed|PCIe Bus Error|DPC: containment event' | head -40
 ```
+
+## Uptime and Ubuntu package follow-up
+
+For the same 61 journals, the kernel monotonic timestamp of the first loss
+was below eight hours in 12 of 16 affected boots. Four first losses occurred
+later, at 09:17:49 and 09:12:32 on Sapphire (Dec 7 and 12), then 33:52:32
+and 14:18:57 on PowerColor (Dec 27 and 28). Five other journals spanned over
+eight hours without a recorded loss. On Dec 27 the 33-hour case was followed
+by failures at 00:08:36 and 02:07:19 in subsequent boots. This clock measures
+kernel uptime. It cannot establish time since a cold power cycle, GPU load
+duration or Strata runtime. Log these separately during validation.
+
+Ubuntu 26.04.1 offered linux-generic 7.0.0-56.56 on Dec 28. The installed
+AMDGPU DKMS source sets `AUTOINSTALL="yes"`, so a new kernel can pick up
+the same driver. The stock amd64 amdgpu.ko.zst in linux-modules-7.0.0-56-generic
+still contains the VFCT bus mismatch and identity matching message. The
+package SHA-256 matched the server's APT metadata
+(`2434e3476eb8f77d37905fd3faddf87026507e4a66aa3e04d12ddccf2e3d34ae`).
+This was a static string check only. Verify the [upstream fix 678d0b30f9](https://upd.dev/kernel/linux/commit/678d0b30f930b4870a2a36eb358fab67f1f1bffc)
+or equivalent logic in the driver that will actually load before relying on
+an upgrade. The candidate kernel was never installed or booted in this check.
