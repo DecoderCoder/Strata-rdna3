@@ -345,7 +345,13 @@ reservation can vary by tens of MiB while all stage logs still round to
 22.39 GiB free. The default auto branch therefore stays on the reliable 192
 (avoiding a first-attempt OOM that can also poison in-process fallback);
 operators with measured stable state may pass `--chunk 256` explicitly for
-~19% higher prefill and equal decode. Chunk384/512 resident still require
+~19% higher prefill and equal decode. Round-15 log check confirms free bytes
+alone are not a usable auto threshold: the successful resident256 runs
+logged `pre-scratch free 22.37 GiB` (pool22.3125 GiB, only ~59 MiB slack)
+while a failed retry192 after the earlier first-attempt OOM logged
+`free 22.39 GiB`; fragmentation/driver reservations after the failed load
+matter more than the rounded reported free. Keeping auto on192 (stable
+~86 MiB slack) is deliberate; explicit256 remains an operator choice. Chunk384/512 resident still require
 spill or fail; spill16 numbers above remain the reliable route for larger
 prefill chunks.
 
