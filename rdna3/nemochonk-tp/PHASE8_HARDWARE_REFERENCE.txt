@@ -1,0 +1,193 @@
+﻿== date
+2026-12-28T23:04:40+00:00
+== kernel
+Linux server 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 x86_64 GNU/Linux
+== os
+Ubuntu 26.04.1 LTS
+== rocm
+HIP version: 7.17.26434-0000000
+AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git bdc35841c97ff51400273b91d7bc05c96e19c2d9)
+Target: x86_64-unknown-linux-gnu
+Thread model: posix
+InstalledDir: /opt/rocm/core-10.2/lib/llvm/bin
+Configuration file: /opt/rocm/core-10.2/lib/llvm/bin/clang++.cfg
+drwxr-xr-x 4 root root 4096 Dec  6 17:36 /opt/rocm
+bash: line 1: hip: command not found
+== gpu
+WARNING: ROCm-SMI is fully deprecated as of ROCm 10.1 (https://rocm.blogs.amd.com/ecosystems-and-partners/rocm-10.1-blog/README.html). Please switch to AMD-SMI (https://github.com/ROCm/amdsmi).
+
+
+============================ ROCm System Management Interface ============================
+====================================== Temperature =======================================
+GPU[1]		: Temperature (Sensor edge) (C): 59.0
+GPU[1]		: Temperature (Sensor junction) (C): 67.0
+GPU[1]		: Temperature (Sensor memory) (C): 72.0
+==========================================================================================
+=================================== Power Consumption ====================================
+energy_count_secondary_die_check, Unexpected data received
+GPU[1]		: Average Graphics Package Power (W): 36.0
+==========================================================================================
+================================== Memory Usage (Bytes) ==================================
+GPU[0]		: VRAM Total Memory (B): 25753026560
+GPU[0]		: VRAM Total Used Memory (B): 26734592
+GPU[1]		: VRAM Total Memory (B): 25753026560
+GPU[1]		: VRAM Total Used Memory (B): 41480192
+==========================================================================================
+====================================== Product Info ======================================
+GPU[0]		: Card Series: 		AMD Radeon RX 7900 XTX
+GPU[0]		: Card Model: 		0x744c
+GPU[0]		: Card Vendor: 		Advanced Micro Devices, Inc. [AMD/ATI]
+GPU[0]		: Card SKU: 		APM6238
+GPU[0]		: Subsystem ID: 	0x2422
+GPU[0]		: Device Rev: 		0xc8
+GPU[0]		: Node ID: 		1
+GPU[0]		: GUID: 		24876
+GPU[0]		: GFX Version: 		gfx1100
+GPU[1]		: Card Series: 		AMD Radeon RX 7900 XTX
+GPU[1]		: Card Model: 		0x744c
+GPU[1]		: Card Vendor: 		Advanced Micro Devices, Inc. [AMD/ATI]
+GPU[1]		: Card SKU: 		APM6238
+GPU[1]		: Subsystem ID: 	-0x1b8f
+GPU[1]		: Device Rev: 		0xc8
+GPU[1]		: Node ID: 		2
+GPU[1]		: GUID: 		46263
+GPU[1]		: GFX Version: 		gfx1100
+==========================================================================================
+================================== End of ROCm SMI Log ===================================
+== lspci
+== kernel drivers
+bash: line 1: amdkfd: command not found
+bash: line 1: ^vermagic: command not found
+bash: line 1: ^filename: command not found
+== kernel errors
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          RW: 0x1
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0: [gfxhub] page fault (src_id:0 ring:40 vmid:8 pasid:524)
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:  Process ref-phase5-4fdb pid 1441959 thread ref-phase5-4fdb pid 1441959
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:   in page starting at address 0x0000771c9146b000 from client 10
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0: GCVM_L2_PROTECTION_FAULT_STATUS:0x00841051
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          Faulty UTCL2 client ID: TCP (0x8)
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          MORE_FAULTS: 0x1
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          WALKER_ERROR: 0x0
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          PERMISSION_FAULTS: 0x5
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          MAPPING_ERROR: 0x0
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          RW: 0x1
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0: [gfxhub] page fault (src_id:0 ring:40 vmid:8 pasid:524)
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:  Process ref-phase5-4fdb pid 1441959 thread ref-phase5-4fdb pid 1441959
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:          WALKER_ERROR: 0x0
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:          PERMISSION_FAULTS: 0x5
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:   in page starting at address 0x0000771c915e9000 from client 10
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:          MAPPING_ERROR: 0x0
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:          RW: 0x1
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0: [gfxhub] page fault (src_id:0 ring:40 vmid:8 pasid:523)
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:  Process ref-phase5-4fdb pid 1441959 thread ref-phase5-4fdb pid 1441959
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:   in page starting at address 0x0000771ce14ca000 from client 10
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0: GCVM_L2_PROTECTION_FAULT_STATUS:0x00841051
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:          Faulty UTCL2 client ID: TCP (0x8)
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:          MORE_FAULTS: 0x1
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:          WALKER_ERROR: 0x0
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:          PERMISSION_FAULTS: 0x5
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:          MAPPING_ERROR: 0x0
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:          RW: 0x1
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0: [gfxhub] page fault (src_id:0 ring:40 vmid:8 pasid:523)
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:  Process ref-phase5-4fdb pid 1441959 thread ref-phase5-4fdb pid 1441959
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:   in page starting at address 0x0000771ce14cb000 from client 10
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0: [gfxhub] page fault (src_id:0 ring:40 vmid:8 pasid:523)
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:  Process ref-phase5-4fdb pid 1441959 thread ref-phase5-4fdb pid 1441959
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:   in page starting at address 0x0000771ce146e000 from client 10
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0: [gfxhub] page fault (src_id:0 ring:40 vmid:8 pasid:523)
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:  Process ref-phase5-4fdb pid 1441959 thread ref-phase5-4fdb pid 1441959
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:   in page starting at address 0x0000771ce146d000 from client 10
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0: [gfxhub] page fault (src_id:0 ring:40 vmid:8 pasid:523)
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:  Process ref-phase5-4fdb pid 1441959 thread ref-phase5-4fdb pid 1441959
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:   in page starting at address 0x0000771ce140f000 from client 10
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0: [gfxhub] page fault (src_id:0 ring:40 vmid:8 pasid:523)
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:  Process ref-phase5-4fdb pid 1441959 thread ref-phase5-4fdb pid 1441959
+Dec 28 20:19:16 server kernel: amdgpu 0000:23:00.0:   in page starting at address 0x0000771ce14cb000 from client 10
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0: GCVM_L2_PROTECTION_FAULT_STATUS:0x00841051
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          Faulty UTCL2 client ID: TCP (0x8)
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          MORE_FAULTS: 0x1
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          WALKER_ERROR: 0x0
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          PERMISSION_FAULTS: 0x5
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          MAPPING_ERROR: 0x0
+Dec 28 20:19:16 server kernel: amdgpu 0000:4a:00.0:          RW: 0x1
+== gpu proc
+== disk
+Filesystem                         Size  Used Avail Use% Mounted on
+/dev/mapper/ubuntu--vg-ubuntu--lv  466G  440G  4.5G  99% /
+tmpfs                               63G   17M   63G   1% /tmp
+/dev/mapper/ubuntu--vg-ubuntu--lv  466G  440G  4.5G  99% /
+== repo
+## perf/nemochonk-phase...contribution/perf/nemochonk-phase
+ M rdna3/nemochonk-tp/KRATER_OPTIMIZATION_MATRIX.md
+ M rdna3/nemochonk-tp/OPTIMIZATION_INVENTORY.md
+ M rdna3/nemochonk-tp/engine/src/nemochonk/hip/CMakeLists.txt
+ M rdna3/nemochonk-tp/engine/src/nemochonk/nc_engine.cu
+ M rdna3/nemochonk-tp/engine/src/nemochonk/nc_engine_tp.inc
+ M rdna3/nemochonk-tp/engine/src/nemochonk/nc_kernels.cu
+ M rdna3/nemochonk-tp/engine/src/nemochonk/nc_kernels.cuh
+ M rdna3/nemochonk-tp/tools/analyze_prefill_profile.py
+ M rdna3/nemochonk-tp/tools/krater_local_probe.py
+?? rdna3/nemochonk-tp/PHASE6.md
+?? rdna3/nemochonk-tp/PHASE6_PROGRESS.md
+?? rdna3/nemochonk-tp/engine/src/nemochonk/hip/nc_adaptive_bench.cpp
+?? rdna3/nemochonk-tp/engine/src/nemochonk/hip/nc_adaptive_dispatch_test.cpp
+?? rdna3/nemochonk-tp/engine/src/nemochonk/hip/nc_moe_plan_test.cpp
+?? rdna3/nemochonk-tp/engine/src/nemochonk/hip/nc_sparse_attention_test.cpp
+?? rdna3/nemochonk-tp/tools/phase6/
+?? rdna3/nemochonk-tp/tools/phase7/
+4fdb3674c64541003c285b8009976f42bb38bb38
+4fdb3674 docs(nemochonk): record final Phase 5 validation and benchmarks
+30bc75ed docs(nemochonk): record Phase 5 long-prompt baseline and profile
+9a6e7370 docs(nemochonk-tp): check time to GPU loss and Ubuntu kernel candidate
+6f5d4aa8 experimental(nemochonk): port native FP16 WMMA expert prefill
+== build dir
+-rwxrwxr-x 1 decode decode 5969416 Dec 28 21:56 /home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase7/ref-phase7-3ef7b6a5
+-rwxrwxr-x 1 decode decode 5996480 Dec 28 22:49 /home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/strata-nemochonk-pr
+8ea57eb976407dda012ef2cc4f69c47d0f5a9e44012585f697bd5fc7f5da11aa  /home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/strata-nemochonk-pr
+f0d6610a8f44a455e43263dff699cce2c7b993eb2e62653cf32a58d000e78412  /home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase7/ref-phase7-3ef7b6a5
+== model
+total 52131520
+-rw-rw-r-- 1 decode decode 44928319200 Dec 26 16:33 NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf
+-rw-rw-r-- 1 decode decode  8454223264 Dec 26 16:30 NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00002-of-00002.gguf
+-rw-rw-r-- 1 decode decode      114704 Dec 26 21:13 nemochonk.eprof
+== results
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/baseline_repeat2
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/fail_diag
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/final_postfix_candidate
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/final_profile_stats
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/final_profile_stats2
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/final_profile_stats3
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/final_profile_stats4
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/final_transfer_nocache
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/final_transfer_ref
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/gpu_smoke
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/gpu_smoke2
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/gpu_smoke3
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/gpu_smoke4
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/logit_diag
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/phase_reentry
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/plan_parity
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/profile_cpu_plan
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/profile_gpu_plan
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/profiles
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/real_logits
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/regression
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/regression_postfix
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/short_plan_parity
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase6/short_plan_parity2
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase7
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase7/bench_chunk8192
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase7/bench_final
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase7/bench_final_v2
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase7/profiles
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/phase7/retrieval_staged_wmma
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/prof-base-1k
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/prof-base-phase16k
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/prof-decode
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/prof-decode-final
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/prof-decode-p3
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/prof-decode-p4
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/prof-dense-256
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/prof-new-phase16k
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/q4nw
+/home/decode/AI/strata-rdna3/build-nemochonk-phase-compact/results-opt/vram

@@ -162,32 +162,56 @@ def make_case(family: str, length: int, placement: int, seed: int = 20261228):
     return prompt, answer, question
 
 
-def parse_metrics(stdout: str, stderr: str, expected: str, question: str):
-    text = stdout
-    if "[/THINK]" in text:
-        final = text.rsplit("[/THINK]", 1)[1]
+def parse_metrics(stdout: str, stderr: str, expected: str, question: str,
+                  gen_limit: int | None = None, rc: int = 0,
+                  timed_out: bool = False):
+    text = stdout.replace("\r\n", "\n")
+    has_open = "[THINK]" in text
+    close_pos = text.rfind("[/THINK]")
+    has_close = close_pos >= 0
+    if has_close:
+        reasoning_text = text[:close_pos]
+        final = text[close_pos + len("[/THINK]"):]
+    elif has_open:
+        reasoning_text = text.split("[THINK]", 1)[1]
+        final = ""
     else:
+        reasoning_text = ""
         final = text
     final_norm = final.strip().strip('"\'`').strip()
     words = re.findall(r"\S+", text)
     unique = len(set(words))
     repeat_ratio = (1.0 - unique / len(words)) if words else 0.0
     numeric_expected = expected.isdigit()
-    invalid = bool(numeric_expected and final_norm and not re.fullmatch(r"\d+", final_norm))
     m_tok = re.search(r"Prompt tokens \((\d+)\)", stderr)
     m_pp = re.search(r"\[nc\] pp: (\d+) tok in ([\d.]+)s \(([\d.]+) tok/s\) \| tg: (\d+) tok in [\d.]+s", stderr)
     m_chunk = re.search(r"chunk=(\d+)", stderr)
+    generated_tokens = int(m_pp.group(4)) if m_pp else None
+    reasoning_completed = bool(has_close or not has_open)
+    hit_limit = bool(gen_limit is not None and generated_tokens is not None
+                     and generated_tokens >= gen_limit)
+    completed_final_answer = bool(rc == 0 and not timed_out and reasoning_completed and final_norm)
+    strict_exact = bool(completed_final_answer and final_norm == expected)
+    invalid = bool(completed_final_answer and numeric_expected and final_norm
+                   and not re.fullmatch(r"\d+", final_norm))
     qtail = question.strip()
-    echo = qtail in stdout or (final_norm.startswith("What ") and "Hamburg" in final_norm)
+    echo = qtail in text or (final_norm.startswith("What ") and "Hamburg" in final_norm)
     return {
         "final_answer": final_norm[:160],
-        "exact_match": final_norm == expected,
+        "exact_match": strict_exact,
+        "strict_final_exact_match": strict_exact,
         "answer_present": expected in text,
+        "answer_present_anywhere": expected in text,
+        "answer_present_in_reasoning": expected in reasoning_text,
+        "completed_final_answer": completed_final_answer,
+        "reasoning_completed": reasoning_completed,
+        "output_truncated_by_generation_limit": bool(hit_limit or timed_out),
+        "hit_generation_limit": hit_limit,
         "prompt_echo": bool(echo),
         "invalid_output": bool(invalid),
         "empty_output": len(final_norm) == 0,
         "repeat_ratio": round(repeat_ratio, 4),
-        "generated_tokens": int(m_pp.group(4)) if m_pp else None,
+        "generated_tokens": generated_tokens,
         "prompt_tokens_engine": int(m_tok.group(1)) if m_tok else None,
         "prefill_s": float(m_pp.group(2)) if m_pp else None,
         "prefill_tps": float(m_pp.group(3)) if m_pp else None,
@@ -254,7 +278,8 @@ def main():
         prompt, expected, question = make_case(family, length, placement)
         sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         tag = f"{idx:03d}_{family}_L{length}_P{placement}"
-        if tag in existing and existing[tag].get("rc") == 0 and not existing[tag].get("timed_out"):
+        if tag in existing and existing[tag].get("rc") == 0 and not existing[tag].get("timed_out") \
+                and existing[tag].get("strict_final_exact_match", existing[tag].get("exact_match")):
             r = existing[tag]
             results.append(r)
             transcript.append(f"[{tag}] rc={r['rc']} exact={r['exact_match']} present={r['answer_present']} "
@@ -288,7 +313,8 @@ def main():
         (case_dir / "run.err").write_bytes(err)
         stdout = out.decode("utf-8", "replace")
         stderr = err.decode("utf-8", "replace")
-        met = parse_metrics(stdout, stderr, expected, question)
+        met = parse_metrics(stdout, stderr, expected, question,
+                            gen_limit=args.gen, rc=rc, timed_out=timed_out)
         rec = {
             "tag": tag, "family": family, "target_length": length,
             "placement_pct": placement, "prompt_sha256": sha,
@@ -297,16 +323,22 @@ def main():
             **met,
         }
         results.append(rec)
-        transcript.append(f"[{tag}] rc={rc} exact={met['exact_match']} present={met['answer_present']} "
-                          f"echo={met['prompt_echo']} tok={met['prompt_tokens_engine']} "
-                          f"pp={met['prefill_tps']} final={met['final_answer']!r}")
+        transcript.append(f"[{tag}] rc={rc} strict={met['strict_final_exact_match']} "
+                          f"present={met['answer_present_anywhere']} reasoning_complete={met['reasoning_completed']} "
+                          f"truncated={met['output_truncated_by_generation_limit']} echo={met['prompt_echo']} "
+                          f"tok={met['prompt_tokens_engine']} pp={met['prefill_tps']} final={met['final_answer']!r}")
         (out_dir / "results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(transcript[-1], flush=True)
     n = max(1, len(results))
     summary = {
         "cases": len(results),
-        "exact_match_rate": sum(r["exact_match"] for r in results) / n,
-        "answer_present_rate": sum(r["answer_present"] for r in results) / n,
+        "exact_match_rate": sum(r.get("strict_final_exact_match", r.get("exact_match", False)) for r in results) / n,
+        "strict_final_exact_match_rate": sum(r.get("strict_final_exact_match", r.get("exact_match", False)) for r in results) / n,
+        "completed_final_answer_rate": sum(r.get("completed_final_answer", False) for r in results) / n,
+        "reasoning_completed_rate": sum(r.get("reasoning_completed", False) for r in results) / n,
+        "truncated_by_generation_limit_rate": sum(r.get("output_truncated_by_generation_limit", False) for r in results) / n,
+        "answer_present_rate": sum(r.get("answer_present_anywhere", r.get("answer_present", False)) for r in results) / n,
+        "answer_present_in_reasoning_rate": sum(r.get("answer_present_in_reasoning", False) for r in results) / n,
         "prompt_echo_rate": sum(r["prompt_echo"] for r in results) / n,
         "invalid_output_rate": sum(r["invalid_output"] for r in results) / n,
         "empty_output_rate": sum(r["empty_output"] for r in results) / n,
