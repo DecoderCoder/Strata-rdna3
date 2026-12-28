@@ -552,6 +552,15 @@ row BF16 19.76/19.66/19.71/19.72/19.71 us; row Q8 17.15/16.21/18.13/18.14/
 worth changing activation numerics; the column zero-skip is the main lever.
 Row-Q8 is benchmark-only, not integrated.
 
+Round-23 Q4 plain activation-load experiment: replacing the plain
+`k_q4_gemv_256` activation `uint4/uint2` loads with `__ldg` gave **173.01
+tok/s** on a single raw256 run versus fused-kernel baseline median
+**173.10 tok/s** (range173.06–173.15): neutral within noise on this build
+(10.23 GiB? no change to bandwidth; compiler/cache behavior already near
+optimal for read-only activations). Reverted, no code shipped; Q4 plain
+remains the largest kernel class (~58% raw kernel time), but this micro-change
+is not a lever.
+
 Round-12 dispatch experiment: `--cuda-graph 1` (existing whole/segment graph
 replay path) on raw256 chunk192 gave **142.38 tok/s** versus ~170.9 with
 `--cuda-graph 0`, about **-17%**. Graph replay adds overhead/breaks the eager

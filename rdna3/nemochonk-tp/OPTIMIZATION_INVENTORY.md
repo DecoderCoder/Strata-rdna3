@@ -147,6 +147,9 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
 - **Direct peer multi-CTA producer epilogue**: 96-CTA ring 17.9–20.0 us vs
   mapped-host 13.45 us; not integrated. Single-CTA peer read 8.58 us stays a
   candidate for publish-only producer + consumer fusion.
+- **Q4 plain activation `__ldg`** (round 23): single raw256 173.01 tok/s vs
+  fused baseline median173.10 (neutral, within noise); reverted, no change.
+  Q4 plain micro-load change not a lever.
 - **CUDA/HIP graph replay** (round 12): `--cuda-graph 1` raw256 chunk192
   142.38 tok/s vs ~170.9 with graphs off (-17%); keep graph off, no change.
 - **Router top-k width variants** (round 4): existing warp opt-in 168.75
