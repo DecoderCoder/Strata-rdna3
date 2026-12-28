@@ -589,6 +589,9 @@ Validation:
   A 170.89/170.47/170.77 tok/s (median **170.77**),
   B 173.06/173.10/173.15 tok/s (median **173.10**) => **+2.33 tok/s /
   +1.36%**; every on run above every off run (`results-opt/phase3/widefuse_ab/`).
+- Round-21 default-path self-repeat (`STRATA_NC_DET_W2=1`, fused ON in both
+  runs, final binary, 890 positions): bit-identical, top1/5/10=1.0, KL0,
+  max abs logit diff0, CE/perplexity equal (`fused_self_detw2.json`).
 - `ctest`: 4/4 passed after the change.
 - End-to-end chat scenario (prompt1032+gen256, chunk192, MTP off, same fixture
   as `run_chat_final.sh`), single run with fused kernel:

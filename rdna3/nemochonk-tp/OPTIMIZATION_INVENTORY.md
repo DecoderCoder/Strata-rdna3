@@ -180,6 +180,8 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   173.06/173.10/173.15 (median173.10) => **+1.36%** (+2.33 tok/s), every on
   run faster than every off run. No accuracy change. Chat1032+256 single run:
   prefill1825.77 tok/s, decode170.15 tok/s (+1.64% vs prior167.41).
+  Round-21 fused-ON self-repeat `DET_W2=1` 890 positions deterministic
+  (KL0,maxabs0; `fused_self_detw2.json`).
 
 ## Partially implemented / experimental
 
