@@ -14,6 +14,8 @@ Phase 3 commits:
   accumulation, suite repeat/first-divergence reporting, decode profile parser
   and isolated communication/Q4 microbenchmarks.
 - `de47afec` add chunk 192 to the OOM fallback ladder before 128.
+- `25438c96` fuse M=1 Q4 activation prep into the GEMV kernel (bit-identical,
+  removes up to ~125 quantize launches per token/GPU; +1.9% raw decode).
 - This document and inventory update.
 
 ## 1. Priority 0: the TP2 large-payload all-reduce race
@@ -79,6 +81,43 @@ with known sums, both ranks verified exact, `bad=0`. `ctest` result: 4/4
 passed (`nc_tier_policy_test`, `nc_tp_phase_policy_test`, `nc_idx8_test`,
 `nc_tp_ar_stress`).
 
+## 1b. Fused M=1 Q4 activation prep (decode win)
+
+Trace category `act_prep` had 7,869 calls over 63 decode forwards (~125 per
+token on each GPU, avg 2.34 us GPU time). Most plain Q4 `M=1` projections
+launched `k_s8k_act_prep` immediately before `k_q4_gemv_256`. New
+`k_q4_gemv_256_prep<NW,FusedAr>` quantizes the BF16 activation into dynamic
+shared memory inside each GEMV CTA: the first `K/128` warps run the exact
+`quant128_warp<false>` code used by the standalone prep kernel, then all
+warps execute the unchanged per-row SWAR nibble unpack, `dp4a` chain and FP32
+scale accumulation. One kernel launch replaces two; `M>1`, `Out<T>` float and
+already-prepared activation paths are unchanged. Env
+`STRATA_NC_Q4_FUSED_PREP=0` restores the old two-launch path for A/B.
+The shared-memory footprint is `align16(K) + (K/128)*4` bytes (K<=3072 in the
+current dense projections, ~3.1 KiB max), well below the 32 KiB guard.
+
+Validation: `results-opt/phase3/fusedprep_bitexact.json` compares
+`STRATA_NC_DET_W2=1` with `STRATA_NC_Q4_FUSED_PREP=0` against `=1` on the full
+890-position suite: top-1/top-5/top-10 all 1.0, KL both directions 0.0, max
+abs logit difference 0.0, cross-entropy/perplexity identical. The specialized
+kernel covers both plain and `FusedAr` M=1 BF16-output paths, so the producer
+epilogue is exercised too.
+
+Three alternating raw256 pairs, final binary, resident chunk192, same env as
+the chunk A/B (`results-opt/phase3/fusedprep_ab/`,
+`run_fusedprep_ab.sh`; A = prep off, B = prep on):
+
+| Pair | Order | Off tok/s | On tok/s | Delta |
+|---:|---|---:|---:|---:|
+| 1 | A then B | 165.57 | 169.11 | +2.14% |
+| 2 | B then A | 165.81 | 168.89 | +1.86% |
+| 3 | A then B | 165.67 | 168.76 | +1.86% |
+| **Median** | | **165.67** | **168.89** | **+1.94%** |
+
+Prefill is untouched (`M>1` uses WMMA/S8K paths). `ctest` after the kernel
+change: 4/4 passed. Chat decode was not re-timed in this phase; the gain is
+on the shared M=1 Q4 path.
+
 ## 2. Critical-path profile at the fixed tree
 
 `rocprofv3 --kernel-trace --memory-copy-trace` on raw64 (`--ids 1,21424 --gen
@@ -138,8 +177,17 @@ buffer with mapped host flags, one CTA, separate output, 300 iterations:
 8.58/8.59 us, `bad=0` (fails if expected values changed). Raw peer reads are
 correct and ~4.9 us faster than the mapped-host path, but in-place overwrite
 needs a second handshake or partial-buffer ring; the integrated producer path
-is not changed in Phase 3. `nc_q4_ar_bench` is CPU-enqueue limited at these
-tiny shapes, so its wall numbers are not used as GPU compute times; the trace
+is not changed in Phase 3. `nc_tp_peer_bench` now also tests a producer-style
+multi-CTA epilogue (96 CTAs x 1024 threads, every CTA writes a slice of a
+4-slot partial ring, fences, bumps the counter; last CTA waits the peer flag
+and reads peer VRAM directly to a separate final buffer): device fence
+20.04/20.22 us, system fence 17.90/17.95 us for 6 KiB, `bad=0` with both.
+That is slower than the mapped-host fast protocol (13.45 us) and no better
+than the current fused-kernel average (~17.4 us on GPU1), so a direct-peer
+producer epilogue was rejected. The 8.58 us single-CTA peer read remains
+interesting only for a publish-only producer plus consumer-fused reduction
+with partial rings. `nc_q4_ar_bench` is CPU-enqueue limited at these tiny
+shapes, so its wall numbers are not used as GPU compute times; the trace
 above is authoritative for Q4.
 
 Ceiling estimate: 72 producer reductions/token x 13.5 us = ~0.97 ms/token,
@@ -203,7 +251,52 @@ remained 21.79 GiB/GPU (spill16 keeps 240 + stage 10 slots per layer). Rate-base
 chat run): gen/prompt tokens ~0.36 for spill256 versus resident chunk128 with
 decode 153.47 vs 165.97; using chunk192 resident raises the bar further.
 
-## 4. Not completed in Phase 3 / explicit follow-ups
+## 4. Krater prefill / methodology comparison (source study)
+
+The authoritative Krater copy is `analysis/krater` (full Windows engine);
+`src-krater` is the earlier Strata TP2 prototype, not the benchmarked engine.
+`analysis/krater/README.md` reports on one RX 7900 XTX, Ryzen 7 9800X3D,
+64 GB DDR5-6400, Windows 11, Adrenalin 26.12.1, ROCm 7.10, one streamed
+request at 128K context: Mistral 5 Nano 95B-A7B MXFP4 **160 tok/s generation
+with MTP/EAGLE-3 on**, **4,610 tok/s prompt at about 25K tokens**, TTFT 5.3 s.
+Those are author-reported figures from `docs/krater/benchmarks.md`, not ours.
+Mistral does not fit 24 GB VRAM with the dense weights, so Krater runs it as
+a hybrid: hot experts on the card, remaining experts in system RAM (README
+features), on a faster single-core desktop CPU than the server's Threadripper
+3970X; that is a different execution model from our dual-GPU TP2/EP2 all-VRAM
+resident/phase path.
+
+The prompt number uses `krater/bench.py` `read` task: concatenate
+`src/program/serve/{session_engine.cpp,batch_round.cpp,protocol.cpp}` x6,
+take `int(read*1.9)` characters on each side of a random 5-digit storage code
+in the middle, ask only for the number (max 500 new tokens, temperature 1.0,
+top_p 0.95 for Mistral), and report `prompt_tokens / time_to_first_streamed_
+token`; the write task is six prompts (two reasoning, new C++, edit a run's
+embedded C++ snippet which changes prefix, JSON, prose), 400 tokens each,
+temperature 1.0/top_p 0.95, client-timed from first to last streamed text
+chunk with `completion_tokens-1` divided by that span, averaged over total
+tokens/total seconds. The six tasks are therefore streamed-server and
+spec-decode numbers (160 includes the drafter), not raw64 greedy CLI decode.
+Our local comparable prompt measurements are raw prefill/tg CLI, MTP off:
+resident 1K/4K 1,528/1,485 (chunk128) or 1,730/1,715 (chunk192) tok/s;
+Phase 1 resident/phase 16K/28K/32K prefill 2,972/2,820/2,798 tok/s. The
+remaining ~1.55x to author 4,610 at ~25K is thus across engine build, OS/driver,
+single-card hybrid CPU/GPU vs two-card ROCm TP2, and prompt content. The actual
+six-task streamed benchmark and a 25K random-code retrieval run were not
+reproduced in this phase; no apples-to-apples Krater win is claimed.
+
+Column-major W2 source detail from `analysis/krater/src/kernels/cuda/mxfp4_col.cu`:
+the gfx11 kernel is guarded to rows=768, cols=4096 (our expert latent rows
+768, intermediate 4096), 32 waves/CTA, 128-row x 32-column cells of 2,176
+bytes (128 scale bytes + 32 columns x 64 packed bytes with rows j and j+64
+paired), one even share of 32-column cells per wave, activation-code byte
+nonzero mask per wave to skip whole empty cells, AMD `sudot4` and `ldexpf`
+with E8M0 exponents, partials [2 stripes x rows x 32 waves] reduced in shared.
+The host converter `mxfp4_rows_to_cols` requires 128-row stripes and the same
+row/scale source bytes. Our existing Strata row format is used by all seven
+W2 consumers; migrating it is still required as one change and was not done.
+
+## 5. Not completed in Phase 3 / explicit follow-ups
 
 - Column-major expert W2 striped 128-row x 32-column cell format with exact
   zero-column skipping: no migration and no isolated microbenchmark were run.
@@ -211,8 +304,8 @@ decode 153.47 vs 165.97; using chunk192 resident raises the bar further.
   prefill, MTP, phase reload, CPU fallback) still use the existing row layout.
 - Native gfx1100 M=1/prefill shared layouts beyond existing Phase 1/2 WMMA:
   not started; no second pool was added.
-- Krater prefill gap (~4.6K author-reported vs ~1.5–1.9K local): methodology
-  comparison and six-task/25K retrieval benchmark not rerun in this phase.
+- Krater six-task write and 25K random-code retrieval benchmarks were not
+  rerun (methodology and source comparison above only).
 - MTP/EAGLE-3 blend: untouched, remains off by default.
 - Consumer-fused direct-peer all-reduce + decoder ring: protocol measured,
   engine integration not done. Needs partial rings, publish-only epilogue and
@@ -220,7 +313,7 @@ decode 153.47 vs 165.97; using chunk192 resident raises the bar further.
 - Single-GPU equivalent, exclusive-GPU/interleaved timeline and per-layer
   hidden-tap capture: not measured; profile above is dual-GPU concurrent.
 
-## 5. Reproduction commands
+## 6. Reproduction commands
 
 Build (server, source tree synced at the fixed commit):
 
@@ -234,6 +327,23 @@ STRATA_NC_AR_SYNC=1 ./nc_tp_ar_stress 40 196608
 ./nc_tp_peer_bench 300
 ./nc_q4_ar_bench 1500
 ```
+
+Fused-prep bit-exactness (reference and candidate are the same binary with
+different per-side env):
+
+```
+.venv/bin/python rdna3/nemochonk-tp/tools/numerical_suite.py \
+  --reference build-nemochonk-phase-compact/strata-nemochonk-pr \
+  --candidate build-nemochonk-phase-compact/strata-nemochonk-pr \
+  --no-reference-repeat --skip-generation --chunk 128 \
+  --env STRATA_NC_DET_W2=1 \
+  --reference-env STRATA_NC_Q4_FUSED_PREP=0 --candidate-env STRATA_NC_Q4_FUSED_PREP=1 \
+  --workdir /tmp/ncsuite_fusedprep --report .../results-opt/phase3/fusedprep_bitexact.json
+```
+
+Fused-prep raw256 A/B pairs: script `run_fusedprep_ab.sh` in the server build
+`results-opt/` (env as chunk A/B, `STRATA_NC_Q4_FUSED_PREP=0|1`, chunk192,
+`--ids 1,21424 --gen 256`); logs in `results-opt/phase3/fusedprep_ab/`.
 
 Numerical suite (fixed default repeats and exact W2):
 

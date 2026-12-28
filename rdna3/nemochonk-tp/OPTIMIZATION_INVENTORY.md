@@ -60,6 +60,24 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   (2683/2746 tok/s) at chunk192 decode cost 153.47 vs 165.86 raw256 (decode
   measured at chunk128 with spill, not re-measured at 384/512). Adaptive
   recipe is env-selected; no silent precision/context reduction.
+- **Fused M=1 Q4 activation prep** (`25438c96`): `k_q4_gemv_256_prep`
+  quantizes BF16 activation into dynamic shared memory inside each GEMV CTA
+  with the exact `quant128_warp<false>`, removing separate
+  `k_s8k_act_prep` launches for plain and FusedAr M=1 BF16-output
+  projections. Bit-identical on 890 positions under `STRATA_NC_DET_W2=1`
+  (KL 0, max abs 0). Raw256 3 alternating pairs median 165.67 -> 168.89 tok/s
+  (+1.94%, each pair +1.86..+2.14%). `STRATA_NC_Q4_FUSED_PREP=0` restores
+  old path. Prefill untouched.
+- **Krater methodology/source comparison**: author 4,610 tok/s prompt is
+  single-card Windows hybrid CPU/GPU Mistral at ~25K via streamed bench.py
+  read task; 160 tok/s generation includes MTP/EAGLE-3. Local 1.7–3.0K
+  prefill and MTP-off decode are not apples-to-apples; six-task streamed and
+  25K retrieval not rerun. Column-major Krater W2 source analysed (768x4096,
+  128x32 cells, 2176 B, 32 waves, sudot4, zero-column mask); migration open.
+- **Direct peer multi-CTA producer test** (`nc_tp_peer_bench`): 96 CTA ring
+  epilogue 17.9–20.0 us vs mapped host 13.45 us; rejected producer-side
+  replacement. Single-CTA peer read 8.58 us remains candidate for future
+  publish-only + consumer-fused reduction.
 
 ## Partially implemented / experimental
 
