@@ -899,11 +899,15 @@ int main(int argc, char** argv) {
 
     NcEngine eng;
     bool eng_loaded = eng.load(opts, err);
-    while (!eng_loaded && (opts.max_chunk == 0 || opts.max_chunk > 64) &&
+    while (!eng_loaded &&
            (err.find("out of memory") != std::string::npos || err.find("cudaMalloc") != std::string::npos)) {
-        eng.unload();
         const int prev_chunk = (opts.max_chunk > 0) ? opts.max_chunk : 256;
-        const int next_chunk = (prev_chunk >= 256) ? 128 : 64;
+        int next_chunk = 0;
+        for (int cand : {192, 128, 64}) {
+            if (cand < prev_chunk) { next_chunk = cand; break; }
+        }
+        if (next_chunk == 0) break;
+        eng.unload();
         std::fprintf(stderr, "[nc] load out of memory at chunk %d; retrying with chunk %d (%s)\n",
                      prev_chunk, next_chunk, err.c_str());
         opts.max_chunk = next_chunk;
