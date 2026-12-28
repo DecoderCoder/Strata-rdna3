@@ -422,13 +422,22 @@ def main():
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                     help="extra environment for both binaries (repeatable)")
     ap.add_argument("--extra-reference-repeats", type=int, default=0)
+    ap.add_argument("--reference-env", action="append", default=[], metavar="KEY=VALUE")
+    ap.add_argument("--candidate-env", action="append", default=[], metavar="KEY=VALUE")
     args = ap.parse_args()
-    extra_env = {}
-    for item in args.env:
-        if "=" not in item:
-            ap.error(f"--env expects KEY=VALUE, got {item!r}")
-        k, v = item.split("=", 1)
-        extra_env[k] = v
+    def parse_env(items):
+        out = {}
+        for item in items:
+            if "=" not in item:
+                ap.error(f"env expects KEY=VALUE, got {item!r}")
+            k, v = item.split("=", 1)
+            out[k] = v
+        return out
+    extra_env = parse_env(args.env)
+    ref_env = dict(extra_env)
+    ref_env.update(parse_env(args.reference_env))
+    cand_env = dict(extra_env)
+    cand_env.update(parse_env(args.candidate_env))
     prompts = prompt_set()
     args.workdir.mkdir(parents=True, exist_ok=True)
     force_wy = not args.no_force_wy
@@ -439,19 +448,19 @@ def main():
         "extra_env": extra_env,
         "prompts": [{"label": l, "prefix": p} for l, _t, p in prompts],
     }
-    ref = run_teacher(args.reference, args.model, prompts, args.workdir, "reference", force_wy, args.det, args.chunk, extra_env=extra_env)
+    ref = run_teacher(args.reference, args.model, prompts, args.workdir, "reference", force_wy, args.det, args.chunk, extra_env=ref_env)
     copy_candidate = args.reference if (args.skip_candidate_repeat and args.candidate.resolve() == args.reference.resolve()) else args.candidate
-    cand = run_teacher(copy_candidate, args.model, prompts, args.workdir, "candidate", force_wy, args.det, args.chunk, extra_env=extra_env)
+    cand = run_teacher(copy_candidate, args.model, prompts, args.workdir, "candidate", force_wy, args.det, args.chunk, extra_env=cand_env)
     report["reference_positions"] = ref["total_pos"]
     report["candidate_positions"] = cand["total_pos"]
     report["candidate_vs_reference"] = compare_captures(ref, cand, prompts, "cand_ref")
     if args.reference_repeat:
-        ref2 = run_teacher(args.reference, args.model, prompts, args.workdir, "reference_repeat", force_wy, args.det, args.chunk, extra_env=extra_env)
+        ref2 = run_teacher(args.reference, args.model, prompts, args.workdir, "reference_repeat", force_wy, args.det, args.chunk, extra_env=ref_env)
         report["reference_repeat_vs_reference"] = compare_captures(ref, ref2, prompts, "ref_repeat")
         extra_refs = []
         for ri in range(args.extra_reference_repeats):
             rr = run_teacher(args.reference, args.model, prompts, args.workdir,
-                             f"reference_repeat{ri + 2}", force_wy, args.det, args.chunk, extra_env=extra_env)
+                             f"reference_repeat{ri + 2}", force_wy, args.det, args.chunk, extra_env=ref_env)
             extra_refs.append(compare_captures(ref, rr, prompts, f"ref_repeat{ri + 2}"))
         if extra_refs:
             report["extra_reference_repeats_vs_reference"] = extra_refs
@@ -468,9 +477,9 @@ def main():
         ]
         for name, temp, top_p, seed, ntok in modes:
             rag = run_generate(args.reference, args.model, gen_file, f"ref_{name}", args.workdir,
-                               temp, top_p, seed, ntok, force_wy, args.det, args.chunk, extra_env=extra_env)
+                               temp, top_p, seed, ntok, force_wy, args.det, args.chunk, extra_env=ref_env)
             cag = run_generate(args.candidate, args.model, gen_file, f"cand_{name}", args.workdir,
-                               temp, top_p, seed, ntok, force_wy, args.det, args.chunk, extra_env=extra_env)
+                               temp, top_p, seed, ntok, force_wy, args.det, args.chunk, extra_env=cand_env)
             per = {}
             exact = 0
             total_tokens = 0

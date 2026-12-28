@@ -40,6 +40,38 @@ __global__ void k_peer_ar(const uint4* local, const uint4* peer, uint4* out, int
         out[i] = make_uint4(a.x + ps[0], a.y + ps[1], a.z + ps[2], a.w + ps[3]);
     }
 }
+// Producer-style: every CTA writes its slice of local partial into a ring slot,
+// fences, bumps a counter; the last CTA waits for peer flag and reads the peer's
+// ring slot via direct peer-VRAM loads, then writes the sum to a separate output.
+__global__ void k_peer_multi(const uint4* local_src, uint4* my_ring, const uint4* peer_ring,
+                             uint4* out, int nv4, uint32_t* my_flag, const uint32_t* peer_flag,
+                             uint32_t* d_seq, uint32_t* d_counter, uint32_t* d_err, int sys_fence) {
+    __shared__ int s_last;
+    const int g = gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nv4; i += blockDim.x * g)
+        my_ring[i] = local_src[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (sys_fence) __threadfence_system(); else __threadfence();
+        const uint32_t old = atomicAdd(d_counter, 1u);
+        s_last = (old == (uint32_t)g - 1u);
+    }
+    __syncthreads();
+    if (!s_last) return;
+    if (threadIdx.x == 0) {
+        *d_counter = 0u;
+        const uint32_t s = *d_seq + 1u;
+        *d_seq = s;
+        st_rel(my_flag, s);
+        wait_flag(peer_flag, s, d_err);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < nv4; i += blockDim.x) {
+        const uint4 a = my_ring[i];
+        const volatile uint32_t* ps = reinterpret_cast<const volatile uint32_t*>(peer_ring + i);
+        out[i] = make_uint4(a.x + ps[0], a.y + ps[1], a.z + ps[2], a.w + ps[3]);
+    }
+}
 __global__ void k_fill(uint32_t* p, int n, uint32_t v) {
     for (int i = threadIdx.x + blockIdx.x * blockDim.x; i < n; i += blockDim.x * gridDim.x) p[i] = v + (uint32_t)i;
 }
@@ -108,5 +140,50 @@ int main(int argc, char** argv) {
     }
     std::printf("peer-read AR: iters=%d gpu0_us=%.2f gpu1_us=%.2f bad=%d\n",
                 iters, 1000.0 * ms[0] / iters, 1000.0 * ms[1] / iters, bad);
+    // Multi-CTA producer-style peer ring test, both device and system fences per CTA.
+    uint4* ring[2] = {nullptr, nullptr};
+    uint32_t* dcnt[2] = {nullptr, nullptr};
+    for (int r = 0; r < 2; ++r) {
+        check(cudaSetDevice(r), "set");
+        check(cudaMalloc(&ring[r], (size_t)4 * nv4 * 16), "ring");
+        check(cudaMemset(ring[r], 0, (size_t)4 * nv4 * 16), "zr");
+        check(cudaMalloc(&dcnt[r], 4), "cnt");
+        check(cudaMemset(dcnt[r], 0, 4), "zc");
+    }
+    for (int mode = 0; mode < 2; ++mode) {
+        for (int r = 0; r < 2; ++r) check(cudaSetDevice(r), "set");
+        for (int i = 0; i < 20; ++i)
+            for (int r = 0; r < 2; ++r) {
+                const size_t slot = (size_t)(i & 3) * nv4;
+                check(cudaSetDevice(r), "set");
+                k_peer_multi<<<96, 1024, 0, s[r]>>>((const uint4*)dl[r], ring[r] + slot, ring[r ^ 1] + slot,
+                    (uint4*)dout[r], nv4, df[r], df[r ^ 1], dseq[r], dcnt[r], derr[r], mode);
+            }
+        for (int r = 0; r < 2; ++r) check(cudaStreamSynchronize(s[r]), "warm multi");
+        for (int r = 0; r < 2; ++r) { check(cudaSetDevice(r), "set"); check(cudaEventRecord(e0[r], s[r]), "rec0"); }
+        for (int i = 0; i < iters; ++i)
+            for (int r = 0; r < 2; ++r) {
+                const size_t slot = (size_t)(i & 3) * nv4;
+                check(cudaSetDevice(r), "set");
+                k_peer_multi<<<96, 1024, 0, s[r]>>>((const uint4*)dl[r], ring[r] + slot, ring[r ^ 1] + slot,
+                    (uint4*)dout[r], nv4, df[r], df[r ^ 1], dseq[r], dcnt[r], derr[r], mode);
+            }
+        for (int r = 0; r < 2; ++r) { check(cudaSetDevice(r), "set"); check(cudaEventRecord(e1[r], s[r]), "rec1"); }
+        for (int r = 0; r < 2; ++r) {
+            check(cudaSetDevice(r), "set");
+            check(cudaStreamSynchronize(s[r]), "sync multi");
+            check(cudaEventElapsedTime(&ms[r], e0[r], e1[r]), "elapsed multi");
+            check(cudaMemcpy(r == 0 ? out0.data() : out1.data(), dout[r], (size_t)N32 * 4, cudaMemcpyDeviceToHost), "d2h multi");
+        }
+        int badm = 0;
+        for (int i = 0; i < N32; ++i) {
+            const uint32_t exp = 101u + 2u * (uint32_t)i;
+            if (out0[i] != exp || out1[i] != exp) ++badm;
+        }
+        std::printf("peer-multi %s: iters=%d gpu0_us=%.2f gpu1_us=%.2f bad=%d\n",
+                    mode ? "system_fence" : "device_fence", iters, 1000.0 * ms[0] / iters,
+                    1000.0 * ms[1] / iters, badm);
+        bad += badm;
+    }
     return bad == 0 ? 0 : 1;
 }

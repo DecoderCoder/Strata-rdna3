@@ -430,6 +430,106 @@ __global__ void __launch_bounds__(NW * 32, (NW <= 4) ? 4 : ((NW == 32) ? 1 : 2))
     if constexpr (FusedAr) nc_tp_producer_epilogue(ar);
 }
 
+// ---- M=1 Q4 GEMV with in-block activation prep (removes the separate quantize kernel launch).
+// Each warp quantizes its 128-wide K chunk(s) into shared memory with the exact same
+// quant128_warp<false> arithmetic as k_s8k_act_prep, then all warps run the unchanged
+// per-row dp4a/FP32 accumulation. Bit-identical output to prep+GEMV, one launch less.
+template <int NW, bool FusedAr>
+__global__ void __launch_bounds__(NW * 32, (NW == 32) ? 1 : 2) k_q4_gemv_256_prep(
+    const uint8_t* __restrict__ q, const __nv_bfloat16* __restrict__ sc,
+    const __nv_bfloat16* __restrict__ A,
+    int N, int K, __nv_bfloat16* __restrict__ y, NcTpProducerAr ar) {
+    extern __shared__ uint8_t smem[];
+    int8_t* xh = reinterpret_cast<int8_t*>(smem);
+    float* xsc = reinterpret_cast<float*>(smem + (((size_t)K + 15u) & ~size_t(15)));
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nch = K >> 7;
+    for (int ch = warp; ch < nch; ch += NW) {
+        const size_t off = (size_t)ch * 128u + (size_t)lane * 4u;
+        const uint2 raw = *reinterpret_cast<const uint2*>(A + off);
+        float v[4];
+        v[0] = __uint_as_float(raw.x << 16);
+        v[1] = __uint_as_float(raw.x & 0xffff0000u);
+        v[2] = __uint_as_float(raw.y << 16);
+        v[3] = __uint_as_float(raw.y & 0xffff0000u);
+        float s;
+        uint32_t wh, wl;
+        quant128_warp<false>(v, s, wh, wl);
+        *reinterpret_cast<uint32_t*>(xh + off) = wh;
+        if (lane == 0) xsc[ch] = s;
+    }
+    __syncthreads();
+    const int row = blockIdx.x * NW + warp;
+    const bool valid = row < N;
+    if (valid) {
+        float acc = 0.0f;
+        const int NIT = K >> 10;
+        const uint32_t* rowp = reinterpret_cast<const uint32_t*>(q + (size_t)row * (size_t)(K >> 1));
+        const __nv_bfloat16* rowsc = sc + (size_t)row * (size_t)(K >> 7);
+        for (int c = 0; c < NIT; ++c) {
+            const uint4 pw = __ldg(reinterpret_cast<const uint4*>(rowp + c * 128 + lane * 4));
+            const uint32_t slo0 = (pw.x & 0x0F0F0F0Fu) | ((((pw.x & 0x08080808u) >> 3)) * 0xF0u);
+            const uint32_t shi0 = ((pw.x >> 4) & 0x0F0F0F0Fu) | (((((pw.x >> 4) & 0x08080808u) >> 3)) * 0xF0u);
+            const uint32_t slo1 = (pw.y & 0x0F0F0F0Fu) | ((((pw.y & 0x08080808u) >> 3)) * 0xF0u);
+            const uint32_t shi1 = ((pw.y >> 4) & 0x0F0F0F0Fu) | (((((pw.y >> 4) & 0x08080808u) >> 3)) * 0xF0u);
+            const uint32_t slo2 = (pw.z & 0x0F0F0F0Fu) | ((((pw.z & 0x08080808u) >> 3)) * 0xF0u);
+            const uint32_t shi2 = ((pw.z >> 4) & 0x0F0F0F0Fu) | (((((pw.z >> 4) & 0x08080808u) >> 3)) * 0xF0u);
+            const uint32_t slo3 = (pw.w & 0x0F0F0F0Fu) | ((((pw.w & 0x08080808u) >> 3)) * 0xF0u);
+            const uint32_t shi3 = ((pw.w >> 4) & 0x0F0F0F0Fu) | (((((pw.w >> 4) & 0x08080808u) >> 3)) * 0xF0u);
+            const int blk = (c << 3) + (lane >> 2);
+            const float wsc = nc_bf16_to_f32_dev(__ldg(rowsc + blk));
+            const int8_t* xp = xh + (c << 10) + (lane << 5);
+            const uint4 a0 = *reinterpret_cast<const uint4*>(xp);
+            const uint4 a1 = *reinterpret_cast<const uint4*>(xp + 16);
+            int s = __dp4a((int)slo0, (int)a0.x, 0);
+            s = __dp4a((int)shi0, (int)a0.y, s);
+            s = __dp4a((int)slo1, (int)a0.z, s);
+            s = __dp4a((int)shi1, (int)a0.w, s);
+            s = __dp4a((int)slo2, (int)a1.x, s);
+            s = __dp4a((int)shi2, (int)a1.y, s);
+            s = __dp4a((int)slo3, (int)a1.z, s);
+            s = __dp4a((int)shi3, (int)a1.w, s);
+            acc = fmaf(wsc * xsc[blk], (float)s, acc);
+        }
+        int woff = NIT << 10;
+        if ((K - woff) >= 512) {
+            const uint2 pw = __ldg(reinterpret_cast<const uint2*>(rowp + (woff >> 3) + lane * 2));
+            const uint32_t slo0 = ((pw.x & 0x0F0F0F0Fu)) | ((((pw.x & 0x08080808u) >> 3)) * 0xF0u);
+            const uint32_t shi0 = (((pw.x >> 4) & 0x0F0F0F0Fu)) | (((((pw.x >> 4) & 0x08080808u) >> 3)) * 0xF0u);
+            const uint32_t slo1 = ((pw.y & 0x0F0F0F0Fu)) | ((((pw.y & 0x08080808u) >> 3)) * 0xF0u);
+            const uint32_t shi1 = (((pw.y >> 4) & 0x0F0F0F0Fu)) | (((((pw.y >> 4) & 0x08080808u) >> 3)) * 0xF0u);
+            const int blk = (woff >> 7) + (lane >> 3);
+            const float wsc = nc_bf16_to_f32_dev(__ldg(rowsc + blk));
+            const uint4 av = *reinterpret_cast<const uint4*>(xh + woff + (lane << 4));
+            int s = __dp4a((int)slo0, (int)av.x, 0);
+            s = __dp4a((int)shi0, (int)av.y, s);
+            s = __dp4a((int)slo1, (int)av.z, s);
+            s = __dp4a((int)shi1, (int)av.w, s);
+            acc = fmaf(wsc * xsc[blk], (float)s, acc);
+            woff += 512;
+        }
+        if (woff < K) {
+            const int base = woff + (lane << 3);
+            const uint32_t pw = __ldg(rowp + (woff >> 3) + lane);
+            const uint32_t lo0 = pw & 0x0F0F0F0Fu;
+            const uint32_t hi0 = (pw >> 4) & 0x0F0F0F0Fu;
+            const uint32_t slo = lo0 | (((lo0 & 0x08080808u) >> 3) * 0xF0u);
+            const uint32_t shi = hi0 | (((hi0 & 0x08080808u) >> 3) * 0xF0u);
+            const int blk = base >> 7;
+            const float wsc = nc_bf16_to_f32_dev(__ldg(rowsc + blk));
+            const uint2 av = *reinterpret_cast<const uint2*>(xh + base);
+            int s = __dp4a((int)slo, (int)av.x, 0);
+            s = __dp4a((int)shi, (int)av.y, s);
+            acc = fmaf(wsc * xsc[blk], (float)s, acc);
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (lane == 0) y[row] = nc_f32_to_bf16_dev(acc);
+    }
+    if constexpr (FusedAr) nc_tp_producer_epilogue(ar);
+}
+
 // ---- Prefill INT8 Tensor Core GEMM (sm_75 m8n8k16 / sm_80+ m16n8k32, 128x128x64, kGrpM=8 L2 swizzle) ----
 #if !defined(STRATA_USE_HIP)
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
@@ -1325,6 +1425,31 @@ inline void launch_q4_decode_impl(
     const NcTpProducerAr* ar, bool act_prepared = false) {
     int8_t* xh = reinterpret_cast<int8_t*>(act_scratch);
     float* xsc = reinterpret_cast<float*>(xh + (size_t)M * (size_t)K);
+    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+        static const bool fused_prep_on = [] {
+            const char* e = std::getenv("STRATA_NC_Q4_FUSED_PREP");
+            return !(e && *e) || std::atoi(e) != 0;
+        }();
+        const size_t prep_smem = (((size_t)K + 15u) & ~size_t(15)) + (size_t)(K >> 7) * 4u;
+        if (fused_prep_on && M == 1 && !act_prepared && A != nullptr &&
+            (K & 127) == 0 && K > 0 && prep_smem <= 32768u) {
+            const int ov = s8k::q4_nw_override();
+            const int nw = (ov == 4 || ov == 8 || ov == 16 || ov == 32) ? ov : 32;
+            const dim3 go((N + nw - 1) / nw);
+            const bool ar_on = (ar != nullptr && ar->enabled);
+#define NC_Q4_PREP_CASE(NWV) \
+            if (nw == (NWV)) { \
+                if (ar_on) s8k::k_q4_gemv_256_prep<(NWV), true><<<go, (NWV) * 32, (int)prep_smem, stream>>>(wq, wsc, A, N, K, C, *ar); \
+                else s8k::k_q4_gemv_256_prep<(NWV), false><<<go, (NWV) * 32, (int)prep_smem, stream>>>(wq, wsc, A, N, K, C, NcTpProducerAr{}); \
+                return; \
+            }
+            NC_Q4_PREP_CASE(4)
+            NC_Q4_PREP_CASE(8)
+            NC_Q4_PREP_CASE(16)
+            NC_Q4_PREP_CASE(32)
+#undef NC_Q4_PREP_CASE
+        }
+    }
     if (!act_prepared)
         s8k::k_s8k_act_prep<false><<<dim3(K >> 7, M), 32, 0, stream>>>(A, K, xh, nullptr, xsc);
     if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
