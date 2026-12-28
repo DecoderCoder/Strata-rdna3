@@ -6,6 +6,13 @@
 using namespace strata::nemochonk::phase_policy;
 
 int main() {
+    const std::vector<int> slots{7, 8, 9, 10, 0, 5, 6};
+    assert(reload_run(slots, 0, 2) == 2);
+    assert(reload_run(slots, 2, 2) == 2);
+    assert(reload_run(slots, 4, 2) == 1);
+    assert(reload_run(slots, 5, 2) == 2);
+    assert(reload_run(slots, 6, 2) == 1);
+    assert(reload_run({2}, 0, 1) == 1);
     // Measured clean target break-evens: rawprofile ~1026, trained chat ~785.
     const double raw_be = break_even_tokens(623.2, 141.82, 155.18);
     const double chat_be = break_even_tokens(622.6, 140.19, 157.72);

@@ -6,8 +6,19 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 namespace strata::nemochonk::phase_policy {
+
+// Consecutive host experts can share one DMA if the destination slots
+// are consecutive too. Stop at the boundary between the two VMM mappings.
+inline int reload_run(const std::vector<int>& slots, int first, int base_slots) {
+    const int end = static_cast<int>(slots.size());
+    const int limit = first < base_slots ? std::min(base_slots, end) : end;
+    int next = first + 1;
+    while (next < limit && slots[next] == slots[first] + (next - first)) ++next;
+    return next - first;
+}
 
 // Default policy constants (CPU-only, header-only, deterministic).
 constexpr int kDefaultExpectedTokensThreshold = 1050; // >= rawprofile break-even ~1026

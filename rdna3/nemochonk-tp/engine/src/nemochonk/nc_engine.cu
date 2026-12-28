@@ -4,6 +4,7 @@
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
 #include "nc_tier_policy.hpp"
+#include "nc_tp_phase_policy.hpp"
 #include "nc_tp_allreduce.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"

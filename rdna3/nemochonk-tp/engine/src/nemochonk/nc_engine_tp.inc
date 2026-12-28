@@ -923,6 +923,14 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         const char* e = std::getenv("STRATA_NC_TP_PHASE_RESIDENT");
         return e && *e && std::atoi(e) != 0;
     }();
+    if (impl_->tp_phase_requested && tp_spill_req == 0) {
+        err = "phase residency needs STRATA_NC_TP_SPILL > 0";
+        return false;
+    }
+    if (impl_->tp_phase_requested && opts.load_mtp) {
+        err = "phase residency resizes scratch to one row; disable MTP verification";
+        return false;
+    }
     impl_->tp_phase_krater_requested = [] {
         // Phase mode stays opt-in. Inside opt-in phase mode, the measured Krater
         // online decayed-LFU/admission/layer-weight policy is the default;
@@ -974,6 +982,11 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
             const char* stage_env = std::getenv("STRATA_NC_TP_SPILL_STAGE");
             const int stage_req = (stage_env && *stage_env) ? std::max(1, std::atoi(stage_env)) : cfg_.num_experts_per_tok;
             const int stage_slots = spill_req > 0 ? stage_req : 0;
+            if (spill_req > 0 && impl_->tp_phase_requested &&
+                (stage_slots < cfg_.num_experts_per_tok || stage_slots > spill_req)) {
+                lerr = "phase residency requires top-k <= STRATA_NC_TP_SPILL_STAGE <= spill";
+                return false;
+            }
             const int keep = local_E - spill_req;
             const int pool_slots = keep + stage_slots;
             m.tp_spill_count = spill_req;
@@ -2660,18 +2673,21 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
                 if (bw.moe.tp_phase_enabled) return bw.moe.eb.total();
         return 0;
     }();
+    const char* fast_env = std::getenv("STRATA_NC_TP_FAST_RELOAD");
+    const bool fast_reload = fast_env && std::atoi(fast_env) != 0;
     if (!tp_phase_resize_scratch(1, err)) return false;
     const auto t_shrink = std::chrono::steady_clock::now();
     for (int r = 0; r < TP; ++r) {
         NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
-        (void)cudaDeviceSynchronize();
+        NC_CUDA_CHECK(cudaDeviceSynchronize());
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // A conservative settle delay is retained for drivers with deferred frees.
+    if (!fast_reload) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     size_t free_min = static_cast<size_t>(-1);
     for (int r = 0; r < TP; ++r) {
         size_t fr = 0, tt = 0;
         NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
-        cudaMemGetInfo(&fr, &tt);
+        NC_CUDA_CHECK(cudaMemGetInfo(&fr, &tt));
         std::fprintf(stderr, "[nc-tp][phase] post-shrink rank=%d dev=%d free=%.3f GiB total=%.3f GiB\n",
                      r, impl_->gpus[(size_t)r].dev_id, fr / 1073741824.0, tt / 1073741824.0);
         if (r == 0) { free_after = fr; total_vram = tt; }
@@ -2815,7 +2831,23 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
             }
         }
     }
-    // Reload the resident cold subset as one contiguous H2D copy per layer/rank.
+    // Validate the entire plan before queuing DMA on either rank.
+    for (const auto& blocks : impl_->tp_blocks) {
+        for (const auto& bw : blocks) {
+            const auto& m = bw.moe;
+            if (!m.tp_phase_enabled || !m.tp_phase_policy_enabled) continue;
+            const auto& slots = m.tp_online_slot_hs;
+            if ((int)slots.size() != m.tp_phase_resident_cold ||
+                std::any_of(slots.begin(), slots.end(),
+                            [&](int hs) { return hs < 0 || hs >= m.tp_spill_count; })) {
+                err = "invalid Krater slot plan at phase decode entry";
+                return false;
+            }
+        }
+    }
+    // Each rank has its own pinned storage and copy stream. Submit both
+    // transfers before waiting, then publish the maps only after completion.
+    int reload_copies = 0;
     for (int r = 0; r < TP; ++r) {
         auto& g = impl_->gpus[(size_t)r];
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
@@ -2827,25 +2859,33 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
             if (resident_cold <= 0) continue;
             const size_t bytes = (size_t)resident_cold * eb;
             if (m.tp_phase_policy_enabled) {
-                for (int j = 0; j < resident_cold; ++j) {
-                    const int hs = (j < (int)m.tp_online_slot_hs.size()) ? m.tp_online_slot_hs[(size_t)j] : -1;
-                    if (hs < 0) {
-                        err = "krater online policy has empty cold slot at phase decode entry";
-                        return false;
-                    }
+                const auto& slots = m.tp_online_slot_hs;
+                for (int j = 0; j < resident_cold;) {
+                    const int run = fast_reload ? phase_policy::reload_run(slots, j, m.tp_spill_stage) : 1;
                     NC_CUDA_CHECK(cudaMemcpyAsync(m.gpu_slot_base(m.tp_spill_keep + j, m.eb),
-                                                  m.tp_host_spill + (size_t)hs * eb, eb,
+                                                  m.tp_host_spill + (size_t)slots[j] * eb, (size_t)run * eb,
                                                   cudaMemcpyHostToDevice, g.copy_stream));
+                    ++reload_copies;
+                    j += run;
                 }
             } else {
+                ++reload_copies;
                 NC_CUDA_CHECK(cudaMemcpyAsync(m.gpu_slot_base(m.tp_spill_keep, m.eb),
                                               m.tp_host_spill, bytes,
                                               cudaMemcpyHostToDevice, g.copy_stream));
             }
             reload_bytes += bytes;
         }
-        NC_CUDA_CHECK(cudaStreamSynchronize(g.copy_stream));
+        if (!fast_reload) NC_CUDA_CHECK(cudaStreamSynchronize(g.copy_stream));
     }
+    if (fast_reload) {
+        for (int r = 0; r < TP; ++r) {
+            auto& g = impl_->gpus[(size_t)r];
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            NC_CUDA_CHECK(cudaStreamSynchronize(g.copy_stream));
+        }
+    }
+    std::fprintf(stderr, "[nc-tp][phase] fast_reload=%d copies=%d\n", (int)fast_reload, reload_copies);
     // Build all-resident decode slot map: hot keeps its existing slot; cold at
     // keep + host_spill_index, contiguous over ring-stage slots + extension.
     for (int r = 0; r < TP; ++r) {
@@ -3252,10 +3292,10 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
             // Eager decode (T<=6 without graphs) OR High-Throughput 4-GPU Parallel Prefill (T>6)
             const bool use_fast_ar = (chunk <= 16) && (NcTpAllReduce::packed_fast_bytes((int64_t)chunk * L, (int64_t)chunk * H) <= NcTpAllReduce::FAST_MAX_BYTES);
             const bool spill_on = [] { const char* e = std::getenv("STRATA_NC_TP_SPILL"); return e && std::atoi(e) > 0; }();
-            const int spill_stage_cfg = [] {
-                const char* e = std::getenv("STRATA_NC_TP_SPILL_STAGE");
-                return (e && *e) ? std::max(1, std::atoi(e)) : 10;
-            }();
+            // Match the loader's default to avoid silently falling back to
+            // grouped prefill when the router selects more than ten experts.
+            const char* stage_env = std::getenv("STRATA_NC_TP_SPILL_STAGE");
+            const int spill_stage_cfg = stage_env && *stage_env ? std::max(1, std::atoi(stage_env)) : K;
             const bool spill_zc = spill_on && [] {
                 const char* e = std::getenv("STRATA_NC_SPILL_DECODE_ZC");
                 return e && std::atoi(e) != 0;
