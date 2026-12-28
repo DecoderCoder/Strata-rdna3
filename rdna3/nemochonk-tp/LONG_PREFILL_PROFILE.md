@@ -65,9 +65,9 @@ Total raw kernel sums include profiler-inflated kernel durations. The dominant
 real long-context costs at the fastest baseline are therefore dense Q4 WMMA
 (1.23 s per GPU), sparse attention (0.63 s per GPU), expert W2+W1 (~1.12 s per
 GPU), GDP (~0.53 s per GPU), and the sparse index triplet (scores+top-k+sort
-~1.04 s per GPU). Original chunk512 paid ~1.6 s extra per GPU in expert W-loop
-and GDP work because it executed many small chunk launches (7,206 W1/W2 calls
-versus 2,094 at chunk4096).
+~1.04 s per GPU). Original chunk512 paid roughly 2.5 s extra per GPU across
+expert W-loop and GDP categories because it executed many small chunk launches
+(7,206 W1/W2 calls versus 2,094 at chunk4096).
 
 ## Actual tensor shapes, calls and per-invocation time (fastest trace)
 

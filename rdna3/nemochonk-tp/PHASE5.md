@@ -212,9 +212,20 @@ GPU tests:
 ## 7. Numerical validation and rejected paths
 
 - `fp16_tile128` (mode 3, BF16 intermediate) passed greedy retrieval
-  (`34236`) and analytic GPU parity; its teacher-forced suite run is recorded
-  separately in the final validation section/artifact
-  (`results-opt/phase5/numerics_tile128.json` if completed).
+  (`34236`) and analytic GPU parity. Full 890-position teacher-forced run
+  (`numerics_tile128.json`, chunk4096/spill40/stage12/phase-off; candidate run
+  with `STRATA_NC_PREFILL_KERNEL=fp16_tile128` and tile128 min-count 0 to force
+  the path) measured: top-1 agreement **0.95169**, top-5/10 overlap
+  **0.7454/0.7530**, KL A↔B mean **0.0566 / 0.0528** (symmetric mean 0.1094,
+  p95 0.654, p99 2.126, max 4.562), mean absolute logit error **0.547**, p95
+  1.011, max **13.07**, CE delta -0.0133, perplexity 1.6635→1.6416. A repeat
+  run with a second reference capture (`numerics_tile128_repeats.json`) showed
+  mode3-vs-ref top-1 **0.95281**, KL sym mean **0.1566** (p95 0.716, max
+  14.74), mean abs error 0.602, CE delta -0.0031; **reference-vs-reference
+  noise** was already top-1 0.98202, KL sym mean **0.0456**, mean abs error
+  0.299, max 9.73. Thus mode3 changes numerics beyond repeated-reference noise
+  (≈3.4× symmetric KL) and is accepted only as an explicitly opt-in
+  experimental path, not default; quality is not claimed bit-parity.
 - `fp16_tile128_unrounded` (mode 4) failed greedy and temp=1.0 retrieval,
   producing `__0__`/repeated question or raw source output on real model,
   while passing the synthetic uniform analytic test and tile64 unrounded
@@ -223,10 +234,52 @@ GPU tests:
 - The benchmark tooling now separates deterministic greedy retrieval from
   stochastic temp=1.0 decode sampling; a stochastic miss is recorded, not
   silently converted to a pass.
-- Remaining requested validation (not completed): full 890-position numeric
-  suite if not finished, long-prefill teacher-forced extension, final
-  alternating A/B pairs for resident 1K/4K/8K, phase 16K/28.65K/32.7K, raw256/
-  raw1024/chat1036+256 and six-task generation fixture, and full final CTest.
+- Long-prefill positions in the 890-position suite: the `@prefix 4096`
+  prompt plus forced tile128 (`STRATA_NC_MOE_TILE128_MIN_COUNT=0`, chunk4096)
+  execute the new kernel on real weights; comparisons and repeat-noise are in
+  `numerics_tile128*.json` above. Additional dedicated long-prefill position
+  labels are not yet added to the suite harness.
+- **Full CTest**: `LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib:/opt/rocm/lib ctest
+  --output-on-failure` in `build-nemochonk-phase-compact` → **6/6 passed**
+  (`nc_tier_policy_test`, `nc_tp_phase_policy_test`, `nc_idx8_test`,
+  `nc_tp_ar_stress`, `nc_w2_prefill_test`, `nc_fp16_prefill_test`). Without
+  `LD_LIBRARY_PATH`, CTest's two standalone HIP tests fail to load
+  `libhipblas.so.3`; this is an environment invocation issue, not a kernel fail.
+
+### Final resident/decode/phase measurements (candidate default mode0)
+
+- Resident A/B against frozen `ref-fdce685c` (chunk256, `--bench --pp
+  1024,4096,8192 --tg0 --repeats1`; artifacts `final_ab_resident/`): two
+  complete pairs plus one valid sample per side were obtained; pair3 reference
+  and pair4 candidate hit the known VRAM-state auto fallback to chunk128
+  (~1528/1452 tok/s) and are recorded as fallback events, not valid pairs.
+  Valid chunk256 values: reference 1024/4096/8192 = 2494.35/2467.53/2397.89
+  tok/s median; candidate = 2493.62/2464.35/2395.08 tok/s median
+  (−0.03%/−0.13%/−0.12%, within run noise; default preserves Phase4 resident
+  performance, no gain claimed). Automatic OOM fallback activated correctly.
+- Final decode single runs (`final_decode/`): raw256 **170.93 tok/s**
+  (baseline172.49, −0.90%), raw1024 **169.39** (baseline170.62, −0.72%),
+  chat1032 prefill **2227.46 tok/s** / decode **168.11 tok/s**
+  (baseline chat decode168.87, −0.45%). These are single-run checks; slight
+  decreases are within the observed VRAM/run variance and default kernel path
+  is unchanged apart from the correctness fix for MT>1 W2.
+- Phase mode synthetic (`final_phase/`, chunk16384 spill72 stage16, repeats2):
+  16K **2905.9** (2905.87/2904.58), 28.65K **2781.4** (2781.43/2773.62),
+  32.7K **2754.9** (2754.86/2754.13) tok/s. These are lower than the historical
+  Phase4 phase numbers (3014.65/2944.37/2930.07) because the corrected valid
+  warp-private MT>1 W2 adds CTA barriers/shared activation; the old figures
+  were produced with the OOB MT>1 activation indexing and are not a valid
+  correctness-preserving target. No claim of phase speedup is made.
+- Final six-task write fixture (`final_writes/results_write.json`, temp1.0/
+  top_p0.95/gen400): decode 160.67/160.99/161.21/158.50/160.43/160.88 tok/s,
+  average **160.45 tok/s** vs Phase4's161.46 (−0.63%, run noise); edit-file
+  prompt prefill 2175.46 tok/s (old2183.31). All six returned rc=0, peak VRAM
+  23.964 GiB, RSS ~6.0 GiB.
+- Overall: default resident/decode behavior is preserved within noise; the
+  opt-in FP16 tile128 path gives the only measured long-prompt kernel win
+  (+7.3%) and is not enabled by default; mode4 is rejected; corrected MT>1 W2
+  fixes a real correctness bug at the cost of phase-mode throughput versus the
+  invalid historical numbers.
 
 ## 8. Hardware incident (server state)
 

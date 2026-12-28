@@ -68,11 +68,22 @@ Updated: 2026-12-28 (late)
 
 ## Pending validation / next actions
 
-- Finish 890-position teacher-forced numeric run for mode3 (rerun with
-  spill40/stage12/phase off env after first run OOM; job launched, collect and
-  record KL/top-k/logit/CE results). Extend with long-prefill positions.
-- Final alternating A/B matrix: resident1K/4K/8K, phase16K/28.65K/32.7K,
-  raw256/raw1024/chat1032+256, six-task fixture; full CTest; hardware telemetry.
+- 890-position teacher-forced mode3 completed (`numerics_tile128.json`):
+  top1 0.95169, KL sym mean0.1094, mean abs logit error0.547, max13.07, CE
+  delta -0.0133; repeat (`numerics_tile128_repeats.json`) mode3/ref top1
+  0.95281, KL sym0.1566, CE delta -0.0031 while ref self-repeat noise top1
+  0.98202, KL sym0.0456. Mode3 therefore changes numerics beyond noise and
+  remains opt-in experimental only. Long-prefill positions still pending.
+- Final validation recorded: CTest 6/6 with LD_LIBRARY_PATH; resident A/B
+  valid medians ref 2494.35/2467.53/2397.89 vs cand 2493.62/2464.35/2395.08
+  tok/s (two complete pairs + valid samples; one ref and one cand OOM-fallback
+  pairs recorded); decode raw256 170.93, raw1024 169.39, chat prefill2227.46/
+  decode168.11; phase 16K/28.65K/32.7K 2905.9/2781.4/2754.9 tok/s corrected;
+  six-task average160.45 tok/s and edit prefill2175.46; all artifacts under
+  results-opt/phase5/final_*.
+- Still pending: dedicated long-prefill position labels beyond the 890-position
+  prefix4096 run, root-cause mode4, hardware telemetry/monitoring, next-phase
+  denseQ4/sparse-indexer/attention/GDP/copy optimizations.
 - Root-cause/reject mode4 real-weight failure; next phase optimization targets
   dense Q4, DSA indexer/top-k/sort, attention, GDP, copy/host gaps (expert
   kernels alone cannot reach 4K/5.3s).
