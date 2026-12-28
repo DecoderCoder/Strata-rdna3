@@ -157,6 +157,15 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   all-gather, same sync count; full dense FFN replication only removes 4 of
   72 reductions for ~19 MiB/GPU extra and doubled dense compute.
 
+## Final regression gate (round 17)
+
+- Final binary tree `b6c3831d`: ctest 4/4 passed; default no-`--chunk` auto
+  load chunk192 in 26.40 s, raw128 170.89 tok/s, WALL27.63 s, no OOM; final
+  theoretical deterministic suite `STRATA_NC_DET_W2=1` on 890 positions
+  final-vs-itself: KL0.0, max abs0.0, top1/5/10 1.0, CE/perplexity equal
+  (`results-opt/phase3/final_detw2_self.json`). Production defaults unchanged
+  by rejected experiments.
+
 ## Partially implemented / experimental
 
 - Paged host KV and compact INT8 indexer are implemented and unit-tested but

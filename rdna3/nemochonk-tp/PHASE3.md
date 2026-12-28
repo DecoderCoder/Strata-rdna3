@@ -556,7 +556,32 @@ change shipped.
   exclusive-GPU/kernel-interleaved timeline remains not separately measured,
   and the profile is dual-GPU concurrent.
 
-## 6. Reproduction commands
+## 6. Final regression gate (round 17)
+
+On the final pushed binary (`b6c3831d` tree; source clean on server):
+
+- `ctest --output-on-failure` (HIP_VISIBLE_DEVICES=0,1): **4/4 passed**
+  (`nc_tier_policy_test`, `nc_tp_phase_policy_test`, `nc_idx8_test`,
+  `nc_tp_ar_stress`; GPU label 0.80 s).
+- Default no-`--chunk` auto load: `Loaded TP=2+EP=2 in 26.40s ... chunk=192`;
+  raw128 greedy decode `pp 2 tok ... tg 128 tok in 0.743s (170.89 tok/s)`,
+  100% VRAM expert hits, `WALL=27.63 s`, no OOM/fallback lines
+  (`results-opt/phase3/final_default_raw128.*`).
+- Numerical suite with `STRATA_NC_DET_W2=1`, final binary vs itself,
+  `--no-reference-repeat --skip-generation --chunk 128`, 890 positions:
+  top-1/top-5/top-10 = **1.0**, KL both directions **0.0**, max abs logit
+  diff **0.0**, CE/perplexity identical (`final_detw2_self.json`, capture
+  wall 37.2/37.1 s). This confirms fused activation prep, float extension,
+  auto-load/fallback changes and diagnostics did not perturb the validated
+  deterministic math path.
+
+Remaining open work is unchanged: production optimized column-major W2
+migration (prototype/high-sparsity validation done, not integrated), native
+gfx1100 layouts beyond current WMMA, and further prefill/Krater gap work.
+MTP/EAGLE, graph replay, naive/row-Q8/wide-norm experiments were measured
+and rejected; defaults stay unchanged.
+
+## 7. Reproduction commands
 
 Build (server, source tree synced at the fixed commit):
 
