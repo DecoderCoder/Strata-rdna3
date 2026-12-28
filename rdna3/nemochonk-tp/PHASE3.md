@@ -1,0 +1,266 @@
+# NemoChonk RDNA3 — Phase 3 correctness, profile and VRAM
+
+Base commit: `48e3a96b` on `perf/nemochonk-phase`. Hardware and environment are
+unchanged from Phase 2: 2x Radeon RX 7900 XTX (gfx1100), ROCm runtime under
+`/opt/rocm/core-10.2`, Release build, TP=2/EP=2, BF16 KV, MTP and CUDA graphs
+off, `STRATA_NC_DENSE_Q4=1 STRATA_NC_DENSE_Q8=1`, model GGUF read-only.
+Runtime library path: `LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib:/opt/rocm/lib`.
+
+Phase 3 commits:
+
+- `988725e3` fix TP2 large all-reduce peer-copy / in-place-add synchronization
+  and add `nc_tp_ar_stress` (ctest GPU label).
+- `13cafa6a` add independent `STRATA_NC_DET_W2` deterministic routed-W2
+  accumulation, suite repeat/first-divergence reporting, decode profile parser
+  and isolated communication/Q4 microbenchmarks.
+- `de47afec` add chunk 192 to the OOM fallback ladder before 128.
+- This document and inventory update.
+
+## 1. Priority 0: the TP2 large-payload all-reduce race
+
+`nc_ar_large_impl` (TP=2 branch in `nc_tp_allreduce.cuh`) launched two peer
+copies on `streams[0]`/`streams[1]`, each copying the peer's source slot into
+local scratch, then immediately launched the in-place add on the same streams.
+Nothing ordered stream 1's read of `ptrs[1]` before stream 0's add overwrote
+`ptrs[0]` (and symmetrically the other direction). The optional validation
+host sync hid this in validation mode. Normal decode/prefill runs could read a
+source slot after it had been replaced by a partial sum or a final sum.
+
+Fix: allocate one extra event per rank (`ev_copy_done[MAX_RANKS]`, timing
+disabled, created/destroyed with `ev_ready`). Each rank records the event after
+its peer copy; the add on stream `r` waits on the **peer's** copy-done event,
+which proves both peer-copy reads have completed before either source is
+overwritten. No host sync is added in the default fast path. The independent
+diagnostic env `STRATA_NC_AR_SYNC=1` still forces host synchronization after
+copies and after adds in this TP2 large path; default event synchronization is
+correct without it.
+
+Diagnostic switch for the other nondeterministic source:
+`STRATA_NC_DET_W2=1` makes T1 routed-expert W2 accumulation write per-task FP32
+partials and reduce them in fixed task order (`k_mxfp4_w2_accum_direct_t1_det`
+plus `k_mxfp4_reduce_t1_partials`, ~30 KiB scratch per rank). Default remains
+the existing atomic FP32 accumulation; the switch is independent of both
+`STRATA_NC_DETERMINISTIC_VALIDATE` and `STRATA_NC_AR_SYNC`.
+
+### Measured effect (890 teacher-forced positions, chunk 128, 6 prompts)
+
+All runs used the fixed binary, same model, `STRATA_NC_GDP_WY_MIN_T=128`,
+`STRATA_NC_GDP_SCAN=0`, generation skipped, logit captures under `/tmp`.
+Reports are retained in `results-opt/phase3/arfix_self.json` and
+`results-opt/phase3/detw2_self.json`.
+
+| Comparison | Top-1 agreement | Top-5 overlap | KL(a||b) mean | KL(a||b) max | Max abs logit |
+|---|---:|---:|---:|---:|---:|
+| Fixed default vs itself (independent repeat) | 0.998876 | 0.95640 | 0.000457 | 0.02738 | 6.755 |
+| Fixed default vs itself (second reference repeat) | 0.997753 | 0.95843 | 0.000456 | 0.02896 | 7.039 |
+| Fixed + `STRATA_NC_DET_W2=1` vs itself | **1.000000** | **1.000000** | **0.000000** | **0.000000** | **0.000** |
+
+The fixed default residual KL mean (~4.6e-4) is ~23x lower than the Phase 2
+same-binary reference-repeat noise (~1.08e-2, top-1 ~98.5–99.1%). The earlier
+noise was therefore dominated by the all-reduce race, not by atomicAdd.
+`STRATA_NC_DET_W2=1` makes two independent runs bit-identical, confirming the
+remaining small nondeterminism comes only from the atomic routed-W2 order.
+`detw2_self.json` has non-zero absolute cross-entropy (~0.3589) because it is
+compared against the default-atomic reference; its *delta* and every logit
+difference are zero.
+
+First logged top-1 flip in the fixed default repeats: prompt index 4
+(`structured`), position 360, target 1050, top-1 1588 vs 1980, symmetric KL
+0.00677. Worst KL positions were 847/851 near the end of that prompt (KL sym
+0.0641/0.0541). Per-layer hidden taps were not instrumented, so the exact
+first divergent layer is not claimed; the bit-exact `DET_W2` result isolates
+the divergence to T1 routed-expert W2 accumulation order, which means the
+first divergent hidden state is in the first executed MoE T1 W2 kernel of the
+token, before it can surface as a top-1 logit flip at position 360.
+
+Standalone test (`nc_tp_ar_stress`, 60 iterations in ctest; direct runs 100 and
+40 with `STRATA_NC_AR_SYNC=1`): 6 KiB F32 slices (N=196608 floats, 768 KiB)
+with known sums, both ranks verified exact, `bad=0`. `ctest` result: 4/4
+passed (`nc_tier_policy_test`, `nc_tp_phase_policy_test`, `nc_idx8_test`,
+`nc_tp_ar_stress`).
+
+## 2. Critical-path profile at the fixed tree
+
+`rocprofv3 --kernel-trace --memory-copy-trace` on raw64 (`--ids 1,21424 --gen
+64`, chunk 128). Raw data is in `results-opt/prof-decode-p3/`; summary in
+`results-opt/phase3/decode_profile.json`, produced by
+`tools/analyze_decode_profile.py`. Profiling adds host dispatch gaps; use
+kernel times and ratios, not the profiled wall rate. Unprofiled Phase 2
+raw64 median is 165.12 tok/s (63 decode forwards, ~6.2 ms/token).
+
+- Trace window 531.32 ms, 63 decode steps inferred (1,764 routed W1 calls/rank
+  = 28 MoE layers x 63), 105,990 kernel rows in window.
+- Agent 1 (GPU 0): union busy 387.17 ms, raw kernel sum 475.10 ms, same-GPU
+  multi-stream overlap 87.93 ms, idle/profiler gap 144.15 ms, 72.87% of the
+  profiled window. Agent 2 (GPU 1): union busy 329.52 ms, raw sum 404.89 ms,
+  overlap 75.37 ms, gap 201.80 ms, 62.02%. The ~58 ms extra gap on GPU 1 is
+  real imbalance; the rest of both gaps matches the ~144 ms profiler overhead.
+  GPU 0 is the critical path and is effectively saturated in unprofiled runs.
+
+Category sums across both agents (overlapping streams on one GPU are counted
+in the sum, so they add to raw kernel sum, not wall):
+
+| Category (both agents) | Sum ms | Share of raw kernel sum |
+|---|---:|---:|
+| Q4 GEMV producer-fused all-reduce (`<...,true>`) | 242.273 | 27.5% |
+| Q4 GEMV plain (`<...,false>`) | 229.036 | 26.0% |
+| Wide residual RMSNorm / write | 118.939 | 13.5% |
+| Routed expert W2 (`direct_t1`) | 73.844 | 8.4% |
+| Routed expert W1 (`direct_t1`) | 54.597 | 6.2% |
+| GDP recurrence/conv/norm | 39.168 | 4.4% |
+| Activation prep | 36.292 | 4.1% |
+| Router top-k | 35.471 | 4.0% |
+| Small/misc | 20.321 | 2.3% |
+| Attention/KV/indexer | 19.648 | 2.2% |
+
+GPU 0's fused Q4 kernel total is 163.33 ms over 4,531 calls (36.05 us avg)
+versus GPU 1's ~78.94 ms (17.4 us avg); plain Q4 is ~11.2 us avg on GPU 0.
+The long GPU 0 producer kernels are barrier wait time, not slower arithmetic:
+GPU 0 reaches the 72 producer reductions per token earlier and waits for
+GPU 1's per-layer expert imbalance / serial work. On GPU 1 the fused kernel is
+only ~6 us longer than plain; the standalone mapped-host protocol is ~13.5 us,
+partly overlapped by the last CTA's compute.
+
+### Isolated communication microbenchmarks
+
+`nc_tp_ar_bench` (warmed, 500 iterations; per-call GPU event elapsed):
+
+| Path | GPU0 us | GPU1 us |
+|---|---:|---:|
+| Fast mapped-host BF16 H=3072 (6 KiB) | 13.45 | 13.46 |
+| Fast mapped-host packed F32 L=768 + BF16 H=3072 (7.5 KiB) | 14.23 | 14.24 |
+| Raw bidirectional `cudaMemcpyPeerAsync` 6 KiB | 4.43 | 4.44 |
+| Large path peer-DMA + add kernel, 6 KiB BF16 | 32.86 | 32.86 |
+| Large path packed F32+BF16 (two sequential calls) | 60.47 | 60.47 |
+
+`nc_tp_peer_bench`: direct peer-VRAM kernel reads of the peer's local 6 KiB
+buffer with mapped host flags, one CTA, separate output, 300 iterations:
+8.58/8.59 us, `bad=0` (fails if expected values changed). Raw peer reads are
+correct and ~4.9 us faster than the mapped-host path, but in-place overwrite
+needs a second handshake or partial-buffer ring; the integrated producer path
+is not changed in Phase 3. `nc_q4_ar_bench` is CPU-enqueue limited at these
+tiny shapes, so its wall numbers are not used as GPU compute times; the trace
+above is authoritative for Q4.
+
+Ceiling estimate: 72 producer reductions/token x 13.5 us = ~0.97 ms/token,
+about 16% of the ~6.0 ms/token decode wall, if arithmetic were free and only
+mapped-host latency remained. Moving reductions into consumers with peer-VRAM
+reads (8.6 us protocol) is the most credible next communication win (~0.35 ms
+or ~6% before consumer-fusion overhead). Selective dense replication was
+analysed and rejected as a standalone win: mixer/FFN/mixer-output projections
+are K-sharded, so replicating only the output projection replaces a 6 KiB
+output reduce with a smaller input all-gather and does not reduce the 72
+synchronization points; full dense-FFN replication removes only 4 of 72
+reductions while doubling dense compute and adding ~19 MiB/GPU. Single-GPU
+equivalent and exclusive-GPU runs were not measured in this phase.
+
+## 3. VRAM, chunk 192 and minimal cold-expert spill
+
+Stage logs from the final binary explain the wall: at chunk 192, dense weights
+are accounted at 1.23 GiB/GPU and free VRAM after scratch is 22.39/22.38 GiB
+on GPU 0/1 (`[nc-tp] pre-scratch ... free`, `post-scratch ... free`). Resident
+expert pools are 28 layers x 816 MiB = 22.31 GiB/GPU, leaving only ~60–90 MiB
+of headroom after dense+KV+scratch. Allocation of the 816 MiB/layer slabs is
+then sensitive to fragmentation/runtime reservation; chunk 256 fails on both
+the reference `3f04ce37`+validation binary and the current binary, while
+chunk 192 succeeds cleanly and decodes at the same speed as chunk 128.
+The fallback ladder is now 192 -> 128 -> 64, so a failed 256/384/512 request
+lands on the fastest currently fitting resident chunk instead of 128.
+
+| Config | Loaded chunk | Prefill 1K tok/s | Prefill 4K tok/s | Raw256 decode tok/s | Expert VRAM/GPU |
+|---|---:|---:|---:|---:|---:|
+| Resident, Phase 2 baseline | 128 | 1527.57 | 1485.31 | 163.35 chat / 165.97 raw | 22.31 GiB |
+| Resident, Phase 3 | **192** | **1730.02** | **1715.14** | **165.86** (single raw256 load) | 22.31 GiB |
+| Resident request 256 | fallback 192/128 | — | — | OOM in 816 MiB slab (ref and cand) | — |
+| Spill 16, stage 10, profile mixed, chunk 128 | 128 | — | — | 153.47 | 21.79 GiB |
+| Spill 16, stage 10, profile mixed, chunk 256 | **256** | **1860.80** | **1896.86** | not re-measured at 256 | 21.79 GiB |
+| Spill 16, stage 10, profile mixed, chunk 384 | **384** | **2278.61** | **2492.91** | not re-measured at 384 | 21.79 GiB |
+
+`STRATA_NC_TP_SPILL=16 STRATA_NC_TP_SPILL_STAGE=10
+STRATA_NC_SPILL_DECODE_RING=1` with `--expert-profile
+tools/nemochonk.eprof.mixed` keeps 240 experts + 10 stage slots per layer
+(250 vs 256 slots) and frees 6 x 3.188 MiB x 28 = ~535 MiB/GPU. Stage 10 is
+>= top-k 10, so even a token selecting only spilled experts fits the stage ring
+without overflow. Profile hot coverage of top 240/256 per rank per layer is
+99.9626% (mixed profile); raw256 trial reported 100% VRAM hits with 0
+promotes, but decode still costs ~7.5% (153.47 vs 165.86 tok/s) from ring
+checks/rare host traffic/extra copy-stream work. This is a trade, not a decode
+win: for prompt-heavy requests the chunk256 prefill gain (+7.6% at 1K,
++10.6% at 4K over resident chunk192) and chunk384 gain (+31.7% at 1K,
++45.3% at 4K) can outweigh the decode loss; for raw short-prompt decode stay
+resident at 192. These chunk sweep cells are single benchmark runs (1K and 4K
+each measured once); they should be treated as scouting numbers until repeated
+in alternating pairs. Rate-based break-even (not a measured
+chat run): gen/prompt tokens ~0.36 for spill256 versus resident chunk128 with
+decode 153.47 vs 165.97; using chunk192 resident raises the bar further.
+
+## 4. Not completed in Phase 3 / explicit follow-ups
+
+- Column-major expert W2 striped 128-row x 32-column cell format with exact
+  zero-column skipping: no migration and no isolated microbenchmark were run.
+  All consumers (direct M=1, grouped small/batched, grouped scalar, WMMA
+  prefill, MTP, phase reload, CPU fallback) still use the existing row layout.
+- Native gfx1100 M=1/prefill shared layouts beyond existing Phase 1/2 WMMA:
+  not started; no second pool was added.
+- Krater prefill gap (~4.6K author-reported vs ~1.5–1.9K local): methodology
+  comparison and six-task/25K retrieval benchmark not rerun in this phase.
+- MTP/EAGLE-3 blend: untouched, remains off by default.
+- Consumer-fused direct-peer all-reduce + decoder ring: protocol measured,
+  engine integration not done. Needs partial rings, publish-only epilogue and
+  consumer kernels for BF16 wide_write and F32 latent RMSNorm.
+- Single-GPU equivalent, exclusive-GPU/interleaved timeline and per-layer
+  hidden-tap capture: not measured; profile above is dual-GPU concurrent.
+
+## 5. Reproduction commands
+
+Build (server, source tree synced at the fixed commit):
+
+```
+cmake --build /home/decode/AI/strata-rdna3/build-nemochonk-phase-compact --target strata-nemochonk-pr nc_tp_ar_stress -j 16
+cd /home/decode/AI/strata-rdna3/build-nemochonk-phase-compact
+LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib:/opt/rocm/lib HIP_VISIBLE_DEVICES=0,1 ctest --output-on-failure
+./nc_tp_ar_stress 100 196608
+STRATA_NC_AR_SYNC=1 ./nc_tp_ar_stress 40 196608
+./nc_tp_ar_bench 500
+./nc_tp_peer_bench 300
+./nc_q4_ar_bench 1500
+```
+
+Numerical suite (fixed default repeats and exact W2):
+
+```
+.venv/bin/python rdna3/nemochonk-tp/tools/numerical_suite.py \
+  --reference build-nemochonk-phase-compact/strata-nemochonk-pr \
+  --candidate build-nemochonk-phase-compact/strata-nemochonk-pr \
+  --extra-reference-repeats 1 --chunk 128 --skip-generation \
+  --workdir /tmp/ncsuite_arfix --report .../results-opt/phase3/arfix_self.json
+
+.venv/bin/python rdna3/nemochonk-tp/tools/numerical_suite.py \
+  --reference build-nemochonk-phase-compact/strata-nemochonk-pr \
+  --candidate build-nemochonk-phase-compact/strata-nemochonk-pr \
+  --no-reference-repeat --skip-generation --chunk 128 \
+  --env STRATA_NC_DET_W2=1 --workdir /tmp/ncsuite_detw2 \
+  --report .../results-opt/phase3/detw2_self.json
+```
+
+Profile raw64 (env matches Phase 2; script retained on server as
+`results-opt/run_prof_phase3.sh`):
+
+```
+rocprofv3 --kernel-trace --memory-copy-trace --output-format csv \
+  --output-directory results-opt/prof-decode-p3 -o raw64 -- \
+  ./strata-nemochonk-pr --model "$MODEL" --ids 1,21424 --gen 64 \
+  --gpus 2 --tp 2 --ctx 8192 --chunk 128 --mtp 0 --cuda-graph 0 \
+  --cpu-threads 32 --reasoning low --temp 0 --kv bf16
+.venv/bin/python .../tools/analyze_decode_profile.py \
+  --kernel-csv results-opt/prof-decode-p3/raw64_kernel_trace.csv \
+  --copy-csv results-opt/prof-decode-p3/raw64_memory_copy_trace.csv \
+  --json results-opt/phase3/decode_profile.json
+```
+
+Chunk192 bench/raw256 and spill commands: use `--chunk 192` with
+`STRATA_NC_TP_SPILL=0 STRATA_NC_TP_SPILL_STAGE=20`; for spill256 set
+`STRATA_NC_TP_SPILL=16 STRATA_NC_TP_SPILL_STAGE=10
+STRATA_NC_SPILL_DECODE_RING=1` and pass
+`--expert-profile tools/nemochonk.eprof.mixed`. Scripts/raw `.out/.err` remain
+in `results-opt/` and `results-opt/phase3/` on the server build share.

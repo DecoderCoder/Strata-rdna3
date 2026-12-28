@@ -1,4 +1,4 @@
-﻿# NemoChonk RDNA3 â€” Phase 2 decode, validation and VRAM
+# NemoChonk RDNA3 â€” Phase 2 decode, validation and VRAM
 
 This phase starts from `3f04ce37` on `perf/nemochonk-phase` and keeps all Phase 1
 prefill work. Hardware: 2x Radeon RX 7900 XTX (gfx1100), ROCm 7.17, Release
@@ -65,7 +65,9 @@ reference binary built from `3f04ce37` plus only the validation CLI changes
 (kernels identical). Reference and candidate differ only in Q4 decode tile and
 load/fallback changes.
 
-Reproducible scripts: `tools/phase2_ab.sh` (3 alternating raw256 pairs, raw1024, chat256, resident prefill) and `tools/phase2_five_loads.sh` (five clean raw64 loads).\n\n### Raw decode 256 (3 alternating A/B pairs)
+Reproducible scripts: `tools/phase2_ab.sh` (3 alternating raw256 pairs, raw1024, chat256, resident prefill) and `tools/phase2_five_loads.sh` (five clean raw64 loads).
+
+### Raw decode 256 (3 alternating A/B pairs)
 
 | Pair | Order | Reference tok/s | Candidate tok/s | Delta |
 |---:|---|---:|---:|---:|

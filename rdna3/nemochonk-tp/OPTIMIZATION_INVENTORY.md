@@ -32,6 +32,33 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   per-row dp4a and FP32 scale accumulation order. Measured raw256 ~159 ->
   ~166 tok/s (+4.3%).
 
+## Implemented in Phase 3
+
+- **TP2 large all-reduce race fix** (`988725e3`): per-rank copy-done events;
+  add stream waits on peer copy-done before overwriting either source. Removed
+  the source-overwrite race hidden by validation host sync. Independent
+  `STRATA_NC_AR_SYNC=1` diagnostic and `nc_tp_ar_stress` GPU test (`bad=0`).
+- **Independent deterministic W2 diagnostic** (`13cafa6a`):
+  `STRATA_NC_DET_W2=1` orders T1 routed W2 accumulation via per-task FP32
+  partials (~30 KiB scratch/GPU), separate from deterministic-validation and
+  AR sync switches. With fixed AR: default self-repeat KL mean 4.6e-4,
+  top-1 99.78–99.89%; with DET_W2 two independent 890-position runs are
+  bit-identical (KL 0, max abs diff 0). First default top-1 flip: structured
+  prompt position 360; remaining noise isolated to W2 atomic order.
+- **Critical-path and communication profile** (`13cafa6a`,
+  `tools/analyze_decode_profile.py`): current raw64 trace, per-agent union
+  busy/overlap/gaps and kernel categories; isolated mapped-host, peer-DMA,
+  direct peer-read and Q4 AR microbenchmarks. Mapped-host fast AR 13.45 us
+  (6 KiB), direct peer read 8.58 us; peer-DMA+add 32.86 us. No engine
+  communication redesign merged.
+- **VRAM/staging improvement** (`de47afec`): resident chunk 192 loads cleanly
+  (post-scratch free 22.39/22.38 GiB, expert pool 22.31 GiB/GPU), prefill
+  1730/1715 tok/s 1K/4K vs 1528/1485 at chunk 128; raw256 decode 165.86
+  unchanged within noise. Fallback ladder now 192 -> 128 -> 64. Minimal cold
+  spill 16/stage 10 with mixed profile frees ~535 MiB/GPU and enables chunk
+  256 (prefill 1861/1897 tok/s), at decode cost 153.47 vs 165.86 raw256.
+  Adaptive recipe is env-selected; no silent precision/context reduction.
+
 ## Partially implemented / experimental
 
 - Paged host KV and compact INT8 indexer are implemented and unit-tested but
@@ -75,7 +102,16 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   W2 consumer, including WMMA prefill and phase reload, together).
 - WMMA sparse attention/indexer for 64K+ contexts and real retrieval tests.
 - Fused producer/consumer cross-rank reductions beyond the existing fused
-  producer epilogue; more aggressive overlap of small TP2 messages.
+  producer epilogue: direct peer-VRAM reads measured at 8.58 us vs 13.45 us
+  mapped host for 6 KiB; consumer fusion with partial rings is the next
+  proposed change, not integrated. Selective dense replication was analysed
+  and deferred (does not cut sync count without doubling compute and VRAM).
+- Chunk 192 resident is the measured default sweet spot today (prefill +13%
+  vs 128, decode unchanged); chunk 256 resident still hits the 816 MiB slab
+  OOM. Spill16/stage10 enables 256 with ~22% prefill gain but ~7.5% decode
+  loss; choose per request mix, do not silently enable.
+- Column-major W2, native gfx1100 layouts, Krater prefill methodology re-run,
+  single-GPU equivalent, per-layer tap capture remain open.
 - Additional grouped-GEMM tile scheduling for uneven expert distributions.
 - AVX-512 CPU experts are not prioritized: GPU-side profiled expert kernels
   account for a small fraction of decode and no CPU expert execution is active
