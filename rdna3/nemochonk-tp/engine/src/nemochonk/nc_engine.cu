@@ -3727,7 +3727,9 @@ void NcEngine::unload() {
     impl_->eprof_path.clear();
     impl_->eprof_counts.clear();
     for (auto& g : impl_->gpus) {
-        if (g.copy_stream) { cudaSetDevice(g.dev_id); cudaStreamSynchronize(g.copy_stream); }
+        cudaSetDevice(g.dev_id);
+        if (g.stream) cudaStreamSynchronize(g.stream);
+        if (g.copy_stream) cudaStreamSynchronize(g.copy_stream);
     }
     for (auto& bw : impl_->blocks) {
         if (bw.moe.promo_ev) {
@@ -3780,12 +3782,23 @@ void NcEngine::unload() {
         for (auto& bw : impl_->tp_blocks[rr]) {
             if (bw.moe.ev_ring_copy_start) { cudaEventDestroy(bw.moe.ev_ring_copy_start); bw.moe.ev_ring_copy_start = nullptr; }
             if (bw.moe.ev_ring_copy_end) { cudaEventDestroy(bw.moe.ev_ring_copy_end); bw.moe.ev_ring_copy_end = nullptr; }
+            if (bw.moe.tp_host_spill) {
+                cudaFreeHost(bw.moe.tp_host_spill);
+                bw.moe.tp_host_spill = nullptr;
+            }
+            if (bw.moe.h_phase_stats) {
+                cudaFreeHost(bw.moe.h_phase_stats);
+                bw.moe.h_phase_stats = nullptr;
+            }
             if (bw.moe.h_tp_ring_stats) {
                 cudaFreeHost(bw.moe.h_tp_ring_stats);
                 bw.moe.h_tp_ring_stats = nullptr;
             }
         }
     }
+    impl_->tp_phase_krater_ext_plan.clear();
+    impl_->tp_phase_decode_active = false;
+    impl_->tp_phase_decode_tokens = 0;
     impl_->tp_blocks.clear();
     impl_->tp_gdp_states.clear();
     impl_->tp_dsa_caches.clear();

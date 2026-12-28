@@ -2702,8 +2702,10 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
         NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
         NC_CUDA_CHECK(cudaDeviceSynchronize());
     }
-    // A conservative settle delay is retained for drivers with deferred frees.
-    if (!fast_reload) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // ROCm can still report pre-shrink free memory on the second rank after
+    // device sync. Keep the same settle time for both reload paths so the
+    // extension budget is computed from the same amount of available VRAM.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     size_t free_min = static_cast<size_t>(-1);
     for (int r = 0; r < TP; ++r) {
         size_t fr = 0, tt = 0;
@@ -2771,7 +2773,7 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
     std::fprintf(stderr, "[nc-tp][phase] scratch shrink rank0: free_before=%.3f GiB free_after=%.3f GiB reclaimed=%.3f GiB "
                          "free_min=%.3f GiB max_ext_slots=%d chosen_ext_slots=%d all_cold_fit=%d safety_MiB=%zu Tmax=%d\n",
                  free_before / 1073741824.0, free_after / 1073741824.0,
-                 (double)(free_after - free_before) / 1073741824.0,
+                 ((double)free_after - (double)free_before) / 1073741824.0,
                  free_min / 1073741824.0, max_ext_slots, ext_total, (int)all_cold_fit,
                  (size_t)(decode_safety >> 20), opts_.max_chunk);
     uint64_t reload_bytes = 0, extend_bytes = 0;
