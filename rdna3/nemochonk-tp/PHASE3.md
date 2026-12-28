@@ -167,10 +167,16 @@ chunk 192 succeeds cleanly and decodes at the same speed as chunk 128.
 The fallback ladder is now 192 -> 128 -> 64, so a failed 256/384/512 request
 lands on the fastest currently fitting resident chunk instead of 128.
 
+Chunk 128 vs 192 decode A/B, three alternating raw256 pairs on the final
+binary (`results-opt/phase3/chunk_ab/`, script `run_chunk_ab.sh`; order A=128,
+B=192): pair 1 165.47 vs 165.82; pair 2 (B then A) 165.78 vs 165.75; pair 3
+166.00 vs 165.79 tok/s. Medians **165.75 vs 165.79 tok/s (+0.02%, neutral)**.
+All six loads reported chunk 128 or 192 as requested, 100% VRAM expert hits.
+
 | Config | Loaded chunk | Prefill 1K tok/s | Prefill 4K tok/s | Raw256 decode tok/s | Expert VRAM/GPU |
 |---|---:|---:|---:|---:|---:|
 | Resident, Phase 2 baseline | 128 | 1527.57 | 1485.31 | 163.35 chat / 165.97 raw | 22.31 GiB |
-| Resident, Phase 3 | **192** | **1730.02** | **1715.14** | **165.86** (single raw256 load) | 22.31 GiB |
+| Resident, Phase 3 | **192** | **1730.02** | **1715.14** | **165.79** (median, 3 alternating pairs) | 22.31 GiB |
 | Resident request 256 | fallback 192/128 | — | — | OOM in 816 MiB slab (ref and cand) | — |
 | Spill 16, stage 10, profile mixed, chunk 128 | 128 | — | — | 153.47 | 21.79 GiB |
 | Spill 16, stage 10, profile mixed, chunk 256 | **256** | **1860.80** | **1896.86** | not re-measured at 256 | 21.79 GiB |

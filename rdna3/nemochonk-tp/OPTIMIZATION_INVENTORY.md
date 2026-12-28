@@ -53,8 +53,8 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   communication redesign merged.
 - **VRAM/staging improvement** (`de47afec`): resident chunk 192 loads cleanly
   (post-scratch free 22.39/22.38 GiB, expert pool 22.31 GiB/GPU), prefill
-  1730/1715 tok/s 1K/4K vs 1528/1485 at chunk 128; raw256 decode 165.86
-  unchanged within noise. Fallback ladder now 192 -> 128 -> 64. Minimal cold
+  1730/1715 tok/s 1K/4K vs 1528/1485 at chunk 128; raw256 decode median
+  165.79 vs 165.75 tok/s in 3 alternating pairs (neutral +0.02%). Fallback ladder now 192 -> 128 -> 64. Minimal cold
   spill 16/stage 10 with mixed profile frees ~535 MiB/GPU and enables chunk
   256 (prefill 1861/1897 tok/s), chunk384 (2279/2493 tok/s) and chunk512
   (2683/2746 tok/s) at chunk192 decode cost 153.47 vs 165.86 raw256 (decode
