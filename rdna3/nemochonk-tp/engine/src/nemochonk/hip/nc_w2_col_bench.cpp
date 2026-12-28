@@ -69,6 +69,63 @@ __global__ void __launch_bounds__(128, 4) k_w2_row(
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane == 0) atomicAdd(&accum[row], acc * topk_wts[task]);
 }
+// Row-major layout with Q8_0 activation and AMD packed sudot4: no weight
+// layout migration, same 32-weight blocks, 8 dot4 products instead of 32 BF16
+// FMAs. This measures whether packed INT8 math helps even without zero skipping.
+#if defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ uint32_t spread4(uint32_t n16) {
+    const uint32_t x = n16 & 0xFFFFu;
+    return (x & 0x000Fu) | ((x & 0x00F0u) << 4) | ((x & 0x0F00u) << 8) | ((x & 0xF000u) << 12);
+}
+__device__ __forceinline__ uint32_t twice_row(uint32_t n) {
+    const uint32_t mag = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, n & 0x07070707u);
+    const uint32_t neg = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, n & 0x07070707u);
+    const uint32_t s = n & 0x08080808u, m = (s << 5) - (s >> 3);
+    return (neg & m) | (mag & ~m);
+}
+#endif
+__global__ void __launch_bounds__(128, 4) k_w2_row_q8(
+    const uint8_t* __restrict__ hq, const uint8_t* __restrict__ pool,
+    size_t eb, size_t off_w2, size_t off_s2, const int32_t* topk_ids,
+    const float* topk_wts, float* accum, int exp_start, int exp_end,
+    int latent_dim, int inter_dim) {
+#if defined(__HIP_PLATFORM_AMD__)
+    const int task = blockIdx.y;
+    const int e = topk_ids[task];
+    if (e < exp_start || e >= exp_end) return;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + wid;
+    if (row >= latent_dim) return;
+    const uint8_t* base = pool + (size_t)(e - exp_start) * eb;
+    const int nb = inter_dim >> 5;
+    const uint32_t* wp = reinterpret_cast<const uint32_t*>(base + off_w2 + (int64_t)row * (inter_dim >> 1));
+    const uint8_t* sp = base + off_s2 + (int64_t)row * nb;
+    const uint8_t* hqrow = hq + (size_t)task * (size_t)nb * 36u;
+    float acc = 0.0f;
+    for (int blk = lane; blk < nb; blk += 32) {
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wp + blk * 4));
+        const uint8_t* h = hqrow + (size_t)blk * 36u;
+        const uint16_t hbits = *reinterpret_cast<const uint16_t*>(h);
+        const float sa = __half2float(__ushort_as_half(hbits));
+        const uint32_t* codes = reinterpret_cast<const uint32_t*>(h + 4);
+        int sum = 0;
+        const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+        for (int q4 = 0; q4 < 4; ++q4) {
+            const uint32_t wlo = twice_row(spread4(ww[q4] & 0xFFFFu));
+            const uint32_t whi = twice_row(spread4(ww[q4] >> 16));
+            sum = __builtin_amdgcn_sudot4(true, wlo, true, codes[2 * q4], sum, false);
+            sum = __builtin_amdgcn_sudot4(true, whi, true, codes[2 * q4 + 1], sum, false);
+        }
+        const float wscale = e8m0_to_f32(__ldg(sp + blk));
+        acc = fmaf((float)sum * 0.5f, wscale * sa, acc);
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) atomicAdd(&accum[row], acc * topk_wts[task]);
+#endif
+}
+
 // Column-major prototype: cell = 128 rows x 32 cols = 128 scale bytes + 32*64 weight bytes = 2176 B.
 // One CTA per (task, 128-row stripe): 128 threads, one output row per thread.
 // All threads share the same activation column, so exact BF16 zeros skip uniformly
@@ -343,10 +400,15 @@ int main(int argc, char** argv) {
             k_w2_col_opt<<<dim3(latent / 128, K), 1024, 0, stream>>>(d_col, col_eb, d_hq, d_ids, d_wts,
                 d_acc, 0, E, latent, inter);
         };
-        for (int w = 0; w < 20; ++w) { launch_row(); launch_col(); launch_col_opt(); }
+        auto launch_row_q8 = [&]() {
+            check(cudaMemsetAsync(d_acc, 0, (size_t)latent * 4, stream), "z3");
+            k_w2_row_q8<<<grow, 128, 0, stream>>>(d_hq, d_row, row_eb, 0, row_packed_per,
+                d_ids, d_wts, d_acc, 0, E, latent, inter);
+        };
+        for (int w = 0; w < 20; ++w) { launch_row(); launch_col(); launch_col_opt(); launch_row_q8(); }
         check(cudaStreamSynchronize(stream), "warm");
-        float ms_row = 0, ms_col = 0, ms_opt = 0;
-        std::vector<float> out_row(latent), out_col(latent), out_opt(latent);
+        float ms_row = 0, ms_col = 0, ms_opt = 0, ms_rq = 0;
+        std::vector<float> out_row(latent), out_col(latent), out_opt(latent), out_rq(latent);
         check(cudaEventRecord(e0, stream), "r0");
         for (int i = 0; i < iters; ++i) launch_row();
         check(cudaEventRecord(e1, stream), "r1");
@@ -365,7 +427,13 @@ int main(int argc, char** argv) {
         check(cudaStreamSynchronize(stream), "so");
         check(cudaEventElapsedTime(&ms_opt, e0, e1), "eo");
         check(cudaMemcpy(out_opt.data(), d_acc, (size_t)latent * 4, cudaMemcpyDeviceToHost), "oo");
-        double max_abs = 0, max_rel = 0, opt_abs = 0, opt_rel = 0;
+        check(cudaEventRecord(e0, stream), "q0");
+        for (int i = 0; i < iters; ++i) launch_row_q8();
+        check(cudaEventRecord(e1, stream), "q1");
+        check(cudaStreamSynchronize(stream), "sq");
+        check(cudaEventElapsedTime(&ms_rq, e0, e1), "eq");
+        check(cudaMemcpy(out_rq.data(), d_acc, (size_t)latent * 4, cudaMemcpyDeviceToHost), "oq");
+        double max_abs = 0, max_rel = 0, opt_abs = 0, opt_rel = 0, rq_abs = 0, rq_sq = 0;
         double sq_ref = 0, sq_err = 0, row_peak = 0;
         for (int i = 0; i < latent; ++i) {
             double ad = std::fabs((double)out_row[i] - (double)out_col[i]);
@@ -377,11 +445,14 @@ int main(int argc, char** argv) {
             sq_ref += (double)out_row[i] * (double)out_row[i];
             sq_err += (double)((double)out_row[i] - (double)out_opt[i]) * ((double)out_row[i] - (double)out_opt[i]);
             row_peak = std::max(row_peak, std::fabs((double)out_row[i]));
+            rq_abs = std::max(rq_abs, std::fabs((double)out_row[i] - (double)out_rq[i]));
+            rq_sq += (double)((double)out_row[i] - (double)out_rq[i]) * ((double)out_row[i] - (double)out_rq[i]);
         }
-        std::printf("zeros=%.2f row_us=%.2f col_naive_us=%.2f col_opt_us=%.2f opt_speedup=%.2fx opt_abs=%.3g opt_relmax=%.3g opt_rms_rel=%.3g row_peak=%.3g naive_abs=%.3g\n",
-                    zfrac, 1000.0 * ms_row / iters, 1000.0 * ms_col / iters, 1000.0 * ms_opt / iters,
-                    ms_row / std::max(ms_opt, 1e-9f), opt_abs, opt_rel,
-                    std::sqrt(sq_err / std::max(sq_ref, 1e-30)), row_peak, max_abs);
+        std::printf("zeros=%.2f row_us=%.2f row_q8_us=%.2f row_q8_speedup=%.2fx row_q8_rms_rel=%.3g row_q8_abs=%.3g | col_opt_us=%.2f opt_speedup=%.3fx opt_rms_rel=%.3g | col_naive_us=%.2f\n",
+                    zfrac, 1000.0 * ms_row / iters, 1000.0 * ms_rq / iters,
+                    ms_row / std::max(ms_rq, 1e-9f), std::sqrt(rq_sq / std::max(sq_ref, 1e-30)), rq_abs,
+                    1000.0 * ms_opt / iters, ms_row / std::max(ms_opt, 1e-9f),
+                    std::sqrt(sq_err / std::max(sq_ref, 1e-30)), 1000.0 * ms_col / iters);
     }
     return 0;
 }
