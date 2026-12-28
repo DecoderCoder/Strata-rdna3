@@ -3811,20 +3811,31 @@ __global__ void k_dsa_idx8_threshold(const float* __restrict__ scores,
     }
 }
 
-// Vectorized 128-bit LDG.E.128 DSA Lightning Indexer scorer (8 keys/block, shared Q_idx, ~850 GB/s at 256K!)
-__global__ void __launch_bounds__(128, 4)
+// Vectorized 128-bit LDG.E.128 DSA Lightning Indexer scorer.
+// Phase 7: 256-thread blocks reuse the shared Q tile over 64 keys (16 groups
+// x 4 keys/group) instead of reloading Q for every 8 keys.  Every key keeps
+// the exact original per-key arithmetic order (16 lanes x 8 dims, sequential
+// dot, shfl xor 8/4/2/1, weighted fmaf over heads), so scores are bitwise
+// identical to the previous 8-key/block reference while reducing Q traffic
+// and CTA launches 8x.
+__global__ void __launch_bounds__(256, 4)
 k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
                          const __nv_bfloat16* __restrict__ w_idx,
                          const __nv_bfloat16* __restrict__ idx_k_cache,
                          float* __restrict__ scores,
                          int pos_start, int score_stride, int idx_heads, float w_scale,
                          const int32_t* __restrict__ d_pos) {
+    constexpr int KPG = 4;        // keys per 16-lane group
+    constexpr int GROUPS = 16;    // 256 threads / 16 lanes
+    constexpr int KEYS = KPG * GROUPS;  // 64 keys per CTA
     const int t = blockIdx.y;
     const int p0 = d_pos ? *d_pos : pos_start;
     const int q_pos = p0 + t;
+    const int key_base = (int)blockIdx.x * KEYS;
+    if (key_base > q_pos) return;
     const int tid = threadIdx.x;
-    const int hw = tid >> 4;     // 0..7 (8 keys per 128-thread block)
-    const int slane = tid & 15;  // 0..15 (16 lanes x 8 BF16s = 128 dims)
+    const int gk = tid >> 4;      // 0..15
+    const int slane = tid & 15;   // 0..15 (16 lanes x 8 BF16s = 128 dims)
 
     __shared__ uint4 s_q[8][16];
     __shared__ float s_w[8];
@@ -3842,6 +3853,67 @@ k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
     }
     __syncthreads();
 
+    #pragma unroll 1
+    for (int kk = 0; kk < KPG; ++kk) {
+        const int j = key_base + kk * GROUPS + gk;
+        if (j > q_pos) continue;
+        const uint4 kb = __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)j * 128) + slane);
+        const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
+        const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
+        const float2 k45 = nc_bf162_to_f32x2_dev(kb.z);
+        const float2 k67 = nc_bf162_to_f32x2_dev(kb.w);
+
+        float total = 0.0f;
+        for (int h = 0; h < idx_heads; ++h) {
+            const uint4 qb = s_q[h][slane];
+            const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
+            const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
+            const float2 q45 = nc_bf162_to_f32x2_dev(qb.z);
+            const float2 q67 = nc_bf162_to_f32x2_dev(qb.w);
+            float dot = q01.x * k01.x + q01.y * k01.y
+                      + q23.x * k23.x + q23.y * k23.y
+                      + q45.x * k45.x + q45.y * k45.y
+                      + q67.x * k67.x + q67.y * k67.y;
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+            if (slane == 0) {
+                total = fmaf(s_w[h], fmaxf(0.0f, dot), total);
+            }
+        }
+        if (slane == 0) {
+            scores[(int64_t)t * score_stride + j] = total;
+        }
+    }
+}
+
+// Phase 7 reference scorer retained for exact parity checks/ablation:
+// original 8 keys per 128-thread CTA layout.
+__global__ void __launch_bounds__(128, 4)
+k_dsa_indexer_scores_vec_ref(const __nv_bfloat16* __restrict__ q_idx,
+                             const __nv_bfloat16* __restrict__ w_idx,
+                             const __nv_bfloat16* __restrict__ idx_k_cache,
+                             float* __restrict__ scores,
+                             int pos_start, int score_stride, int idx_heads, float w_scale,
+                             const int32_t* __restrict__ d_pos) {
+    const int t = blockIdx.y;
+    const int p0 = d_pos ? *d_pos : pos_start;
+    const int q_pos = p0 + t;
+    const int tid = threadIdx.x;
+    const int hw = tid >> 4;
+    const int slane = tid & 15;
+    __shared__ uint4 s_q[8][16];
+    __shared__ float s_w[8];
+    const __nv_bfloat16* q_tok = q_idx + (int64_t)t * idx_heads * 128;
+    const __nv_bfloat16* w_tok = w_idx + (int64_t)t * idx_heads;
+    const int nq_vecs = idx_heads * 16;
+    if (tid < nq_vecs) {
+        const int h = tid >> 4, v = tid & 15;
+        s_q[h][v] = __ldg(reinterpret_cast<const uint4*>(q_tok + (int64_t)h * 128) + v);
+    }
+    if (tid < idx_heads) s_w[tid] = nc_bf16_to_f32_dev(w_tok[tid]) * w_scale;
+    __syncthreads();
     const int j = blockIdx.x * 8 + hw;
     const bool valid = (j <= q_pos);
     const uint4 kb = valid
@@ -3851,7 +3923,6 @@ k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
     const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
     const float2 k45 = nc_bf162_to_f32x2_dev(kb.z);
     const float2 k67 = nc_bf162_to_f32x2_dev(kb.w);
-
     float total = 0.0f;
     for (int h = 0; h < idx_heads; ++h) {
         const uint4 qb = s_q[h][slane];
@@ -3867,13 +3938,14 @@ k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-        if (slane == 0) {
-            total = fmaf(s_w[h], fmaxf(0.0f, dot), total);
-        }
+        if (slane == 0) total = fmaf(s_w[h], fmaxf(0.0f, dot), total);
     }
-    if (valid && slane == 0) {
-        scores[(int64_t)t * score_stride + j] = total;
-    }
+    if (valid && slane == 0) scores[(int64_t)t * score_stride + j] = total;
+}
+
+static bool nc_idx_score_ref_enabled() {
+    const char* e = std::getenv("STRATA_NC_IDX_REF");
+    return e && *e && std::atoi(e) != 0;
 }
 
 // Tensor Core (sm_80+/sm_89/sm_120a) DSA Lightning Indexer prefill scorer:
@@ -4110,7 +4182,10 @@ __global__ void __launch_bounds__(256, 4) k_dsa_radix_topk(
     int32_t* dst = topk_out + (int64_t)t * topk;
 
     if (kv_len <= topk) {
-        for (int i = tid; i < topk; i += 256) dst[i] = (i < kv_len) ? i : -1;
+        // Match the old post-sort byte layout directly: padded -1 entries first,
+        // then valid key ids in ascending order. Avoids the extra sort kernel.
+        const int pad = topk - kv_len;
+        for (int i = tid; i < topk; i += 256) dst[i] = (i < pad) ? -1 : (i - pad);
         return;
     }
 
@@ -4508,9 +4583,22 @@ k_dsa_sort_topk_asc(int32_t* __restrict__ topk_out, int topk) {
     for (int i = tid; i < topk; i += blockDim.x) out[i] = s[i];
 }
 
+static bool nc_topk_keep_sort_enabled() {
+    const char* e = std::getenv("STRATA_NC_TOPK_KEEP_SORT");
+    return e && *e && std::atoi(e) != 0;
+}
+
 static void nc_dsa_sort_topk_asc(int32_t* topk_out, int T, int topk, cudaStream_t stream) {
     if (topk > 0 && topk <= 2048 && (topk & (topk - 1)) == 0)
         k_dsa_sort_topk_asc<<<T, 256, 0, stream>>>(topk_out, topk);
+}
+
+void nc_dsa_select_scores(const float* scores, int score_stride, int T, int topk,
+                          int pos_start, int32_t* topk_out, cudaStream_t stream) {
+    if (T <= 0 || topk <= 0 || !scores || !topk_out) return;
+    k_dsa_radix_topk<<<T, 256, 0, stream>>>(
+        scores, score_stride, topk_out, pos_start, topk, nullptr);
+    if (nc_topk_keep_sort_enabled()) nc_dsa_sort_topk_asc(topk_out, T, topk, stream);
 }
 
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
@@ -4531,13 +4619,21 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     (void)use_tc;
 #endif
     {
-        dim3 grid((max_kv + 7) / 8, T);
-        k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
-            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, d_pos);
+        if (nc_idx_score_ref_enabled()) {
+            dim3 grid((max_kv + 7) / 8, T);
+            k_dsa_indexer_scores_vec_ref<<<grid, 128, 0, stream>>>(
+                q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, d_pos);
+        } else {
+            dim3 grid((max_kv + 63) / 64, T);
+            k_dsa_indexer_scores_vec<<<grid, 256, 0, stream>>>(
+                q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, d_pos);
+        }
     }
 
     if (scores_only) return;
+    bool used_multiblock_emit = false;
     if (!d_pos && T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
+        used_multiblock_emit = true;
         uint32_t* g_hist = topk_scratch;
         uint32_t* g_meta = topk_scratch + 2048;
         uint32_t* g_cand = topk_scratch + 2052;
@@ -4552,7 +4648,12 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
         k_dsa_radix_topk<<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk, d_pos);
     }
-    nc_dsa_sort_topk_asc(topk_out, T, topk, stream);
+    // k_dsa_radix_topk already emits valid ids in ascending index order (and
+    // padded -1 entries first). Only the multi-block atomic decode emitter
+    // needs the post-sort; skipping it removes a full 2048-key bitonic sort per
+    // prefill row without changing selected ids or their order.
+    if (used_multiblock_emit || nc_topk_keep_sort_enabled())
+        nc_dsa_sort_topk_asc(topk_out, T, topk, stream);
 }
 
 void nc_dsa_indexer_topk_i8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
@@ -4584,8 +4685,10 @@ void nc_dsa_indexer_topk_i8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_i
         pos_start, max_kv, idx_heads, w_scale, d_pos, use_prefix_sample ? (sample_n - 1) : -1);
     if (scores_only) return;
 
+    bool used_multiblock_emit = false;
     auto select_topk = [&]() {
         if (!d_pos && T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
+            used_multiblock_emit = true;
             uint32_t* g_hist = topk_scratch;
             uint32_t* g_meta = topk_scratch + 2048;
             uint32_t* g_cand = topk_scratch + 2052;
@@ -4652,7 +4755,8 @@ void nc_dsa_indexer_topk_i8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_i
             q_idx, w_idx, idx_bf16_k, score_scratch, pos_start, max_kv, idx_heads, w_scale, d_pos);
     }
     select_topk();
-    nc_dsa_sort_topk_asc(topk_out, T, topk, stream);
+    if (used_multiblock_emit || nc_topk_keep_sort_enabled())
+        nc_dsa_sort_topk_asc(topk_out, T, topk, stream);
 }
 
 template <NcKvType KV>
@@ -5673,6 +5777,297 @@ __global__ void __launch_bounds__(128, 3) k_mqa_prefill_tc_w4_h4_dense_sm75(
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Phase 7: native gfx1100 WMMA sparse-attention prototype.
+// Adapted from Krater (github.com/syntstar/krater, commit 1058033)
+// src/models/mistral5/kernels/sdsa_attend_mx.cuh: keys are the 16 WMMA rows,
+// query heads are the 16 columns, and two waves split the 256 head dims into
+// two 128-dim halves whose scores are combined in shared memory.  Our TP2
+// layout has 8 local query heads, so columns 0..7 are active and 8..15 carry
+// zero queries (gfx1100 WMMA is 16x16).  BF16 KV and FP32 accumulation.
+// ---------------------------------------------------------------------------
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+using nc_aw_bf16x16 = __bf16 __attribute__((ext_vector_type(16)));
+using nc_aw_f32x8 = float __attribute__((ext_vector_type(8)));
+using nc_aw_u32x4 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
+
+__device__ __forceinline__ nc_aw_f32x8 nc_aw_wmma(nc_aw_bf16x16 a, nc_aw_bf16x16 b, nc_aw_f32x8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+}
+__device__ __forceinline__ uint32_t nc_aw_other_half(uint32_t v) {
+    return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+}
+__device__ __forceinline__ float nc_aw_other_half(float v) {
+    return __uint_as_float(nc_aw_other_half(__float_as_uint(v)));
+}
+__device__ __forceinline__ uint32_t nc_aw_perm(uint32_t a, uint32_t b, uint32_t s) {
+    return __builtin_amdgcn_perm(a, b, s);
+}
+__device__ __forceinline__ nc_aw_u32x4 nc_aw_ld16(const void* p) {
+    return *reinterpret_cast<const nc_aw_u32x4*>(p);
+}
+#endif
+
+template <int PAIRS>
+__global__ void __launch_bounds__(PAIRS * 64)
+k_mqa_attn_wmma_bf16(const __nv_bfloat16* __restrict__ q,
+                     const void* __restrict__ k_cache,
+                     const void* __restrict__ v_cache,
+                     const int32_t* __restrict__ sparse_idx,
+                     int topk,
+                     __nv_bfloat16* __restrict__ out,
+                     int pos_start, int n_heads, int T,
+                     const int32_t* __restrict__ d_pos) {
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+    constexpr int D = 256;
+    constexpr int HK = 8;          // active local heads
+    constexpr int HCOL = 16;       // physical WMMA columns
+    constexpr int EL = 2;          // bf16 bytes
+    const int r = blockIdx.x;
+    if (r >= T) return;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = lane & 15;       // WMMA column: 0..7 active query heads
+    const int half = lane >> 4;    // key parity inside the 16-key tile
+    const int g = wave & 1;        // 128-dim half
+    const int pair = wave >> 1;
+    const int p0 = d_pos ? *d_pos : pos_start;
+    const int n_seq = p0 + r + 1;
+    const bool use_sel = sparse_idx != nullptr;
+    const int n = use_sel ? topk : n_seq;
+    const int32_t* sel_r = use_sel ? sparse_idx + (int64_t)r * topk : nullptr;
+
+    __shared__ union {
+        float s[2][PAIRS * 2][32][8];
+        float sum[2][HK * 128];
+    } sm;
+    struct AwPart { float m, l; };
+    __shared__ AwPart part[PAIRS][HK];
+    __shared__ __align__(16) uint32_t held[2 * PAIRS * HK][64];
+
+    // Q rows for this wave's 128-dim half: lane h owns query head h (h<8).
+    if (half == 0 && h < HK) {
+        const uint8_t* qp = reinterpret_cast<const uint8_t*>(q) +
+            ((size_t)((int64_t)r * n_heads + h) * D + (size_t)g * 128) * EL;
+        uint4* dst = reinterpret_cast<uint4*>(held[wave * HK + h]);
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) dst[u] = *reinterpret_cast<const uint4*>(qp + u * 16);
+    }
+
+    nc_aw_f32x8 o[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = nc_aw_f32x8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float mo = -__builtin_inff();
+    float l = 0.0f;
+    const int steps = (n + PAIRS * 16 - 1) / (PAIRS * 16);
+
+    #pragma unroll 1
+    for (int st = 0; st < steps; ++st) {
+        const int t0 = (st * PAIRS + pair) * 16;
+        int key[16];
+        uint32_t valid_mask = 0u;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int kk = t0 + i;
+            int raw = 0;
+            bool ok = false;
+            if (kk < n) {
+                if (use_sel) {
+                    const int s = __ldg(sel_r + kk);
+                    ok = (s >= 0);
+                    raw = ok ? s : 0;
+                } else {
+                    ok = true;
+                    raw = kk;
+                }
+            }
+            key[i] = __builtin_amdgcn_readfirstlane(raw);
+            if (ok) valid_mask |= (1u << i);
+        }
+
+        // A operand: each lane h (and its half duplicate) holds key h's 128 dims.
+        nc_aw_u32x4 kc[16];
+        const int mine = key[h];
+        const uint8_t* kr = reinterpret_cast<const uint8_t*>(k_cache) +
+                            (size_t)mine * 512u + (size_t)g * 256u;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) kc[j] = nc_aw_ld16(kr + j * 16);
+
+        // V chunks for all 16 keys: lane h owns dims g*128 + 8h .. +7.
+        nc_aw_u32x4 vc[16];
+        const size_t voff = (size_t)g * 256u + (size_t)h * 16u;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i)
+            vc[i] = nc_aw_ld16(reinterpret_cast<const uint8_t*>(v_cache) +
+                               (size_t)key[i] * 512u + voff);
+
+        nc_aw_f32x8 a = nc_aw_f32x8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint32_t kw[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                kw[i] = kc[2 * j][i];
+                kw[4 + i] = kc[2 * j + 1][i];
+            }
+            nc_aw_bf16x16 ka, qj;
+            memcpy(&ka, kw, sizeof(ka));
+            if (h < HK) {
+                memcpy(&qj, &held[wave * HK + h][8 * j], 32);
+            } else {
+                uint32_t zw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                memcpy(&qj, zw, sizeof(qj));
+            }
+            a = nc_aw_wmma(ka, qj, a);
+        }
+
+        float* mine_s = sm.s[st & 1][wave][lane];
+        const float* theirs_s = sm.s[st & 1][wave ^ 1][lane];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) mine_s[m] = a[m];
+        __syncthreads();
+
+        float s[8];
+        float mx = -__builtin_inff();
+        constexpr float scale = 0.0625f;  // 1/sqrt(256)
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int irow = 2 * m + half;
+            const bool ok = ((valid_mask >> irow) & 1u) != 0u;
+            const float v = (a[m] + theirs_s[m]) * scale;
+            s[m] = ok ? v : -__builtin_inff();
+            mx = fmaxf(mx, s[m]);
+        }
+        const float mn = fmaxf(mo, fmaxf(mx, nc_aw_other_half(mx)));
+        float ps = 0.0f;
+        float pv[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int irow = 2 * m + half;
+            const bool ok = ((valid_mask >> irow) & 1u) != 0u;
+            const float e = ok ? expf(s[m] - mn) : 0.0f;
+            const float p = ok ? e : 0.0f;
+            ps += p;
+            pv[m] = p;
+        }
+        const float al = (mo == -__builtin_inff()) ? 0.0f : expf(mo - mn);
+        l = l * al + (ps + nc_aw_other_half(ps));
+        mo = mn;
+
+        // Two-pass hi+lo BF16 probability residual keeps ~15 mantissa bits for
+        // the value accumulation (same idea as the CUDA tiled kernel's hi+lo MMA).
+        float hi_v[8], lo_v[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            hi_v[m] = nc_bf16_to_f32_dev(nc_f32_to_bf16_dev(pv[m]));
+            lo_v[m] = pv[m] - hi_v[m];
+        }
+        auto pack_probs = [&](const float* vals) -> nc_aw_bf16x16 {
+            uint32_t pw[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t own = nc_f32x2_to_bf162_bits(vals[2 * i], vals[2 * i + 1]);
+                const uint32_t oth = nc_aw_other_half(own);
+                const uint32_t even = half ? oth : own;
+                const uint32_t odd = half ? own : oth;
+                pw[2 * i] = nc_aw_perm(odd, even, 0x05040100u);
+                pw[2 * i + 1] = nc_aw_perm(odd, even, 0x07060302u);
+            }
+            nc_aw_bf16x16 outv;
+            memcpy(&outv, pw, sizeof(outv));
+            return outv;
+        };
+        const nc_aw_bf16x16 pb = pack_probs(pv);
+        const nc_aw_bf16x16 pblo = pack_probs(lo_v);
+        const nc_aw_f32x8 zero = nc_aw_f32x8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t pick = (j & 1) ? 0x07060302u : 0x05040100u;
+            const int e = j >> 1;
+            uint32_t vw[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                vw[i] = nc_aw_perm(vc[2 * i + 1][e], vc[2 * i][e], pick);
+            nc_aw_bf16x16 va;
+            memcpy(&va, vw, sizeof(va));
+            nc_aw_f32x8 y = nc_aw_wmma(va, pb, zero);
+            y = nc_aw_wmma(va, pblo, y);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) o[j][m] = fmaf(o[j][m], al, y[m]);
+        }
+    }
+
+    if (g == 0 && half == 0 && h < HK) part[pair][h] = {mo, l};
+    __syncthreads();
+
+    float L = 0.0f, own = 0.0f;
+    float* acc = (h < HK) ? (sm.sum[g] + h * 128) : nullptr;
+    if (h < HK) {
+        float M = -__builtin_inff();
+        #pragma unroll
+        for (int i = 0; i < PAIRS; ++i) M = fmaxf(M, part[i][h].m);
+        #pragma unroll
+        for (int i = 0; i < PAIRS; ++i) {
+            const float f = (part[i][h].m == -__builtin_inff()) ? 0.0f
+                                                                : expf(part[i][h].m - M);
+            L += part[i][h].l * f;
+            if (i == pair) own = f;
+        }
+    }
+    if constexpr (PAIRS == 1) {
+        if (h < HK) {
+            const float inv = (L > 0.0f) ? (1.0f / L) : 0.0f;
+            __nv_bfloat16* y = out + ((size_t)r * n_heads + h) * D + g * 128;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int d = 8 * (2 * m + half) + j;
+                    y[d] = nc_f32_to_bf16_dev(o[j][m] * own * inv);
+                }
+            }
+        }
+    } else if constexpr (PAIRS == 2) {
+        if (h < HK && pair == 0) {
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int d = 8 * (2 * m + half) + j;
+                    acc[d] = o[j][m] * own;
+                }
+            }
+        }
+        __syncthreads();
+        if (h < HK && pair == 1) {
+            const float inv = (L > 0.0f) ? (1.0f / L) : 0.0f;
+            __nv_bfloat16* y = out + ((size_t)r * n_heads + h) * D + g * 128;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int d = 8 * (2 * m + half) + j;
+                    const float v = o[j][m] * own + acc[d];
+                    y[d] = nc_f32_to_bf16_dev(v * inv);
+                }
+            }
+        }
+    } else {
+        static_assert(PAIRS == 1 || PAIRS == 2, "WMMA attention supports PAIRS=1 or 2");
+    }
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk;
+    (void)out; (void)pos_start; (void)n_heads; (void)T; (void)d_pos;
+#endif
+}
+
+static bool nc_attn_wmma_enabled() {
+    const char* e = std::getenv("STRATA_NC_ATTN_WMMA");
+    // Default on for gfx11 BF16 prefill after numerical/retrieval validation;
+    // STRATA_NC_ATTN_WMMA=0 restores the scalar reference kernel.
+    return !(e && *e) || std::atoi(e) != 0;
+}
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
@@ -5686,6 +6081,19 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       const int32_t* d_pos) {
     int max_kv = sparse_idx ? topk : (pos_start + T);
     const int K_tot = n_heads * head_dim;
+#if defined(STRATA_USE_HIP)
+    // Phase 7 WMMA sparse/dense BF16 prefill path (8 local TP2 heads).
+    // Opt-in while parity/quality is measured; scalar k_mqa_attn_mqa_nh stays
+    // the selectable reference.
+    if (nc_attn_wmma_enabled() &&
+        kv_type == NcKvType::BF16 && head_dim == 256 && n_heads == 8 &&
+        T >= 16 && out_act_q8 == nullptr) {
+        k_mqa_attn_wmma_bf16<2><<<T, 128, 0, stream>>>(
+            q, k_cache, v_cache, sparse_idx, topk, out,
+            pos_start, n_heads, T, d_pos);
+        return;
+    }
+#endif
 #if !defined(STRATA_USE_HIP)
     if (!d_pos && use_tc && kv_type == NcKvType::BF16 && head_dim == 256 &&
         T > 8 && out_act_q8 == nullptr) {

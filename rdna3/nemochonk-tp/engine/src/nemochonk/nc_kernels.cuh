@@ -318,6 +318,10 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          bool use_tc = false, bool scores_only = false,
                          const int32_t* d_pos = nullptr, int max_kv_cap = 0);
 
+// Phase 7 test/microbenchmark helper: run exact radix top-k on prepared scores.
+void nc_dsa_select_scores(const float* scores, int score_stride, int T, int topk,
+                          int pos_start, int32_t* topk_out, cudaStream_t stream = 0);
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
