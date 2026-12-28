@@ -14,8 +14,11 @@ Phase 3 commits:
   accumulation, suite repeat/first-divergence reporting, decode profile parser
   and isolated communication/Q4 microbenchmarks.
 - `de47afec` add chunk 192 to the OOM fallback ladder before 128.
-- `25438c96` fuse M=1 Q4 activation prep into the GEMV kernel (bit-identical,
-  removes up to ~125 quantize launches per token/GPU; +1.9% raw decode).
+- `25438c96` fuse M=1 Q4 activation prep into the GEMV kernel for BF16 output
+  (bit-identical; +1.94% raw decode in 3 alternating pairs).
+- `a6159dd1` extend the fused-prep kernel to float output (router gate and LM
+  head; removes the remaining 29 prep launches/token; bit-identical; combined
+  3-pair median +3.11% raw decode).
 - This document and inventory update.
 
 ## 1. Priority 0: the TP2 large-payload all-reduce race
@@ -84,39 +87,54 @@ passed (`nc_tier_policy_test`, `nc_tp_phase_policy_test`, `nc_idx8_test`,
 ## 1b. Fused M=1 Q4 activation prep (decode win)
 
 Trace category `act_prep` had 7,869 calls over 63 decode forwards (~125 per
-token on each GPU, avg 2.34 us GPU time). Most plain Q4 `M=1` projections
-launched `k_s8k_act_prep` immediately before `k_q4_gemv_256`. New
-`k_q4_gemv_256_prep<NW,FusedAr>` quantizes the BF16 activation into dynamic
-shared memory inside each GEMV CTA: the first `K/128` warps run the exact
-`quant128_warp<false>` code used by the standalone prep kernel, then all
+token on each GPU, avg 2.34 us GPU time). Plain Q4 `M=1` projections launched
+`k_s8k_act_prep` immediately before `k_q4_gemv_256`. New
+`k_q4_gemv_256_prep<NW,OutT,FusedAr>` quantizes the BF16 activation into
+dynamic shared memory inside each GEMV CTA: the first `K/128` warps run the
+exact `quant128_warp<false>` code used by the standalone prep kernel, then all
 warps execute the unchanged per-row SWAR nibble unpack, `dp4a` chain and FP32
-scale accumulation. One kernel launch replaces two; `M>1`, `Out<T>` float and
+scale accumulation. One kernel launch replaces two. `M>1` and
 already-prepared activation paths are unchanged. Env
-`STRATA_NC_Q4_FUSED_PREP=0` restores the old two-launch path for A/B.
-The shared-memory footprint is `align16(K) + (K/128)*4` bytes (K<=3072 in the
-current dense projections, ~3.1 KiB max), well below the 32 KiB guard.
+`STRATA_NC_Q4_FUSED_PREP=0` restores the old two-launch path for A/B. Shared
+footprint is `align16(K) + (K/128)*4` bytes (K<=3072, ~3.1 KiB max), well
+below the 32 KiB guard.
 
-Validation: `results-opt/phase3/fusedprep_bitexact.json` compares
-`STRATA_NC_DET_W2=1` with `STRATA_NC_Q4_FUSED_PREP=0` against `=1` on the full
-890-position suite: top-1/top-5/top-10 all 1.0, KL both directions 0.0, max
-abs logit difference 0.0, cross-entropy/perplexity identical. The specialized
-kernel covers both plain and `FusedAr` M=1 BF16-output paths, so the producer
-epilogue is exercised too.
+First commit `25438c96` covered BF16 output (4,530 plain + 2,516 FusedAr
+calls over the trace). The post-change profile (`prof-decode-p4`,
+`decode_profile_p4.json`) still showed 1,826 `act_prep` calls (29/token) for
+float-output Q4 router gate and LM head. Commit `a6159dd1` templated the same
+kernel on `OutT`; `STRATA_NC_Q4_FUSED_PREP=1` now fuses the float path too.
+The two profiles (profiled raw64, decode window): old 531.32 ms / Agent 1
+busy 387.17 ms / 105,990 kernel rows; after BF16 fused prep 481.36 ms /
+Agent 1 busy 352.10 ms / 93,902 rows. Post-BF16-prep category sums both
+agents: plain Q4 227.77 ms, fused-Q4 AR 212.60 ms, wide norm/write 132.03 ms,
+routed W2 80.73 ms, W1 55.50 ms, GDP 40.52 ms, router top-k 35.36 ms,
+attention/KV 19.06 ms, remaining act_prep 12.26 ms (the float calls removed
+by `a6159dd1`).
+
+Validation: `results-opt/phase3/fusedprep_bitexact.json` (re-run after the
+float extension) compares `STRATA_NC_DET_W2=1` with
+`STRATA_NC_Q4_FUSED_PREP=0` against `=1` on the full 890-position suite:
+top-1/top-5/top-10 all 1.0, KL both directions 0.0, max abs logit difference
+0.0, cross-entropy/perplexity identical. Plain, FusedAr and float-output
+paths are exercised. The earlier BF16-only round was also bit-identical.
 
 Three alternating raw256 pairs, final binary, resident chunk192, same env as
-the chunk A/B (`results-opt/phase3/fusedprep_ab/`,
-`run_fusedprep_ab.sh`; A = prep off, B = prep on):
+the chunk A/B (`results-opt/phase3/fusedprep_ab/`, `run_fusedprep_ab.sh`;
+A = prep off, B = prep on; BF16-only round logs preserved in
+`fusedprep_ab_bf16/`):
 
 | Pair | Order | Off tok/s | On tok/s | Delta |
 |---:|---|---:|---:|---:|
-| 1 | A then B | 165.57 | 169.11 | +2.14% |
-| 2 | B then A | 165.81 | 168.89 | +1.86% |
-| 3 | A then B | 165.67 | 168.76 | +1.86% |
-| **Median** | | **165.67** | **168.89** | **+1.94%** |
+| 1 | A then B | 165.41 | 170.47 | +3.06% |
+| 2 | B then A | 165.81 | 170.90 | +3.07% |
+| 3 | A then B | 165.74 | 171.21 | +3.30% |
+| **Median** | | **165.74** | **170.90** | **+3.11%** |
 
-Prefill is untouched (`M>1` uses WMMA/S8K paths). `ctest` after the kernel
-change: 4/4 passed. Chat decode was not re-timed in this phase; the gain is
-on the shared M=1 Q4 path.
+The BF16-only round was +1.94% (median 165.67 -> 168.89); the float
+extension adds another ~1.0%, consistent with confirming 170.60 tok/s in the
+first single run. Prefill is untouched (`M>1` uses WMMA/S8K paths). `ctest`
+after the kernel change: 4/4 passed.
 
 ## 2. Critical-path profile at the fixed tree
 

@@ -60,14 +60,18 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   (2683/2746 tok/s) at chunk192 decode cost 153.47 vs 165.86 raw256 (decode
   measured at chunk128 with spill, not re-measured at 384/512). Adaptive
   recipe is env-selected; no silent precision/context reduction.
-- **Fused M=1 Q4 activation prep** (`25438c96`): `k_q4_gemv_256_prep`
-  quantizes BF16 activation into dynamic shared memory inside each GEMV CTA
-  with the exact `quant128_warp<false>`, removing separate
-  `k_s8k_act_prep` launches for plain and FusedAr M=1 BF16-output
-  projections. Bit-identical on 890 positions under `STRATA_NC_DET_W2=1`
-  (KL 0, max abs 0). Raw256 3 alternating pairs median 165.67 -> 168.89 tok/s
-  (+1.94%, each pair +1.86..+2.14%). `STRATA_NC_Q4_FUSED_PREP=0` restores
-  old path. Prefill untouched.
+- **Fused M=1 Q4 activation prep** (`25438c96` BF16 output; `a6159dd1` float
+  output extension): `k_q4_gemv_256_prep<NW,OutT,FusedAr>` quantizes BF16
+  activation into dynamic shared memory inside each GEMV CTA with the exact
+  `quant128_warp<false>`, removing separate `k_s8k_act_prep` launches for
+  plain, FusedAr and float-output M=1 projections (router gate + LM head).
+  Bit-identical on 890 positions under `STRATA_NC_DET_W2=1` (KL 0, max abs
+  0), re-verified after the float extension. BF16-only raw256 3 alternating
+  pairs median 165.67 -> 168.89 tok/s (+1.94%); combined BF16+float 3 pairs
+  median 165.74 -> 170.90 tok/s (+3.11%, all pairs +3.06..+3.30%).
+  `STRATA_NC_Q4_FUSED_PREP=0` restores old path. Prefill untouched. Post-BF16
+  profile (`decode_profile_p4.json`): Agent 1 busy 352.10 ms vs 387.17 ms,
+  remaining 12.26 ms both-agent act_prep was float output, now fused.
 - **Krater methodology/source comparison**: author 4,610 tok/s prompt is
   single-card Windows hybrid CPU/GPU Mistral at ~25K via streamed bench.py
   read task; 160 tok/s generation includes MTP/EAGLE-3. Local 1.7–3.0K
