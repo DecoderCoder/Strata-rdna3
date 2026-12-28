@@ -123,9 +123,12 @@ Measured causes/rejections:
    K order untouched; only 32-token tiles instead of 64. Opt-in
    `STRATA_NC_Q4_MT=1|2|4`.
 5. **Selectable K-sliced experimental W2** — `b5a0df8f`; opt-in
-   `STRATA_NC_W2_SLICED=1`. It is faster (≈2,640 tok/s at 1K) but changes FP32
+   `STRATA_NC_W2_SLICED=1`. It is faster (≈2,640 tok/s at 1K; a final-selector
+   smoke after cleanup measured **2,654.64 tok/s**, single run) but changes FP32
    summation order and fails the bit-parity gate; retained independently
-   selectable, **not** default.
+   selectable, **not** default. The smoke confirms the final branch priority
+   selects this kernel when explicitly requested with deterministic combine
+   still active (`results-opt/phase4/w2_sliced/final_selector.out`).
 6. **Regression test and profiling tooling** — `07580f0a` adds analytic GPU test
    `nc_w2_prefill_test`; `tools/analyze_prefill_profile.py` summarises per-agent
    kernel mix, union busy/idle gaps and copy categories. Rejected W1/GDP

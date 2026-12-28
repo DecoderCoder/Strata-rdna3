@@ -292,7 +292,7 @@ Full report: [PHASE4.md](PHASE4.md); trace breakdown:
   2,930.07 tok/s vs same-session ref 2,978.66/2,856.26/2,826.77 (+1.2/+3.1/
   +3.7%, candidate twice/ref once scouting, not 3 pairs).
 - **Experimental selectable K-sliced W2** (`b5a0df8f`):
-  `STRATA_NC_W2_SLICED=1` ~2,638-2,642 tok/s at1K, but not bit-exact vs old
+  `STRATA_NC_W2_SLICED=1` ~2,638-2,642 tok/s at1K (final-selector smoke 2,654.64 single run), but not bit-exact vs old
   order (top1 0.997753, KL mean0.00173/0.00181; top5 overlap0.891). Opt-in only,
   not production default, not claimed parity. `nc_w2_prefill_test` (`07580f0a`)
   added analytic GPU regression; ctest5/5 pass. Final report documents rejected
