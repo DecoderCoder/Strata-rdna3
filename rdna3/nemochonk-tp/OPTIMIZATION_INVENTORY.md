@@ -34,6 +34,12 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
 
 ## Implemented in Phase 3
 
+- **Default auto-load fix** (`5dde0bd1`): no-`--chunk` auto heuristic chose
+  Tmax=1024 on tight 2x24 GiB (allow_1024 without headroom), OOM at816 MiB
+  slab, then fallback retries in-process also failed (WALL102.59 s rc1).
+  Require headroom>=1GiB for1024 and choose192 directly for tight multi-GPU.
+  Verified default no-chunk: loaded192 in26.34 s (WALL27.60 s), raw128
+  171.11 tok/s, no OOM. Startup fix only, no math change.
 - **TP2 large all-reduce race fix** (`988725e3`): per-rank copy-done events;
   add stream waits on peer copy-done before overwriting either source. Removed
   the source-overwrite race hidden by validation host sync. Independent

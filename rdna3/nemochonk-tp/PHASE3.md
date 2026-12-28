@@ -332,6 +332,21 @@ remained 21.79 GiB/GPU (spill16 keeps 240 + stage 10 slots per layer). Rate-base
 chat run): gen/prompt tokens ~0.36 for spill256 versus resident chunk128 with
 decode 153.47 vs 165.97; using chunk192 resident raises the bar further.
 
+Round-13 default-load fix (`5dde0bd1`): with no `--chunk`, the auto heuristic
+in `nc_engine.cu` used `allow_1024 = n_gpus > 1` without requiring positive
+headroom. For this 2x24 GiB host, `headroom` is zero (raw GGUF `model_bytes`
+exceeds summed free VRAM), yet auto selected Tmax=1024, the first load OOM'd
+on the 816 MiB expert slab, and the fallback retry ladder (192/128/64 in the
+same process after the failed allocations) also failed on 816 MiB; measured
+before fix: WALL 102.59 s, rc=1, no load (`autochunk_before.err`). Fix:
+1024 is allowed only with `headroom >= 1 GiB`, and the tight multi-GPU final
+branch selects **192 directly** instead of 256. Verified after fix with no
+`--chunk`: loaded `chunk=192` in **26.34 s**, WALL **27.60 s**, raw128 decode
+**171.11 tok/s**, zero OOM lines (`autochunk_after2.err`), explicit
+`--chunk 192` still loads in 26.39 s. This is a startup reliability and
+latency fix; no math/precision change. (Explicit chunk256/smaller forced
+fallbacks were not re-benchmarked after tightening the auto branch.)
+
 ## 4. Krater prefill / methodology comparison (source study)
 
 The authoritative Krater copy is `analysis/krater` (full Windows engine);
