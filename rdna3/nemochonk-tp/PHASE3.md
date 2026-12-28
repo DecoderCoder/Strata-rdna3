@@ -568,6 +568,31 @@ change shipped.
   exclusive-GPU/kernel-interleaved timeline remains not separately measured,
   and the profile is dual-GPU concurrent.
 
+## Round-19 production win: fused mixer wide_write + FFN norm
+
+`k_wide_write_read_norm_v4` (`nc_wide_write_read_norm`): for T1 fused-AR
+blocks with R=3, H<=6144, DENSE or MOE FFN, a single 256-thread CTA executes
+the mixer residual `wide_write` for all three FP32 wide streams, stores the
+updated streams back to global, and then computes the immediately following
+FFN `wide_read_rmsnorm_v4` mix, sum of squares, reduction, normalized BF16
+output and optional S8K activation image in registers, preserving the exact
+operation order. Before: separate `k_wide_write_v4` launch plus
+`k_wide_read_rmsnorm_v4` launch and a reread of 36 KiB streams per block;
+after: one launch per block (40 blocks/token). Env
+`STRATA_NC_WIDE_FUSE_WR=0` restores the old two-kernel path; default on.
+
+Validation:
+- `STRATA_NC_DET_W2=1`, off vs on, final binary, 890 teacher-forced
+  positions: top1/5/10=1.0, KL both dirs 0.0, max abs logit diff 0.0,
+  CE/perplexity identical (`results-opt/phase3/widefuse_bitexact.json`).
+- Three alternating raw256 pairs, chunk192 (A=off, B=on):
+  A 170.89/170.47/170.77 tok/s (median **170.77**),
+  B 173.06/173.10/173.15 tok/s (median **173.10**) => **+2.33 tok/s /
+  +1.36%**; every on run above every off run (`results-opt/phase3/widefuse_ab/`).
+- `ctest`: 4/4 passed after the change.
+This is production default ON, no precision change; the opt-out is the env
+var above. Combined with fused Q4 prep, decode improves on both paths.
+
 ## 6. Final regression gate (round 17)
 
 On the final pushed binary (`b6c3831d` tree; source clean on server):

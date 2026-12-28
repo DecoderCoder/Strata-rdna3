@@ -166,6 +166,20 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   (`results-opt/phase3/final_detw2_self.json`). Production defaults unchanged
   by rejected experiments.
 
+- **Fused T1 mixer `wide_write` + FFN input norm** (`39d307db`,
+  `nc_wide_write_read_norm` / `k_wide_write_read_norm_v4`): for T1 fused-AR
+  dense/MoE blocks (R=3,H<=6144), one 256-thread CTA updates the three FP32
+  wide streams exactly like `k_wide_write_v4`, writes them back, and computes
+  the following `wide_read_rmsnorm_v4` mix/sumsq/reduction/optional S8K act
+  image in registers with identical arithmetic/reduction order. Removes one
+  launch + one 36 KiB stream reread per block (40 blocks/token).
+  `STRATA_NC_WIDE_FUSE_WR=0` restores old path (default on).
+  Validation: `STRATA_NC_DET_W2=1` off-vs-on 890 positions bit-identical
+  (KL0, maxabs0, top1/5/10 1.0); ctest4/4. Raw256 chunk192 alternating 3
+  pairs: off 170.89/170.47/170.77 (median170.77) vs on
+  173.06/173.10/173.15 (median173.10) => **+1.36%** (+2.33 tok/s), every on
+  run faster than every off run. No accuracy change.
+
 ## Partially implemented / experimental
 
 - Paged host KV and compact INT8 indexer are implemented and unit-tested but
