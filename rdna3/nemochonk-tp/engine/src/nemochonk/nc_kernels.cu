@@ -6063,9 +6063,9 @@ k_mqa_attn_wmma_bf16(const __nv_bfloat16* __restrict__ q,
 
 static bool nc_attn_wmma_enabled() {
     const char* e = std::getenv("STRATA_NC_ATTN_WMMA");
-    // Default on for gfx11 BF16 prefill after numerical/retrieval validation;
-    // STRATA_NC_ATTN_WMMA=0 restores the scalar reference kernel.
-    return !(e && *e) || std::atoi(e) != 0;
+    // Opt-in: keep the default path byte-identical to the scalar reference
+    // until WMMA numerical parity is tightened further.
+    return e && *e && std::atoi(e) != 0;
 }
 
 void nc_mqa_attention(const __nv_bfloat16* q,
