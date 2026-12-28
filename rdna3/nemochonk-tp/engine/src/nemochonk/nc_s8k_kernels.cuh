@@ -1140,7 +1140,7 @@ inline bool q4_prefill_wmma_available() {
 // fragment chains consume them.  MT=8 halves/quarters the weight re-reads of
 // the old M32 tile for long prompts while keeping the same arithmetic order.
 template <typename OutT, int MT>
-__global__ void __launch_bounds__(128, 4) k_q4_prefill_wmma_lds(
+__global__ void __launch_bounds__(128) k_q4_prefill_wmma_lds(
     const uint8_t* __restrict__ q, const __nv_bfloat16* __restrict__ sc,
     const int8_t* __restrict__ xh, const float* __restrict__ xsc,
     int M, int N, int K, OutT* __restrict__ y) {
