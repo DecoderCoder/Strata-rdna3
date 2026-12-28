@@ -7625,6 +7625,7 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_sliced(
             }
             sa[slice][row][chunk ^ (row & 7)] = av;
         }
+        __threadfence_block();
         __syncwarp();
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
@@ -7644,6 +7645,7 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_sliced(
                 for (int i = 0; i < 8; ++i) acc[mi][i] = fmaf(part[i], sc, acc[mi][i]);
             }
         }
+        __threadfence_block();
         __syncwarp();
     }
     #pragma unroll
@@ -7750,6 +7752,7 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_warp_private(
             }
             sa[warp][row][chunk ^ (row & 7)] = av;
         }
+        __threadfence_block();
         __syncwarp();
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
@@ -7769,6 +7772,7 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_warp_private(
                 for (int i = 0; i < 8; ++i) acc[mi][i] = fmaf(part[i], sc, acc[mi][i]);
             }
         }
+        __threadfence_block();
         __syncwarp();
     }
     if (!wvalid) return;
