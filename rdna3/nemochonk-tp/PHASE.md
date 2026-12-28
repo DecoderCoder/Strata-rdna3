@@ -110,6 +110,36 @@ An earlier attempt to skip the 100 ms delay after freeing prompt scratch saw
 stale VRAM figures on the second card. It copied fewer bytes. Those timings are
 excluded and the delay is retained on both paths.
 
+### WMMA expert/dense prefill and GDP WY pass (`329a550e`)
+
+Same two cards, ROCm 7.17, Release gfx1100, TP=2/EP=2, mixed profile, chunk 16384,
+spill72/stage16, phase mode, fast reload, greedy, CUDA graphs/MTP off. `--bench` was
+run with two repeats per prompt length:
+
+| Prompt tokens | Baseline `8d2f7ba4` | Final `329a550e` | Median final |
+|---:|---:|---:|---:|
+| 16,384 | 1,156.79 tok/s | 2,977.45 / 2,966.68 | 2,972.07 tok/s |
+| 28,650 | 1,127.99 tok/s | 2,823.92 / 2,816.53 | 2,820.23 tok/s |
+| 32,700 | not measured | 2,796.32 / 2,798.77 | 2,797.55 tok/s |
+
+The 28,650-token mixed-profile AMBER retrieval prompt still answered AMBER:
+prefill 10.136 s (2,826.63 tok/s), fast transition 401.30 ms, 43 generated tokens,
+100% VRAM hits. The transition moved the same 12,540,444,672 bytes and fast reload
+coalesced into 418 copies. The 100 ms settlement delay is retained.
+
+The final build aliases the GDP WY workspace onto routed-expert intermediate scratch
+only for quantized dense configs (no extra VRAM), and warms both WY cuBLAS SGEMM shapes
+at load. Forced WY versus recurrence at deterministic 256-token chunks gave identical
+greedy text, top-1 4/4, KL max 0.0103 and top-5 mean 0.95; existing 62-token phase
+deterministic parity paths still use the recurrence and are unchanged. The final
+12-step reverse-transition parity check on `329a550e` reproduced the original capture
+SHA-256 `020fdba84f2b73ff819a2a7df5b4515cf2927343642a9e8da0765e88d028f787` for serial
+and fast reload (reload medians 599 ms serial, 352 ms fast across the forced reverse
+transitions); the 1,024-token held-out generation numbers in the earlier table predate
+these prefill changes and are not re-claimed here. Warm-cache phase model load took
+34.7 s and peak host RSS under `/usr/bin/time -v` was 14.58 GiB (43.66 s wall including
+the 16K prefill run).
+
 ## Resident requests
 
 With `--ctx 8192 --chunk 128 --mtp 0 --kv bf16` and spill disabled, one
@@ -129,6 +159,27 @@ Raw output matched byte for byte. The chat continuations differed. These rates
 are close enough that we recommend the resident setup for short requests
 without claiming a throughput improvement. The staging change adds headroom
 but does not guarantee a successful load with competing GPU workloads.
+
+Final build `329a550e` with resident `--ctx 8192 --chunk 256 --kv bf16 --mtp 0
+--cuda-graph 0`, spill disabled, quantized dense flags on:
+
+| Workload | Result |
+|---|---:|
+| Raw IDs 1,21424 / 64 greedy | 159.16 tok/s (output starts "Ready to continue...") |
+| Chat 1,032 input / 256 generated, chunk 128 | prefill 1,544.93 tok/s, decode 155.83 tok/s |
+| Same chat, chunk 256 | prefill 2,093.11 tok/s, decode 156.51 tok/s |
+| Bench prompt 1,024 / 4,096 / 8,192, chunk 256 | 2,096.85 / 2,028.52 / 1,970.87 tok/s |
+| Bench prompt 1,024 / 4,096, chunk 128 baseline same session | 1,448.14 / 1,413.07 tok/s |
+
+Chunk 256 leaves only about 80-90 MiB free VRAM per card at load. Three consecutive
+fresh loads passed; one earlier rapid back-to-back load of the old binary failed with
+OOM. Keep chunk 128 as the conservative fallback when other GPU workloads are present.
+The 1,024-token chunk256 median is over five final-binary runs (range 2,083-2,173);
+4K/8K are two-repeat medians. Deterministic dense-WMMA logits and text were
+byte-identical to baseline. `ctest` passed 3/3; final benchmark telemetry recorded
+0 kernel faults, GPU junction max 77 C / 86 C, and peak used VRAM 24,548 / 24,539 MiB.
+Warm-cache resident load took 26.3 s and peak host RSS under `/usr/bin/time -v` was
+6.04 GiB; end-to-end chat (prefill + 256 decode) took 2.12 s and raw64 took 0.412 s.
 
 ## Experimental features
 

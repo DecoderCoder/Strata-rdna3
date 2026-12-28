@@ -30,13 +30,57 @@ median of repeated runs.
 | Short-K 16-warp dispatch (`b0af7f8`) | **157.3 tok/s** | **155.4 tok/s** | 16-warp Q4 GEMV for short-K large-N projections (`up_proj`, GDP `wo`). |
 | gfx1100 INT8 WMMA dense prefill (`c26e11a`) | 157.3 tok/s | 155.8 tok/s | Packed Q4 dense projections use AMD gfx1100 INT8 WMMA at M=2/32x32 tiles; activations are quantized once per linear instead of per 6-row GEMV slice. 1032p prefill 835 -> 1451 tok/s (+74%). |
 | Overlapped shared-FFN all-reduce (`0b0a8b0`) | 157.3 tok/s | 155.8 tok/s | TP=2 chunked prefill runs shared-FFN BF16 all-reduce on each rank's copy stream while routed experts compute, then all-reduces FP32 latent only. Same-session A/B prefill median 1454 -> 1488 tok/s (+2.3%). |
+| gfx1100 WMMA MXFP4 experts + dense Q4 LDS tiles (`f686b994`, `915da6b4`) | 159.2 tok/s | 156.0 tok/s | Routed MXFP4 expert prefill uses coalesced XOR-8 LDS staging and native BF16 WMMA with 16/64/128-token tiles; dense Q4 projection uses signed-INT4 x INT8 WMMA in a 64x64 LDS-staged tile. Phase 16K/28.65K prefill reaches ~2,637/2,521 tok/s; resident chunk256 reaches ~2,075 tok/s at 1K. |
+| Exact GDP WY reuse + cuBLAS shape warmup (`84bc3cbe`, `329a550e`) | 159.2 tok/s | 156.0 tok/s | For quantized dense configs, alias the exact FP32 GDP WY workspace onto routed-expert intermediate scratch and warm both WY SGEMM shape instantiations during load. Phase 16K/28.65K prefill reaches ~2,972/2,820 tok/s; 28,650-token AMBER retrieval still answers correctly. |
 
-Final result is roughly **5.2x** the ~30 tok/s original reference, **+64%** over the
-~95 tok/s pre-session TP baseline, and lands in the ~160 tok/s class as measured above.
+Final decode is ~**159 tok/s raw** and ~**156 tok/s chat** (MTP off), about **5.3x** the
+~30 tok/s original reference. Final prefill is **2,097 tok/s** median at 1K, **2,029** at
+4K and **1,971** at 8K with resident chunk 256 (from 1,448/1,413/1,380 tok/s at chunk
+128), and **2,972 / 2,820 / 2,798 tok/s** at 16K/28.65K/32.7K in phase mode (from
+1,157/1,128 tok/s at 16K/28.65K).
 
-Prefill is now about **1488 tok/s** median at chunk 128 (from ~835 tok/s at the start
-of this optimization pass, +78%). The MXFP4 grouped rocWMMA path is still not a win on
-gfx1100 (scalar grouped W1+W2 remains in production); further prefill work remains open.
+### 2026-12-28 prefill optimization results
+
+Measured on 2x RX 7900 XTX 24 GiB, ROCm 7.17, Release gfx1100, TP=2/EP=2, BF16 KV,
+MTP off, CUDA graphs off, greedy. Prompt lengths use the built-in `--bench` prompt;
+1K rows are the median of five runs (range 2,083-2,173 tok/s), the other rows are two
+repeats each. Baseline figures are same-session runs of `8d2f7ba4` before these changes.
+
+| Workload | Baseline | Final | Gain |
+|---|---:|---:|---:|
+| Resident 1,024 prompt, chunk 128 -> 256 | 1,448.14 tok/s | 2,096.85 tok/s | +44.8% |
+| Resident 4,096 prompt, chunk 128 -> 256 | 1,413.07 tok/s | 2,028.52 tok/s | +43.5% |
+| Resident 8,192 prompt, chunk 128 -> 256 | 1,380.31 tok/s | 1,970.87 tok/s | +42.8% |
+| Phase 16,384 prompt, chunk 16384/spill72 | 1,156.79 tok/s | 2,972.07 tok/s | +156.9% |
+| Phase 28,650 prompt, chunk 16384/spill72 | 1,127.99 tok/s | 2,820.23 tok/s | +150.0% |
+| Phase 32,700 prompt, chunk 16384/spill72 | not measured | 2,797.55 tok/s | - |
+| Chat 1,032 prefill, chunk 128 | 1,460.58 tok/s | 1,544.93 tok/s | +5.8% |
+| Chat 1,032 prefill, chunk 256 | 1,654.97 tok/s (chunk256 baseline) | 2,093.11 tok/s | +26.5% |
+| Raw64 decode | 158.68 tok/s | 159.16 tok/s | unchanged |
+| Chat 256 decode (final chunk 256; baseline chunk 128) | 156.04 tok/s | 156.51 tok/s | unchanged |
+
+Resident chunk 256 alone (same 8d2f7ba4 binary) measured 1,672.93 tok/s at 1K and
+1,644.58 at 4K; the remaining gain is from WMMA expert/dense prefill and the dense LDS
+tile. Chunk 256 leaves only ~80-90 MiB free per GPU at load. Three consecutive fresh
+loads passed in final testing; one earlier rapid back-to-back load of the old binary
+failed with OOM. Use chunk 128 if another GPU workload is present and loading fails.
+
+Validation: `ctest` 3/3 pass; deterministic dense-WMMA logits and generated text are
+byte-identical to baseline (`99ad6780...` for the 1,032-token chat capture); forced WY
+versus recurrence deterministic gen-4 text is identical, top-1 4/4, KL max 0.0103,
+top-5 mean 0.95; 28,650-token AMBER retrieval answers AMBER; final 12-step phase
+deterministic serial/fast reverse-transition parity matches the original SHA-256
+`020fdba84f2b73ff819a2a7df5b4515cf2927343642a9e8da0765e88d028f787`; phase fast reload
+stays ~401 ms at equal 12,540,444,672 transferred bytes. Final benchmark telemetry showed
+0 kernel faults, GPU junction max 77 C / 86 C, and peak used VRAM 24,548 / 24,539 MiB.
+Warm-cache load took 26.3-27.0 s resident and 34.7 s phase; measured prefill/TTFT was
+0.493 s for the 1,032-token chat at chunk 256 and 10.136 s for the 28,650-token phase
+prompt; end-to-end chat generation (prefill + 256 decode tokens) took 2.12 s, raw64
+took 0.412 s. Peak host RSS under `/usr/bin/time -v` was 6.04 GiB resident and
+14.58 GiB phase (`--bench` with one prompt).
+Not covered: 64K+ real prompts, WMMA sparse attention, column-major expert down
+projection with zero-column skipping, conservative non-greedy sampling equivalence
+for WY, and speculative decoding (still disabled, prior EAGLE-3 port was slower).
 
 ## What is in the port
 
@@ -46,10 +90,30 @@ gfx1100 (scalar grouped W1+W2 remains in production); further prefill work remai
 - aux-stream overlap of router, latent projection and routed MXFP4 experts
 - RMSNorm/ReLU activation prep fused into the following Q4 projection
 - hybrid GDP fast path, 16-warp short-K dispatch and 32-weight/lane Q4 GEMV
+- gfx1100 BF16 WMMA for grouped MXFP4 routed-expert prefill through XOR-8 LDS staging
+- gfx1100 signed-INT4 x INT8 WMMA dense prefill through XOR-8 LDS staging (bit-exact)
+- exact FP32 GDP WY prefill workspace reused from routed intermediates, with warm cuBLAS shapes
 - OpenAI chat/completions plus health, props and models HTTP endpoints
 
 The engine only speaks those HTTP endpoints. The GUI/telemetry bridge, including the live
 AMD hardware sampler and request history, is deliberately a different branch.
+
+### Krater optimization audit (2026-12-28)
+
+Ported and measured: native gfx1100 BF16 WMMA for MXFP4 routed experts with fused
+clamped-ReLU2 epilogue (the earlier MXFP4 WMMA attempt lost because its register kernel
+was uncoalesced; XOR-8 LDS staging fixed that); signed-INT4 x INT8 WMMA dense prefill
+with a 64x64 LDS tile; and the exact FP32 GDP WY prefill path, reusing routed scratch
+and warming both cuBLAS shape instantiations. Fused activation prep and the producer
+all-reduce are already in the port and stay unchanged.
+
+Deferred because they need a layout change or only help cases outside the verified
+configuration: column-major down matrices with zero-column skipping (requires repacking
+GGUF expert weights and a dual prefill/decode layout), WMMA sparse attention for 64K+
+contexts, Krater's register-only DeltaProduct scan (our zero-workspace B=8 scan and the
+cuBLAS WY path were measured; WY is faster at 16K/28K), AVX-512 CPU experts (all experts
+are resident or phase-staged on the GPUs), and Windows-only fixes. The EAGLE-3/MTP path
+remains disabled: its prior port reached 94.85 tok/s with 18% draft acceptance.
 
 ## Test-only RAM preload (Linux page cache)
 
