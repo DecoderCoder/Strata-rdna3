@@ -93,12 +93,16 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   3-stream norm over 36 KiB; raw256 single 169.45 tok/s vs 170.60 baseline
   single / 170.90 median with it off (~0.7% slower). Fully reverted, no env
   switch shipped. Needs cross-CTA sharing/new hypothesis before retry.
-- **Naive column-major W2 prototype** (round 5, `nc_w2_col_bench`): synthetic
-  row vs striped 128x32 cell prototype, same bytes, exact zero-column skip.
-  Row 10.0–10.15 us vs naive scalar column 297.5/254.4/200.0/133.6/75.8 us at
-  0/25/50/75/90% exact activation zeros (numeric max rel <=1e-4). Zero-skip
-  works but scalar column is 20-30x slower; not integrated. A real migration
-  must be Krater-style `sudot4`/INT8 activation + 32-wave CTAs, not raw layout.
+- **Column-major W2 prototype** (rounds 5–6, `nc_w2_col_bench`, 5 local
+  active experts/rank): naive scalar column is 10–27x slower (131.7 us vs row
+  19.64 at75% zeros). Krater-style optimized prototype (32 waves/CTA,
+  Q8_0 activation cells, packed `sudot4`, `ldexpf` E8M0) gives 19.39/18.27/
+  15.47/11.94/10.68 us vs row 19.75/19.62/19.68/19.64/19.67 at 0/25/50/75/90%
+  exact zeros = 1.02/1.07/1.27/1.65/1.84x. Krater notes squared ReLU leaves
+  ~1/6 values, so isolated potential ~1.65–1.84x on W2 (~5–7% decode busy),
+  but Q8_0 math has 0.3–0.5% RMS error on synthetic dot and requires full
+  model validation + all-consumer migration + real sparsity capture. No
+  production code changed; single-expert-per-CTA prototype occupancy low.
 - **Direct peer multi-CTA producer epilogue**: 96-CTA ring 17.9–20.0 us vs
   mapped-host 13.45 us; not integrated. Single-CTA peer read 8.58 us stays a
   candidate for publish-only producer + consumer fusion.

@@ -346,24 +346,45 @@ The host converter `mxfp4_rows_to_cols` requires 128-row stripes and the same
 row/scale source bytes. Our existing Strata row format is used by all seven
 W2 consumers; migrating it is still required as one change and was not done.
 
-Round-5 isolated prototype (`nc_w2_col_bench`, target not in ctest; synthetic
-random MXFP4 E2M1 weights/scales, K=10 top-k with 2 local active experts,
-latent=768, inter=4096, same 1,671,168 bytes per expert in both layouts):
-the row kernel is a copy of the current direct_t1 W2 row kernel; the column
-prototype uses the same 128x32 cell geometry (128 scales + 32 columns x64
-packed row-pair bytes =2,176 B), CTA per (task,128-row stripe), 128 threads
-one row each, shared activation bits, uniform exact-zero-column skip.
-Mean of 120 launches including atomic result update, activation zero fraction
-0/0.25/0.50/0.75/0.90: row 10.12/10.12/10.01/10.07/10.15 us; column
-297.51/254.44/200.02/133.58/75.82 us; numeric max abs vs row 4.8e-6/3.8e-6/
-3.8e-6/9.5e-7/4.8e-7 (max rel <=1e-4). The zero-skip is monotonic and
-numerically close, but the naive scalar column kernel is 20-30x slower than
-the vectorized row `uint4` + `dot32` kernel even at 90% exact zeros. It must
-not be integrated as-is. Any real column-major win needs Krater-style packed
-4-column `sudot4`/INT8 activation math, 32-wave CTAs, multi-expert groups and
-quantized shared staging, plus measurement of the real ReLU2 exact-zero rate;
-without those the layout change alone is a large regression. The prototype
-is kept only as a tool and rejected baseline.
+Round-5/6 isolated prototype (`nc_w2_col_bench`, target not in ctest;
+synthetic random MXFP4 E2M1 weights/scales, K=10 top-k with **5 local active
+experts** — the typical split across 2 ranks — latent=768, inter=4096, same
+1,671,168 bytes per expert in both layouts). The row kernel is a copy of the
+current direct_t1 W2 row kernel. Three column paths share the 128x32 cell
+geometry (128 scale bytes + 32 columns x64 row-pair packed bytes =2,176 B):
+
+- `col_naive`: CTA per (task,128-row stripe), 128 threads one row each,
+  shared activation bits, scalar E2M1 decode and uniform zero-column skip.
+- `col_opt`: Krater-style 32 waves/CTA (1024 threads), Q8_0 activation cells
+  (FP16 scale + 32 nonnegative int8 codes in 36 B), packed 4-column
+  `sudot4`, E8M0 weight exponents via `ldexpf`, zero-column skip by cell.
+  This prototype uses one expert per CTA (`n_groups` grouping is not built),
+  so occupancy is lower than an integrated version.
+- Both `col_naive` and `row` keep BF16 activations and agree to max abs
+  <=7.6e-6; `col_opt` changes activation math to Q8_0 and is compared by RMS.
+
+Mean of 120 launches including atomic result update, exact activation zero
+fraction 0/0.25/0.50/0.75/0.90:
+
+| zeros | row us | col_naive us | col_opt us | col_opt speedup | opt RMS rel | opt max abs |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0% | 19.75 | 529.74 | 19.39 | 1.02x | 0.00474 | 0.270 |
+| 25% | 19.62 | 474.97 | 18.27 | 1.07x | 0.00457 | 0.220 |
+| 50% | 19.68 | 315.34 | 15.47 | 1.27x | 0.00431 | 0.163 |
+| 75% | 19.64 | 131.70 | 11.94 | 1.65x | 0.00397 | 0.134 |
+| 90% | 19.67 | 78.86 | 10.68 | 1.84x | 0.00283 | 0.0575 |
+
+Krater's `mxfp4_col.hpp` notes squared ReLU "leaves one value in six"
+(~83% zeros), between the 75% and 90% rows, so an optimized packed column
+kernel has an isolated potential of roughly **1.65–1.84x on W2**, about
+5–7% of decode GPU busy if integrated without overhead. At zero sparsity it
+is only neutral (1.02x). The naive scalar column kernel is 10–27x slower and
+must not be integrated. Q8_0 activation math introduces ~0.3–0.5% RMS error
+on this synthetic dot product; before any production switch it must be
+validated on the full model teacher-forced suite and the exact ReLU2 zero
+rate measured on real activations. No production code was changed: this is
+an isolated potential measurement only. A full migration still has to move
+all W2 consumers/upload/phase/CPU fallback and add multi-expert grouping.
 
 ## 5. Not completed in Phase 3 / explicit follow-ups
 
