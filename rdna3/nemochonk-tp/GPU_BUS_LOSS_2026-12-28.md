@@ -101,3 +101,46 @@ package SHA-256 matched the server's APT metadata
 This was a static string check only. Verify the [upstream fix 678d0b30f9](https://upd.dev/kernel/linux/commit/678d0b30f930b4870a2a36eb358fab67f1f1bffc)
 or equivalent logic in the driver that will actually load before relying on
 an upgrade. The candidate kernel was never installed or booted in this check.
+
+## Trial prepared on Dec 28, 2026
+
+The active Ubuntu 7.0.0-48 headers lack the PCI bridge history needed by
+the full upstream change. The trial uses [strict bus matching](https://www.mail-archive.com/amd-gfx@lists.freedesktop.org/msg153542.html)
+on this host. It rejects a VFCT entry from the other GPU. The search can
+continue to a later entry or use the existing VBIOS fallback. PCI bus
+renumbering could prevent a valid VFCT match. No card ROM is written.
+
+The server bundle is in `Z:\AI\vfct-20261228`. It targets only AMDGPU
+7.2.3-2428518.26.04 on 7.0.0-48-generic. Keep 7.0.0-44 as the fallback.
+Do not reuse this binary with other kernels. DKMS rebuilds can replace it.
+The candidate is unsigned. Secure Boot and mandatory module signature
+enforcement were off at preparation time.
+
+| File | SHA-256 |
+| --- | --- |
+| vfct.patch | `db5ad8fb3e7ad6b18ac224026471f6b6b2731cd55fb2d7d2b0fa9adca07c59a5` |
+| amdgpu.ko.zst | `a5a31315d9c073c1e9df59658037080a856bb6bb4cd84c27969b0e09d3ec43df` |
+| trial.sh | `ab81b484b862a1e7b4c636f6be3b2296344142c2f80751a14bad4a28ea01253f` |
+
+A temporary unprivileged build passed all eight matcher cases. Version,
+vermagic, dependencies, all 1,197 imported symbol versions and exports
+matched the installed driver. The warning list matched the earlier DKMS
+build. The installer preflight passed. A temporary file simulation tested
+replacement, rollback and recovery after a simulated mkinitramfs error.
+Real initramfs creation, boot and sustained GPU use still require validation.
+
+In the bundle directory on the Linux host, verify the script hash before
+administrative use. `bash trial.sh check` is read-only. During maintenance,
+`sudo bash trial.sh install` saves the old driver and initramfs under
+`/var/backups/amdgpu-vfct-7.0.0-48-generic` and stages the change for reboot.
+Reboot only after successful installation, with console access available.
+The script does not restart the host. If boot fails, select the -44 kernel
+from GRUB. To restore the saved -48 files, verify the script again, run
+`sudo bash trial.sh rollback` and reboot after success.
+
+After boot check `/sys/module/amdgpu/srcversion` for
+`F7075501F3E1157C040AC50`, both PCI devices, their VBIOS strings and ROCm
+enumeration. The original source version is `E2D5B1AADC9CCDF8C90B651`.
+Stop if either board is missing or the images still match. Verify sustained
+operation through idle and load transitions before attributing the losses
+to VFCT.
