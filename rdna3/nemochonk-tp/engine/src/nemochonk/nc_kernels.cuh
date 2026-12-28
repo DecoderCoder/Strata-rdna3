@@ -279,6 +279,22 @@ void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cach
                            int pos_start, int T, int idx_dim, cudaStream_t stream,
                            const int32_t* d_pos = nullptr);
 
+// Experimental resident compact indexer keys: 128 signed int8 codes + fp32 scale + uint16 L1 of codes + 2B pad.
+constexpr size_t NC_IDX8_ROW_BYTES = 136;
+void nc_idx8_k_cache_append(const __nv_bfloat16* k_idx, uint8_t* idx8_k_cache,
+                            int pos_start, int T, int idx_dim, cudaStream_t stream,
+                            const int32_t* d_pos = nullptr);
+void nc_dsa_indexer_topk_i8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                            const uint8_t* idx8_k_cache, const __nv_bfloat16* idx_bf16_k,
+                            float* score_scratch, int32_t* topk_out, float* threshold_scratch,
+                            int pos_start, int T, int idx_heads, int idx_dim, int topk,
+                            cudaStream_t stream, uint32_t* topk_scratch = nullptr,
+                            bool scores_only = false, const int32_t* d_pos = nullptr,
+                            int max_kv_cap = 0, uint64_t* d_cand_count = nullptr,
+                            int32_t* cand_ids = nullptr, int32_t* cand_counts = nullptr,
+                            int32_t* cand_overflow = nullptr, __nv_bfloat16* cand_bf16 = nullptr,
+                            int cand_cap = 0);
+
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
@@ -298,6 +314,14 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       NcKvType kv_type = NcKvType::BF16,
                       bool use_tc = false,
                       const int32_t* d_pos = nullptr);
+
+bool nc_mqa_attention_page_update(const __nv_bfloat16* q,
+                                  const void* k_page, const void* v_page,
+                                  const int32_t* sparse_idx, int topk,
+                                  __nv_bfloat16* out, float* acc_o, float* acc_ml,
+                                  int T, int n_heads, int head_dim,
+                                  int win_lo, int win_rows, int first, int last,
+                                  NcKvType kv_type, cudaStream_t stream);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
@@ -342,9 +366,23 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
+    cudaStream_t stream, bool use_tc = false, bool deterministic = false);
 
 // 100%-VRAM-resident zero-host-sync GPU-direct MXFP4 MoE for T<=6 (CUDA-graph capturable, bit-exact, EP-ranged)
+void nc_kv_topk_gather(const uint8_t* host_k, const uint8_t* host_v,
+                       const int32_t* d_selected, uint8_t* stage_k, uint8_t* stage_v,
+                       int topk, size_t row_b, int pos_start, cudaStream_t stream);
+
+void nc_tp_spill_ring_stage_patch(int32_t* d_topk_ids, const int32_t* d_slot_map,
+                                  const uint8_t* host_spill, uint8_t* expert_pool,
+                                  size_t eb_total, int e0, int local_E, int keep, int stage,
+                                  int K, int32_t* d_ring_expert, uint64_t* d_ring_last_use,
+                                  uint64_t* d_ring_seq, uint64_t* d_ring_stats,
+                                  int32_t* d_task_hs, cudaStream_t stream);
+
+void nc_tp_phase_count(const int32_t* d_topk_ids, const int32_t* d_slot_map,
+                       int e0, int local_E, int keep, int base_slots, int K,
+                       unsigned long long* d_stats, cudaStream_t stream);
 void nc_mxfp4_experts_gpu_direct_t1(
     const __nv_bfloat16* latent_in,
     const uint8_t* d_expert_pool,
@@ -352,7 +390,9 @@ void nc_mxfp4_experts_gpu_direct_t1(
     const int32_t* d_topk_ids, const float* d_topk_wts,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int E, int K, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, int exp_start = 0, int exp_end = -1);
+    cudaStream_t stream, int exp_start = 0, int exp_end = -1,
+    const int32_t* d_local_map = nullptr, const uint8_t* host_spill = nullptr,
+    uint64_t* policy_counts = nullptr);
 
 void nc_mxfp4_experts_gpu_direct_small(
     const __nv_bfloat16* latent_in,

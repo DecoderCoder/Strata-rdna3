@@ -900,7 +900,13 @@ void nc_ar_large_impl(const NcTpAllReduce& ar, T* const* ptrs, int64_t n_elems,
         }
 
         if (ar.tp_size == 2) {
-            // 2-GPU NVLink direct peer copy + add (both GPUs pull in parallel)
+            // 2-GPU NVLink direct peer copy + add (both GPUs pull in parallel).
+            // Validation mode adds phase barriers: copy must read the peer buffer before the
+            // peer's in-place add rewrites it, and add must finish before the next layer.
+            const bool det_ar = [] {
+                const char* de = std::getenv("STRATA_NC_DETERMINISTIC_VALIDATE");
+                return de && *de && std::atoi(de) != 0;
+            }();
             cudaSetDevice(ar.dev_ids[0]);
             cudaStreamWaitEvent(streams[0], ar.ev_ready[1], 0);
             cudaMemcpyPeerAsync(ar.d_large_peer[0], ar.dev_ids[0],
@@ -910,12 +916,24 @@ void nc_ar_large_impl(const NcTpAllReduce& ar, T* const* ptrs, int64_t n_elems,
             cudaStreamWaitEvent(streams[1], ar.ev_ready[0], 0);
             cudaMemcpyPeerAsync(ar.d_large_peer[1], ar.dev_ids[1],
                                 ptrs[0] + slice_off, ar.dev_ids[0], slice_bytes, streams[1]);
+            if (det_ar) {
+                cudaSetDevice(ar.dev_ids[0]);
+                (void)cudaStreamSynchronize(streams[0]);
+                cudaSetDevice(ar.dev_ids[1]);
+                (void)cudaStreamSynchronize(streams[1]);
+            }
 
             cudaSetDevice(ar.dev_ids[0]);
             nc_ar_launch_add<T>(ptrs[0] + slice_off, reinterpret_cast<const T*>(ar.d_large_peer[0]), slice_cnt, streams[0]);
 
             cudaSetDevice(ar.dev_ids[1]);
             nc_ar_launch_add<T>(ptrs[1] + slice_off, reinterpret_cast<const T*>(ar.d_large_peer[1]), slice_cnt, streams[1]);
+            if (det_ar) {
+                cudaSetDevice(ar.dev_ids[0]);
+                (void)cudaStreamSynchronize(streams[0]);
+                cudaSetDevice(ar.dev_ids[1]);
+                (void)cudaStreamSynchronize(streams[1]);
+            }
             continue;
         }
 

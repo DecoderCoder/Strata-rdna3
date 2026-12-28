@@ -3,6 +3,7 @@
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
+#include "nc_tier_policy.hpp"
 #include "nc_tp_allreduce.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <mutex>
 #include <numeric>
@@ -23,6 +25,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <sys/resource.h>
 
 namespace strata::nemochonk {
 
@@ -146,6 +149,135 @@ struct HostExpertSlice {
     size_t nbytes = 0;
 };
 
+// Explicit, contiguous virtual expert pool for phase-aware residency.
+// Reserve the full E-slot address range once per layer; physically map only
+// the prefill pool [0,pool_slots). Decode extends the same base contiguously
+// with one hipMemCreate/hipMemMap of the missing slot range, so GPU kernels
+// keep one flat pool pointer and no allocator fragmentation occurs. Reversing
+// to prefill unmaps/releases only the extension.
+struct NcPhaseExpertPool {
+    int dev = -1;
+    uint8_t* base = nullptr;
+    size_t cap_bytes = 0, base_bytes = 0, ext_bytes = 0;
+#if defined(STRATA_USE_HIP)
+    hipMemGenericAllocationHandle_t h_base = nullptr, h_ext = nullptr;
+#endif
+    bool base_mapped = false, extended = false;
+
+    NcPhaseExpertPool() = default;
+    ~NcPhaseExpertPool() { release(); }
+    NcPhaseExpertPool(const NcPhaseExpertPool&) = delete;
+    NcPhaseExpertPool& operator=(const NcPhaseExpertPool&) = delete;
+    NcPhaseExpertPool(NcPhaseExpertPool&& o) noexcept { move_from(o); }
+    NcPhaseExpertPool& operator=(NcPhaseExpertPool&& o) noexcept {
+        if (this != &o) { release(); move_from(o); }
+        return *this;
+    }
+    void move_from(NcPhaseExpertPool& o) noexcept {
+        dev = o.dev; base = o.base; cap_bytes = o.cap_bytes; base_bytes = o.base_bytes; ext_bytes = o.ext_bytes;
+#if defined(STRATA_USE_HIP)
+        h_base = o.h_base; h_ext = o.h_ext;
+#endif
+        base_mapped = o.base_mapped; extended = o.extended;
+        o.dev = -1; o.base = nullptr; o.cap_bytes = o.base_bytes = o.ext_bytes = 0;
+#if defined(STRATA_USE_HIP)
+        o.h_base = nullptr; o.h_ext = nullptr;
+#endif
+        o.base_mapped = false; o.extended = false;
+    }
+    uint8_t* ptr() const { return base; }
+
+    bool create(int dev_id, size_t base_b, size_t cap_b, std::string& err) {
+        release();
+#if defined(STRATA_USE_HIP)
+        dev = dev_id;
+        hipMemAllocationProp prop{};
+        prop.type = hipMemAllocationTypePinned;
+        prop.location.type = hipMemLocationTypeDevice;
+        prop.location.id = dev_id;
+        size_t gran = 0;
+        hipError_t e = hipMemGetAllocationGranularity(&gran, &prop, hipMemAllocationGranularityMinimum);
+        if (e != hipSuccess || gran == 0 || (base_b % gran) != 0 || (cap_b % gran) != 0) {
+            err = std::string("phase pool granularity/alignment failed: ") + hipGetErrorString(e);
+            return false;
+        }
+        void* p = nullptr;
+        e = hipMemAddressReserve(&p, cap_b, 0, nullptr, 0);
+        if (e != hipSuccess) { err = std::string("phase pool hipMemAddressReserve failed: ") + hipGetErrorString(e); return false; }
+        base = static_cast<uint8_t*>(p);
+        cap_bytes = cap_b;
+        e = hipMemCreate(&h_base, base_b, &prop, 0);
+        if (e != hipSuccess) { err = std::string("phase pool hipMemCreate(base) failed: ") + hipGetErrorString(e); release(); return false; }
+        e = hipMemMap(base, base_b, 0, h_base, 0);
+        if (e != hipSuccess) { err = std::string("phase pool hipMemMap(base) failed: ") + hipGetErrorString(e); release(); return false; }
+        base_mapped = true;
+        hipMemAccessDesc acc{};
+        acc.location = prop.location;
+        acc.flags = hipMemAccessFlagsProtReadWrite;
+        e = hipMemSetAccess(base, base_b, &acc, 1);
+        if (e != hipSuccess) { err = std::string("phase pool hipMemSetAccess(base) failed: ") + hipGetErrorString(e); release(); return false; }
+        base_bytes = base_b;
+        return true;
+#else
+        (void)dev_id; (void)base_b; (void)cap_b; err = "phase pool requires HIP"; return false;
+#endif
+    }
+
+    bool extend(size_t ext_b, std::string& err) {
+#if defined(STRATA_USE_HIP)
+        if (!base_mapped || ext_b == 0 || ext_b + base_bytes > cap_bytes || extended) {
+            err = "phase pool extend invalid state";
+            return false;
+        }
+        hipMemAllocationProp prop{};
+        prop.type = hipMemAllocationTypePinned;
+        prop.location.type = hipMemLocationTypeDevice;
+        prop.location.id = dev;
+        hipError_t e = hipMemCreate(&h_ext, ext_b, &prop, 0);
+        if (e != hipSuccess) { err = std::string("phase pool hipMemCreate(ext) failed: ") + hipGetErrorString(e); return false; }
+        uint8_t* at = base + base_bytes;
+        e = hipMemMap(at, ext_b, 0, h_ext, 0);
+        if (e != hipSuccess) { hipMemRelease(h_ext); h_ext = nullptr; err = std::string("phase pool hipMemMap(ext) failed: ") + hipGetErrorString(e); return false; }
+        hipMemAccessDesc acc{};
+        acc.location = prop.location;
+        acc.flags = hipMemAccessFlagsProtReadWrite;
+        e = hipMemSetAccess(at, ext_b, &acc, 1);
+        if (e != hipSuccess) { hipMemUnmap(at, ext_b); hipMemRelease(h_ext); h_ext = nullptr; err = std::string("phase pool hipMemSetAccess(ext) failed: ") + hipGetErrorString(e); return false; }
+        ext_bytes = ext_b;
+        extended = true;
+        return true;
+#else
+        (void)ext_b; err = "phase pool requires HIP"; return false;
+#endif
+    }
+
+    void unextend() {
+#if defined(STRATA_USE_HIP)
+        if (base_mapped && extended) {
+            hipMemUnmap(base + base_bytes, ext_bytes);
+            if (h_ext) { hipMemRelease(h_ext); h_ext = nullptr; }
+        }
+#endif
+        extended = false; ext_bytes = 0;
+    }
+
+    void release() {
+#if defined(STRATA_USE_HIP)
+        if (base) {
+            unextend();
+            if (base_mapped) {
+                hipMemUnmap(base, base_bytes);
+                if (h_base) { hipMemRelease(h_base); h_base = nullptr; }
+            }
+            hipMemAddressFree(base, cap_bytes);
+        }
+#else
+        (void)base;
+#endif
+        base = nullptr; cap_bytes = base_bytes = ext_bytes = 0; base_mapped = extended = false; dev = -1;
+    }
+};
+
 struct MoeLayerWeights {
     float*         d_shortcut_read_logit = nullptr;
     __nv_bfloat16* shortcut_pre_norm = nullptr;
@@ -177,11 +309,60 @@ struct MoeLayerWeights {
     // TP=2 on 24 GiB cards: tail local experts live in pinned host memory and are staged into
     // `tp_spill_stage` VRAM slots inside d_expert_pool on demand (T=1 decode/1-token chunks).
     uint8_t* tp_host_spill = nullptr;
+    int32_t* d_tp_slot_map = nullptr; // local expert -> resident slot >=0 or -(host spill slot + 1)
     int tp_spill_keep = 0;
     int tp_spill_stage = 0;
     int tp_spill_count = 0;
+    // Phase-aware GPU residency: VMM pool reserve + explicit extension mapping.
+    int tp_moe_index = -1; // trunk MoE layer index for phase diagnostics
+    NcPhaseExpertPool tp_phase_pool;
+    bool tp_phase_enabled = false;
+    bool tp_phase_decode_resident = false;
+    int tp_phase_base_slots = 0;
+    int tp_phase_ext_slots = 0;       // maximum extension slots (full missing cold count)
+    int tp_phase_ext_map_slots = 0;   // actually mapped extension slots this request
+    int tp_phase_resident_cold = 0;   // cold experts reloaded into VRAM
+    int tp_phase_missing_cold = 0;    // lowest-heat tail kept mapped-host GPU fallback
+    int tp_phase_scratch_slot = 0;    // mapped slot reserved for deterministic validation staging
+    size_t tp_phase_ext_bytes = 0;
+    bool tp_phase_stats_enabled = false; // optional per-token routed hit-rate counters
+    uint64_t* d_phase_stats = nullptr;   // [hot, base-staging cold, extension cold, missing host tail, local total]
+    uint64_t* h_phase_stats = nullptr;   // pinned mirror
+    // Opt-in Krater online decayed-LFU/admission policy over the spilled cold set.
+    bool tp_phase_policy_enabled = false;
+    std::unique_ptr<tier_policy::TierPolicy> tp_online_policy;
+    uint64_t* d_policy_counts = nullptr; // live decode selections per local expert
+    std::vector<int> tp_online_slot_hs;  // GPU cold resident slot j -> host spill index hs
+    uint64_t tp_policy_promotions = 0;
+    uint64_t tp_policy_checkpoints = 0;
+    // Experimental GPU-driven decode ring state (per layer/rank, device side; stats mirrored to pinned host).
+    int32_t* d_tp_ring_expert = nullptr;
+    uint64_t* d_tp_ring_last_use = nullptr;
+    uint64_t* d_tp_ring_seq = nullptr;
+    uint64_t* d_tp_ring_stats = nullptr;
+    int32_t* d_tp_ring_task_hs = nullptr;
+    uint64_t* h_tp_ring_stats = nullptr;
+    cudaEvent_t ev_ring_copy_start = nullptr, ev_ring_copy_end = nullptr;
+    bool ring_timing_pending = false;
+    double ring_copy_ms = 0.0;
+    std::vector<int> tp_expert_slot;  // local expert -> resident slot [0,keep), or -1 if host-spilled
+    std::vector<int> tp_slot_expert;  // resident slot -> local expert
+    std::vector<int> tp_spill_slot;   // local expert -> host spill slot, or -1 if resident
+    std::vector<int> tp_host_expert;  // host spill slot -> local expert
+    std::vector<uint64_t> tp_route_counts; // online per-local-expert routing counters
     std::vector<int> tp_stage_expert; // spilled local expert currently in each staging slot (-1 empty)
+    std::vector<uint64_t> tp_stage_last_use;
     int tp_stage_next = 0;            // round-robin replacement cursor
+    uint64_t tp_stage_seq = 0;
+    uint64_t tp_sel_resident = 0, tp_sel_spilled = 0;
+    uint64_t tp_ring_hits = 0, tp_ring_misses = 0;
+    uint64_t tp_h2d_calls = 0, tp_h2d_bytes = 0;
+    uint64_t tp_prefill_copies = 0, tp_prefill_batches = 0, tp_prefill_span_active = 0;
+    uint64_t tp_wait_count = 0;
+    double tp_copy_ms = 0.0, tp_wait_ms = 0.0, tp_prefill_span_ms = 0.0;
+    bool tp_timing_pending = false;
+    cudaEvent_t ev_spill_copy_start = nullptr, ev_spill_copy_end = nullptr;
+    cudaEvent_t ev_spill_wait_start = nullptr, ev_spill_wait_end = nullptr;
     bool all_vram_identity = false; // true when all E MXFP4 experts reside in d_expert_pool at slot==e (zero host sync!)
 
     // Asymmetric Peer GPU VRAM resident pool (when --peer-device >= 0; permanently pinned, no host RAM copy)
@@ -259,6 +440,20 @@ struct DsaCache {
     NcVmmRange k_vmm;
     NcVmmRange v_vmm;
     NcVmmRange idx_vmm;
+    // Experimental host-backed KV (Q8_0/Q4_0 only): pinned host is authoritative,
+    // quantized rows live in a shared double-buffered VRAM layer staging pair.
+    bool host_kv = false;
+    uint8_t* h_k_cache = nullptr;
+    uint8_t* h_v_cache = nullptr;
+    uint64_t host_kv_bytes = 0;
+    cudaEvent_t ev_kv_written = nullptr;
+    // Experimental resident compact int8 indexer keys (replaces the BF16 indexer cache).
+    bool idx_int8 = false;
+    uint8_t* idx8_k_cache = nullptr;
+    uint64_t idx8_bytes = 0;
+    // Authoritative normalized BF16 indexer keys (pinned host, mapped) for exact candidate rescore.
+    __nv_bfloat16* h_idx_bf16 = nullptr;
+    uint64_t idx_bf16_host_bytes = 0;
 };
 
 struct MtpWeights {
@@ -382,6 +577,8 @@ struct GpuCtx {
     float*         d_idx_scores = nullptr;
     uint32_t*      d_idx_topk_scratch = nullptr;
     int32_t*       d_idx_topk = nullptr;
+    float*         d_idx8_threshold = nullptr;
+    int32_t*       d_idx_iota = nullptr;
     float*         d_attn_split_o = nullptr;
     float*         d_attn_split_ml = nullptr;
 
@@ -416,6 +613,16 @@ struct GpuCtx {
     int32_t* h_task_tok = nullptr;
     float*   h_task_wt = nullptr;
     GpuExpertGroup* h_groups = nullptr;
+    // Double-buffered descriptor/weight-prefetch ring used only by the experimental TP spill tier.
+    GpuExpertGroup* h_spill_groups[2] = {};
+    GpuExpertGroup* d_spill_groups[2] = {};
+    int32_t*        h_spill_tok[2] = {};
+    int32_t*        d_spill_tok[2] = {};
+    float*          h_spill_wt[2] = {};
+    float*          d_spill_wt[2] = {};
+    cudaEvent_t     ev_spill_ready[2] = {};
+    cudaEvent_t     ev_spill_done[2] = {};
+    cudaEvent_t     ev_spill_desc[2] = {};
 
     // Event-pipelined MoE dispatch (zero GPU-idle stream syncs + single D2H router & H2D task/group packet rings!)
     uint8_t*        d_router_d2h = nullptr;
@@ -431,6 +638,58 @@ struct GpuCtx {
     cudaEvent_t     ev_aux_start = nullptr;
     cudaEvent_t     ev_aux_read_done = nullptr;
     cudaEvent_t     ev_routed_done = nullptr;
+
+    // Experimental host-backed DSA KV: shared per-rank double-buffered full-layer VRAM staging.
+    uint8_t*    kv_host_stage[2] = {};
+    size_t      kv_host_stage_bytes = 0;
+    int         kv_host_stage_cur = 0;
+    bool        kv_host_stage_used[2] = {};
+    cudaEvent_t ev_kv_prefetch[2] = {};
+    cudaEvent_t ev_kv_stage_free[2] = {};
+    uint64_t    kv_host_bytes = 0;
+    uint64_t    kv_h2d_bytes = 0, kv_d2h_bytes = 0;
+    uint64_t    kv_h2d_calls = 0, kv_d2h_calls = 0;
+    uint64_t    kv_prefetch_waits = 0;
+    uint64_t    prefill_h2d_bytes = 0, decode_h2d_bytes = 0;
+    uint64_t    prefill_h2d_calls = 0, decode_h2d_calls = 0;
+    uint64_t    prefill_d2h_bytes = 0, decode_d2h_bytes = 0;
+    uint64_t    prefill_d2h_calls = 0, decode_d2h_calls = 0;
+    uint64_t    decode_kv_calls = 0, decode_topk_gather_calls = 0, decode_topk_gather_rows = 0;
+    uint64_t    idx_bf16_d2h_bytes = 0, idx_bf16_rows = 0;
+    uint64_t*   d_idx_cand_count = nullptr;
+    int32_t*    d_idx_cand_ids = nullptr;
+    int32_t*    d_idx_cand_counts = nullptr;
+    int32_t*    d_idx_cand_overflow = nullptr;
+    __nv_bfloat16* d_idx_cand_bf16 = nullptr;
+    int         idx_cand_cap = 65536;
+    size_t      idx_cand_vram_bytes = 0;
+    uint8_t*    kv_host_append = nullptr;
+    int         kv_host_page_rows = 0;
+    int         kv_host_append_rows = 0;
+    size_t      kv_host_page_stage_bytes = 0;
+    size_t      kv_host_append_bytes = 0;
+    bool        kv_host_paged = false;
+    uint64_t    prefill_paged_windows = 0;
+    // Progress/phase timing (heartbeat). Events are lightweight and only synced when enabled.
+    cudaEvent_t ev_ph_idx_s = nullptr, ev_ph_idx_e = nullptr;
+    cudaEvent_t ev_ph_attn_s = nullptr, ev_ph_attn_e = nullptr;
+    cudaEvent_t ev_ph_d2h_s = nullptr, ev_ph_d2h_e = nullptr;
+    bool        ph_idx_pend = false, ph_attn_pend = false, ph_d2h_pend = false;
+    uint64_t    ph_idx_skipped = 0, ph_attn_skipped = 0, ph_d2h_skipped = 0;
+    double      ph_idx_ms = 0.0, ph_attn_ms = 0.0, ph_d2h_ms = 0.0;
+    uint64_t    ph_idx_calls = 0, ph_attn_calls = 0;
+    cudaEvent_t ev_idx_start = nullptr, ev_idx_end = nullptr;
+    double      idx_engine_ms = 0.0;
+    uint64_t    idx_engine_calls = 0, idx_engine_queries = 0;
+    // Small decode-only VRAM ring: two slots, each K+V for dsa_topk rows.
+    uint8_t*    kv_decode_ring[2] = {};
+    size_t      kv_decode_ring_slot_bytes = 0;
+    int         kv_decode_ring_cur = 0;
+    cudaEvent_t ev_kv_copy_start = nullptr, ev_kv_copy_end = nullptr;
+    cudaEvent_t ev_kv_wait_start = nullptr, ev_kv_wait_end = nullptr;
+    cudaEvent_t ev_kv_gather_start = nullptr, ev_kv_gather_end = nullptr;
+    bool kv_copy_timing_pending = false, kv_wait_timing_pending = false, kv_gather_timing_pending = false;
+    double kv_copy_ms = 0.0, kv_wait_ms = 0.0, kv_topk_gather_ms = 0.0;
 
     // --cuda-graph: one executable graph per (block, T, GDP-history, q8) decode / verify segment; keys whose capture
     // failed run eagerly from then on.
@@ -490,6 +749,39 @@ struct GpuCtx {
         return static_cast<T*>(p);
     }
 
+    // Phase-aware activation scratch resize: free a tracked Tmax-scaled buffer
+    // and replace it with a smaller/larger tracked allocation, keeping the
+    // allocs registry exact for teardown. Caller drains streams first.
+    template <typename T>
+    bool phase_free(T*& ptr, std::string& err) {
+        if (!ptr) return true;
+        auto it = std::find(allocs.begin(), allocs.end(), static_cast<void*>(ptr));
+        if (it != allocs.end()) allocs.erase(it);
+        cudaError_t fe = cudaFree(static_cast<void*>(ptr));
+        ptr = nullptr;
+        if (fe != cudaSuccess) {
+            err = std::string("phase scratch free failed on GPU ") + std::to_string(dev_id) +
+                  ": " + cudaGetErrorString(fe);
+            return false;
+        }
+        return true;
+    }
+
+    template <typename T>
+    T* phase_realloc(T* old_ptr, size_t new_count, std::string& err) {
+        if (old_ptr) {
+            auto it = std::find(allocs.begin(), allocs.end(), static_cast<void*>(old_ptr));
+            if (it != allocs.end()) allocs.erase(it);
+            cudaError_t fe = cudaFree(static_cast<void*>(old_ptr));
+            if (fe != cudaSuccess) {
+                err = std::string("phase scratch resize free failed on GPU ") + std::to_string(dev_id) +
+                      ": " + cudaGetErrorString(fe);
+                return nullptr;
+            }
+        }
+        return dev_alloc<T>(new_count, err);
+    }
+
     void free_all() {
         cudaSetDevice(dev_id);
         if (copy_stream) cudaStreamSynchronize(copy_stream);
@@ -497,6 +789,12 @@ struct GpuCtx {
         for (int i = 0; i < PROMO_RING; ++i) {
             if (promo_ring_ev[i]) { cudaEventDestroy(promo_ring_ev[i]); promo_ring_ev[i] = nullptr; }
             if (h_promo_ring[i])  { cudaFreeHost(h_promo_ring[i]); h_promo_ring[i] = nullptr; }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (ev_kv_prefetch[i]) { cudaEventDestroy(ev_kv_prefetch[i]); ev_kv_prefetch[i] = nullptr; }
+            if (ev_kv_stage_free[i]) { cudaEventDestroy(ev_kv_stage_free[i]); ev_kv_stage_free[i] = nullptr; }
+            kv_host_stage[i] = nullptr;
+            kv_host_stage_used[i] = false;
         }
         for (int i = 0; i < COLD_STAGE_BUFS; ++i) {
             if (ev_cold_copy[i])    { cudaEventDestroy(ev_cold_copy[i]); ev_cold_copy[i] = nullptr; }
@@ -1003,11 +1301,51 @@ struct NcEngine::Impl {
     bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err) {
         dc.kv_type = opts.kv_type;
         const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
+        const bool kv_host_env = [] {
+            const char* e = std::getenv("STRATA_NC_KV_HOST");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        const bool idx8_env = [] {
+            const char* e = std::getenv("STRATA_NC_IDX_INT8");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        const bool idx8_mode = idx8_env && tp_size > 1;
+        auto alloc_idx_cache = [&]() -> bool {
+            if (idx8_mode) {
+                dc.idx_int8 = true;
+                dc.idx8_bytes = (size_t)opts.max_ctx * NC_IDX8_ROW_BYTES;
+                if (!(dc.idx8_k_cache = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * NC_IDX8_ROW_BYTES, err))) return false;
+                dc.idx_bf16_host_bytes = (size_t)opts.max_ctx * (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16);
+                if (cudaMallocHost((void**)&dc.h_idx_bf16, dc.idx_bf16_host_bytes) != cudaSuccess) {
+                    err = "BF16 indexer candidate-key pinned host allocation failed";
+                    return false;
+                }
+                return true;
+            }
+            if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.dsa_head_dim, err))) return false;
+            return true;
+        };
+        if (kv_host_env && tp_size > 1) {
+            if (opts.elastic) {
+                err = "STRATA_NC_KV_HOST is not compatible with --elastic";
+                return false;
+            }
+            dc.host_kv = true;
+            const size_t bytes = (size_t)opts.max_ctx * kv_row_b;
+            if (cudaMallocHost((void**)&dc.h_k_cache, bytes) != cudaSuccess ||
+                cudaMallocHost((void**)&dc.h_v_cache, bytes) != cudaSuccess) {
+                err = "STRATA_NC_KV_HOST pinned host allocation failed";
+                return false;
+            }
+            dc.host_kv_bytes = 2u * (uint64_t)bytes;
+            g.kv_host_bytes += dc.host_kv_bytes;
+            NC_CUDA_CHECK(cudaEventCreateWithFlags(&dc.ev_kv_written, cudaEventDisableTiming));
+            return alloc_idx_cache();
+        }
         if (!opts.elastic) {
             if (!(dc.k_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
             if (!(dc.v_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
-            if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.dsa_head_dim, err))) return false;
-            return true;
+            return alloc_idx_cache();
         }
         if (nc_vmm_granularity(g.dev_id) == 0) {
             err = "CUDA VMM (--elastic) is not supported on GPU " + std::to_string(g.dev_id);
@@ -1169,6 +1507,24 @@ struct NcEngine::Impl {
     std::vector<std::vector<std::pair<int, float>>> cpu_buckets;
 
     std::unique_ptr<CpuMxfp4Pool> cpu_pool;
+    bool tp_phase_requested = false;
+    bool tp_phase_decode_active = false;
+    int tp_phase_decode_tokens = 0;
+    uint64_t tp_phase_reload_calls = 0;
+    uint64_t tp_phase_reload_bytes = 0;
+    uint64_t tp_phase_extend_bytes = 0;
+    double tp_phase_reload_ms = 0.0;
+    double tp_phase_shrink_ms = 0.0;
+    bool tp_phase_krater_requested = false;
+    int tp_phase_krater_interval = 64;
+    int tp_phase_krater_look_cap = 15;
+    int tp_phase_krater_half_life = 256;
+    int tp_phase_krater_admit_uses = 2;
+    int tp_phase_krater_admit_margin = 2;
+    int tp_phase_krater_claims_per_row = 128;
+    bool tp_phase_krater_layer_weights = false;
+    std::vector<int> tp_phase_krater_ext_plan;
+    uint64_t tp_phase_policy_promotions = 0;
 
     ~Impl() {
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
@@ -3382,6 +3738,49 @@ void NcEngine::unload() {
     }
     impl_->tp_pool.shutdown();
     impl_->tp_ar.destroy();
+    auto free_dsa_host = [&](DsaCache& dc) {
+        if (dc.ev_kv_written) { cudaEventDestroy(dc.ev_kv_written); dc.ev_kv_written = nullptr; }
+        if (dc.h_k_cache) { cudaFreeHost(dc.h_k_cache); dc.h_k_cache = nullptr; }
+        if (dc.h_v_cache) { cudaFreeHost(dc.h_v_cache); dc.h_v_cache = nullptr; }
+        if (dc.h_idx_bf16) { cudaFreeHost(dc.h_idx_bf16); dc.h_idx_bf16 = nullptr; }
+        dc.idx_bf16_host_bytes = 0;
+        dc.host_kv = false;
+        dc.host_kv_bytes = 0;
+    };
+    for (size_t r = 0; r < impl_->tp_dsa_caches.size(); ++r) {
+        for (auto& dc : impl_->tp_dsa_caches[r]) free_dsa_host(dc);
+    }
+    for (auto& dc : impl_->dsa_caches) free_dsa_host(dc);
+    if (impl_->mtp.cache.host_kv || impl_->mtp.cache.h_idx_bf16) free_dsa_host(impl_->mtp.cache);
+    for (auto& tm : impl_->tp_mtp)
+        if (tm.cache.host_kv || tm.cache.h_idx_bf16) free_dsa_host(tm.cache);
+    for (auto& g : impl_->gpus) {
+        if (g.ev_kv_copy_start) { cudaEventDestroy(g.ev_kv_copy_start); g.ev_kv_copy_start = nullptr; }
+        if (g.ev_kv_copy_end) { cudaEventDestroy(g.ev_kv_copy_end); g.ev_kv_copy_end = nullptr; }
+        if (g.ev_kv_wait_start) { cudaEventDestroy(g.ev_kv_wait_start); g.ev_kv_wait_start = nullptr; }
+        if (g.ev_kv_wait_end) { cudaEventDestroy(g.ev_kv_wait_end); g.ev_kv_wait_end = nullptr; }
+        if (g.ev_kv_gather_start) { cudaEventDestroy(g.ev_kv_gather_start); g.ev_kv_gather_start = nullptr; }
+        if (g.ev_kv_gather_end) { cudaEventDestroy(g.ev_kv_gather_end); g.ev_kv_gather_end = nullptr; }
+        if (g.ev_idx_start) { cudaEventDestroy(g.ev_idx_start); g.ev_idx_start = nullptr; }
+        if (g.ev_idx_end) { cudaEventDestroy(g.ev_idx_end); g.ev_idx_end = nullptr; }
+        if (g.ev_ph_idx_s) { cudaEventDestroy(g.ev_ph_idx_s); g.ev_ph_idx_s = nullptr; }
+        if (g.ev_ph_idx_e) { cudaEventDestroy(g.ev_ph_idx_e); g.ev_ph_idx_e = nullptr; }
+        if (g.ev_ph_attn_s) { cudaEventDestroy(g.ev_ph_attn_s); g.ev_ph_attn_s = nullptr; }
+        if (g.ev_ph_attn_e) { cudaEventDestroy(g.ev_ph_attn_e); g.ev_ph_attn_e = nullptr; }
+        if (g.ev_ph_d2h_s) { cudaEventDestroy(g.ev_ph_d2h_s); g.ev_ph_d2h_s = nullptr; }
+        if (g.ev_ph_d2h_e) { cudaEventDestroy(g.ev_ph_d2h_e); g.ev_ph_d2h_e = nullptr; }
+    }
+    for (size_t rr = 0; rr < impl_->tp_blocks.size(); ++rr) {
+        if (rr < impl_->gpus.size()) cudaSetDevice(impl_->gpus[rr].dev_id);
+        for (auto& bw : impl_->tp_blocks[rr]) {
+            if (bw.moe.ev_ring_copy_start) { cudaEventDestroy(bw.moe.ev_ring_copy_start); bw.moe.ev_ring_copy_start = nullptr; }
+            if (bw.moe.ev_ring_copy_end) { cudaEventDestroy(bw.moe.ev_ring_copy_end); bw.moe.ev_ring_copy_end = nullptr; }
+            if (bw.moe.h_tp_ring_stats) {
+                cudaFreeHost(bw.moe.h_tp_ring_stats);
+                bw.moe.h_tp_ring_stats = nullptr;
+            }
+        }
+    }
     impl_->tp_blocks.clear();
     impl_->tp_gdp_states.clear();
     impl_->tp_dsa_caches.clear();

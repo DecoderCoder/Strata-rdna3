@@ -362,6 +362,10 @@ private:
                              const NcTpProducerAr* ar_out = nullptr, bool input_act_ready = false);
     void tp_enqueue_whole_trunk_rank(int r, int T, bool is_sparse, int seq_bucket, int lm_mode);
     void tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T);
+    bool tp_phase_resize_scratch(int target_T, std::string& err);
+    bool tp_phase_enter_decode(std::string& err);
+    bool tp_phase_enter_prefill(std::string& err);
+  bool tp_phase_policy_step(std::string& err);
     bool tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T, bool run_draft_argmax, int* out_pred_id,
                           bool is_speculative_draft, std::string& err, int prev_h_row_offset = 0);
     bool tp_forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,

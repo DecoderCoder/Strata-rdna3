@@ -110,6 +110,7 @@ void print_usage() {
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
         "  --prompt TEXT          Raw text prompt (BOS + BPE, no chat tags)\n"
         "  --ids CSV              Comma-separated token IDs\n"
+        "  --ids-file PATH        Whitespace-separated token IDs (one or more per line)\n"
         "  --gen N                Max tokens to generate (default: 128)\n"
         "  --gpus N               Number of GPUs (1..8, default: 1)\n"
         "  --tp N                 Tensor+Expert Parallelism across N GPUs (1=PP, 2 or 4=TP+EP, or STRATA_NC_TP)\n"
@@ -731,7 +732,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 int main(int argc, char** argv) {
     NcEngineOpts opts;
-    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
+    std::string chat_msg, system_msg, prompt_txt, ids_csv, ids_file, image_path;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -767,6 +768,7 @@ int main(int argc, char** argv) {
         else if (a == "--reasoning") reasoning_effort = nx();
         else if (a == "--prompt") prompt_txt = nx();
         else if (a == "--ids") ids_csv = nx();
+        else if (a == "--ids-file") ids_file = nx();
         else if (a == "--gen") gen_n = std::atoi(nx().c_str());
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
         else if (a == "--tp") opts.tp_size = std::atoi(nx().c_str());
@@ -1018,7 +1020,13 @@ int main(int argc, char** argv) {
 
     // Build prompt token IDs
     std::vector<int> prompt_ids;
-    if (!ids_csv.empty()) {
+    if (!ids_file.empty()) {
+        std::ifstream f(ids_file);
+        if (!f) { std::fprintf(stderr, "ERROR: cannot open --ids-file %s\n", ids_file.c_str()); return 2; }
+        int id = 0;
+        while (f >> id) prompt_ids.push_back(id);
+        if (prompt_ids.empty()) { std::fprintf(stderr, "ERROR: --ids-file has no token ids\n"); return 2; }
+    } else if (!ids_csv.empty()) {
         prompt_ids = parse_csv_ints(ids_csv);
     } else if (!chat_msg.empty()) {
         prompt_ids = tok.encode_chat_v15(chat_msg, system_msg, reasoning_effort);
