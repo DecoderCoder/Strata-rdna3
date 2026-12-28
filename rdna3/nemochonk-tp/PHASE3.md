@@ -158,6 +158,16 @@ on GPU 1 at 12.45 us avg versus the old float Q4 12.0 us + separate act_prep
 3.58 us, matching the measured ~1% float-extension gain; the earlier
 `decode_profile_p4_bf16.json` is the stable profiling reference.
 
+Rejected experiment (round 4, router top-k): the existing opt-in warp kernel
+(`NCX_TOPK_WARP=1`) gave 168.75 tok/s raw256 versus 170.60 baseline single
+(~1.1% slower on gfx1100, matching the earlier PRO 6000 opt-in note). New
+template variants of the block kernel with 64/128/512 threads (same total
+order `(key, id)` and same sequential weight sum) gave 170.31 / 170.08 /
+170.07 tok/s versus the 256-thread reference 170.60 on single runs: no win,
+so the template was reverted and no new switch shipped. Top-k is only ~9.8 us
+per MoE layer and largely hidden on the aux stream; reducing its block width
+does not move the critical path.
+
 ## 2. Critical-path profile at the fixed tree
 
 `rocprofv3 --kernel-trace --memory-copy-trace` on raw64 (`--ids 1,21424 --gen

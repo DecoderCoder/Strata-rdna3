@@ -96,6 +96,9 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
 - **Direct peer multi-CTA producer epilogue**: 96-CTA ring 17.9–20.0 us vs
   mapped-host 13.45 us; not integrated. Single-CTA peer read 8.58 us stays a
   candidate for publish-only producer + consumer fusion.
+- **Router top-k width variants** (round 4): existing warp opt-in 168.75
+  tok/s raw256 vs 170.60 baseline single; new 64/128/512-thread block
+  templates 170.31/170.08/170.07 vs 256-thread 170.60. No gain, reverted.
 - **Selective dense replication** analysed and deferred: K-sharded output
   projection replication replaces one 6 KiB reduce with a smaller input
   all-gather, same sync count; full dense FFN replication only removes 4 of
