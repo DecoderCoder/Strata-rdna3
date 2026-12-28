@@ -268,8 +268,20 @@ analysed and rejected as a standalone win: mixer/FFN/mixer-output projections
 are K-sharded, so replicating only the output projection replaces a 6 KiB
 output reduce with a smaller input all-gather and does not reduce the 72
 synchronization points; full dense-FFN replication removes only 4 of 72
-reductions while doubling dense compute and adding ~19 MiB/GPU. Single-GPU
-equivalent and exclusive-GPU runs were not measured in this phase.
+reductions while doubling dense compute and adding ~19 MiB/GPU.
+
+Round-12 single-GPU equivalent (one RX 7900 XTX, `--gpus 1 --tp 1
+--vram-experts-gb 20 --cpu-threads 32 --expert-profile mixed`, raw64 gen64
+chunk192, MTP off): loaded in 8.41 s; dense 4.69 GiB, KV+scratch 0.10 GiB,
+experts 18.48 GiB = 212/512 slots per MoE layer = 41.4% (5936/14336 overall);
+host RAM experts 44.62 GiB; VRAM expert hits 85.6% (15099/17640, promos311);
+pp 2 tokens 56.53 tok/s, **raw64 decode 78.88 tok/s**. TP2 resident raw128/
+raw256 ~170.9 tok/s is **2.17x** the single-GPU hybrid result. This is not a
+pure single-GPU arithmetic ceiling (it is a VRAM/CPU hybrid with a different
+dense path and 44.62 GiB host expert tier), but it is the measured
+single-GPU equivalent on this server. Exclusive-GPU/kernel-interleaved
+timeline was not separately measured; the profiler trace above is dual-GPU
+concurrent with union-busy/overlap accounting.
 
 ## 3. VRAM, chunk 192 and minimal cold-expert spill
 
@@ -451,6 +463,12 @@ row BF16 19.76/19.66/19.71/19.72/19.71 us; row Q8 17.15/16.21/18.13/18.14/
 worth changing activation numerics; the column zero-skip is the main lever.
 Row-Q8 is benchmark-only, not integrated.
 
+Round-12 dispatch experiment: `--cuda-graph 1` (existing whole/segment graph
+replay path) on raw256 chunk192 gave **142.38 tok/s** versus ~170.9 with
+`--cuda-graph 0`, about **-17%**. Graph replay adds overhead/breaks the eager
+PDL/fused path on this build; rejected, default stays graph off, no code
+change shipped.
+
 ## 5. Not completed in Phase 3 / explicit follow-ups
 
 - Column-major expert W2 striped 128-row x 32-column cell format with exact
@@ -478,8 +496,10 @@ Row-Q8 is benchmark-only, not integrated.
 - Consumer-fused direct-peer all-reduce + decoder ring: protocol measured,
   engine integration not done. Needs partial rings, publish-only epilogue and
   consumer kernels for BF16 wide_write and F32 latent RMSNorm.
-- Single-GPU equivalent, exclusive-GPU/interleaved timeline and per-layer
-  hidden-tap capture: not measured; profile above is dual-GPU concurrent.
+- Single-GPU hybrid equivalent (78.88 tok/s raw64) and first per-layer hidden
+  divergence (step39 layer24) are measured (see sections 1 and 2);
+  exclusive-GPU/kernel-interleaved timeline remains not separately measured,
+  and the profile is dual-GPU concurrent.
 
 ## 6. Reproduction commands
 

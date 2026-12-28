@@ -129,6 +129,8 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
 - **Direct peer multi-CTA producer epilogue**: 96-CTA ring 17.9–20.0 us vs
   mapped-host 13.45 us; not integrated. Single-CTA peer read 8.58 us stays a
   candidate for publish-only producer + consumer fusion.
+- **CUDA/HIP graph replay** (round 12): `--cuda-graph 1` raw256 chunk192
+  142.38 tok/s vs ~170.9 with graphs off (-17%); keep graph off, no change.
 - **Router top-k width variants** (round 4): existing warp opt-in 168.75
   tok/s raw256 vs 170.60 baseline single; new 64/128/512-thread block
   templates 170.31/170.08/170.07 vs 256-thread 170.60. No gain, reverted.
@@ -193,8 +195,11 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   vs 128, decode unchanged); chunk 256 resident still hits the 816 MiB slab
   OOM. Spill16/stage10 enables 256 with ~22% prefill gain but ~7.5% decode
   loss; choose per request mix, do not silently enable.
-- Column-major W2, native gfx1100 layouts, Krater prefill methodology re-run,
-  single-GPU equivalent, per-layer tap capture remain open.
+- Still open: production column-major W2 migration/optimized multi-expert
+  kernel, native gfx1100 layouts beyond current WMMA. Done: Krater six-task/
+  25K probe measured; single-GPU TP1 hybrid raw64 measured 78.88 tok/s
+  (41.4% VRAM expert slots, 85.6% hits, host experts44.62GiB; TP2 ~170.9 =
+  2.17x); first hidden divergence measured raw64 step39 layer24 MoE.
 - Additional grouped-GEMM tile scheduling for uneven expert distributions.
 - AVX-512 CPU experts are not prioritized: GPU-side profiled expert kernels
   account for a small fraction of decode and no CPU expert execution is active
