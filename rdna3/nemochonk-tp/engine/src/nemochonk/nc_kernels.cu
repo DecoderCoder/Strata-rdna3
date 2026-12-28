@@ -7675,6 +7675,125 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_sliced(
 #endif
 }
 
+// Warp-private W2 prefill kernel: same 64 output rows per CTA and the exact
+// original K-block accumulation order as k_mxfp4_wmma_grouped<MT,false>, but
+// each of the four warps stages its own 16 weight rows and activation view in
+// private LDS banks. This removes every CTA-wide barrier from the K loop and
+// keeps each warp's active weight rows local. Output values match the generic
+// kernel per task before the router weight is applied.
+template <int MT>
+__global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_warp_private(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const GpuExpertGroup* __restrict__ groups,
+    const int32_t* __restrict__ group_tok_ids,
+    const float* __restrict__ group_weights,
+    float* __restrict__ latent_accum,
+    float* __restrict__ w2_partials,
+    int N, int K) {
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+    constexpr int M_ROWS = MT * 16;
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = grp.count;
+    if (cnt <= 0) return;
+    __shared__ __align__(16) uint4 sw[4][16][8];
+    __shared__ __align__(16) uint4 sa[4][16][8];
+    __shared__ uint8_t s_sc[4][2][16];
+    __shared__ int32_t s_toks[M_ROWS];
+    __shared__ float s_wt[M_ROWS];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    if (tid < cnt) {
+        s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+        s_wt[tid] = group_weights[grp.tok_offset + tid];
+    }
+    __syncthreads();
+    const int n_base = blockIdx.x * 64 + warp * 16;
+    const int grow = n_base + l16;
+    const bool wvalid = grow < N;
+    const int kb_all = K >> 6;
+    const uint8_t* gw = grp.w2_packed + (wvalid ? (size_t)grow * (size_t)(K >> 1) : 0);
+    const uint8_t* gs = grp.w2_scale + (wvalid ? (size_t)grow * (size_t)(K >> 5) : 0);
+    const int swz = l16 & 7;
+    const int active_mt = (cnt + 15) >> 4;
+    nc_f32x8 acc[MT];
+    #pragma unroll
+    for (int mi = 0; mi < MT; ++mi) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[mi][i] = 0.0f;
+    }
+    for (int kb = 0; kb < kb_all; ++kb) {
+        const uint4 raw = wvalid
+            ? __ldg(reinterpret_cast<const uint4*>(gw + (size_t)kb * 32u + (size_t)hi * 16u))
+            : make_uint4(0u, 0u, 0u, 0u);
+        uint32_t ow[4][4];
+        nc_mxfp4_u32_to_bf16x8(raw.x, ow[0]);
+        nc_mxfp4_u32_to_bf16x8(raw.y, ow[1]);
+        nc_mxfp4_u32_to_bf16x8(raw.z, ow[2]);
+        nc_mxfp4_u32_to_bf16x8(raw.w, ow[3]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            sw[warp][l16][(hi * 4 + j) ^ swz] = make_uint4(ow[j][0], ow[j][1], ow[j][2], ow[j][3]);
+        }
+        s_sc[warp][hi][l16] = wvalid ? __ldg(gs + (size_t)kb * 2u + (size_t)hi) : (uint8_t)0;
+        #pragma unroll
+        for (int it = lane; it < M_ROWS * 8; it += 32) {
+            const int row = it >> 3;
+            const int chunk = it & 7;
+            uint4 av = make_uint4(0u, 0u, 0u, 0u);
+            if (row < cnt) {
+                const size_t xrow = (size_t)(grp.tok_offset + row);
+                av = __ldg(reinterpret_cast<const uint4*>(
+                    inter_in + xrow * (size_t)K + (size_t)(kb << 6) + (size_t)(chunk << 3)));
+            }
+            sa[warp][row][chunk ^ (row & 7)] = av;
+        }
+        __syncwarp();
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const nc_bf16x16 b0 = nc_lds_bf16_frag(sw[warp][l16], half * 2, l16);
+            const nc_bf16x16 b1 = nc_lds_bf16_frag(sw[warp][l16], half * 2 + 1, l16);
+            const float sc = wvalid ? 0.5f * d_e8m0_to_f32(s_sc[warp][half][l16]) : 0.0f;
+            #pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+                if (mi >= active_mt) break;
+                const int a_row = mi * 16 + l16;
+                const nc_bf16x16 a0 = nc_lds_bf16_frag(sa[warp][a_row], half * 2, a_row);
+                const nc_bf16x16 a1 = nc_lds_bf16_frag(sa[warp][a_row], half * 2 + 1, a_row);
+                nc_f32x8 part = nc_wmma_bf16_zero();
+                part = nc_wmma_bf16(a0, b0, part);
+                part = nc_wmma_bf16(a1, b1, part);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[mi][i] = fmaf(part[i], sc, acc[mi][i]);
+            }
+        }
+        __syncwarp();
+    }
+    if (!wvalid) return;
+    const int out_n = grow;
+    #pragma unroll
+    for (int mi = 0; mi < MT; ++mi) {
+        if (mi >= active_mt) break;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = mi * 16 + 2 * i + hi;
+            if (m < cnt) {
+                if (w2_partials != nullptr) {
+                    w2_partials[(size_t)(grp.tok_offset + m) * (size_t)N + out_n] = acc[mi][i] * s_wt[m];
+                } else {
+                    atomicAdd(&latent_accum[(size_t)s_toks[m] * (size_t)N + out_n], acc[mi][i] * s_wt[m]);
+                }
+            }
+        }
+    }
+#else
+    (void)inter_in; (void)groups; (void)group_tok_ids; (void)group_weights;
+    (void)latent_accum; (void)w2_partials; (void)N; (void)K;
+#endif
+}
+
 // Reduce private per-task FP32 W2 rows in ascending task order. token_task_ids
 // holds up to K task slots per token (or -1); the caller clears latent_accum
 // before the first batch and later spill batches add into the same rows.
@@ -7708,11 +7827,20 @@ static void launch_mxfp4_wmma_grouped(
     k_mxfp4_wmma_grouped<MT, true><<<g1, 128, 0, stream>>>(
         latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr, nullptr,
         inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+    static const bool w2_warp_private = [] {
+        const char* e = std::getenv("STRATA_NC_W2_WARP_PRIVATE");
+        return e && *e && std::atoi(e) != 0;
+    }();
     static const bool w2_sliced = [] {
         const char* e = std::getenv("STRATA_NC_W2_SLICED");
         return e && *e && std::atoi(e) != 0;
     }();
-    if (w2_sliced && (latent_dim & 15) == 0 && (inter_dim & 63) == 0) {
+    if (w2_warp_private && (latent_dim & 63) == 0 && (inter_dim & 63) == 0) {
+        dim3 g2p((unsigned)((latent_dim + 63) / 64), (unsigned)n_groups);
+        k_mxfp4_w2_wmma_warp_private<MT><<<g2p, 128, 0, stream>>>(
+            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials,
+            latent_dim, inter_dim);
+    } else if (w2_sliced && (latent_dim & 15) == 0 && (inter_dim & 63) == 0) {
         dim3 g2s((unsigned)((latent_dim + 15) / 16), (unsigned)n_groups);
         k_mxfp4_w2_wmma_sliced<MT><<<g2s, 128, 0, stream>>>(
             inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials,
