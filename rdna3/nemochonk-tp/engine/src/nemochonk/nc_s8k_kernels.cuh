@@ -1253,120 +1253,6 @@ __global__ void __launch_bounds__(128) k_q4_prefill_wmma_lds(
 #endif
 }
 
-// Wider-token Q4 prefill tile: 256 threads, 8 warps. Two warp groups cover
-// 128 token rows (64 each) over the same 64 output rows, so each weight tile
-// is loaded/unpacked once per 128 tokens instead of once per 64. Every warp
-// keeps the original MT=4 accumulation footprint (32 FP32 outputs/thread).
-// The 256 threads also split weight unpacking four ways per row.
-template <typename OutT>
-__global__ void __launch_bounds__(256) k_q4_prefill_wmma_lds_w8(
-    const uint8_t* __restrict__ q, const __nv_bfloat16* __restrict__ sc,
-    const int8_t* __restrict__ xh, const float* __restrict__ xsc,
-    int M, int N, int K, OutT* __restrict__ y) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int l16 = lane & 15;
-    const int hi = lane >> 4;
-    const int mg = warp >> 2;          // token half: 0 -> first 64 rows, 1 -> next 64
-    const int wg = warp & 3;           // output-row tile within the 64 weight rows
-    const int m0 = blockIdx.y * 128;
-    const int b_row = wg * 16 + l16;
-    const int out_n = blockIdx.x * 64 + b_row;
-    const bool valid_n = out_n < N;
-    const int KB = K >> 7;
-    const int wrow_id = tid >> 2;      // 0..63
-    const int wquarter = tid & 3;      // 0..3, 32 packed weights = 64 nibbles each
-    const int grow = blockIdx.x * 64 + wrow_id;
-    const bool wvalid = grow < N;
-    const uint8_t* gw = q + (wvalid ? (size_t)grow * (size_t)(K >> 1) : 0);
-    const __nv_bfloat16* gs = sc + (wvalid ? (size_t)grow * (size_t)KB : 0);
-    const int swz = wrow_id & 7;
-
-    __shared__ __align__(16) uint4 sw[64][8];
-    __shared__ __align__(16) uint4 sa[128][8];
-    __shared__ float s_wsc[64];
-    __shared__ float s_xsc[128];
-
-    float acc[4][8];
-    #pragma unroll
-    for (int mi = 0; mi < 4; ++mi)
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) acc[mi][i] = 0.0f;
-
-    for (int kb = 0; kb < KB; ++kb) {
-        const size_t woff = (size_t)kb * 64u + (size_t)wquarter * 16u;
-        const uint4 r = wvalid ? __ldg(reinterpret_cast<const uint4*>(gw + woff)) : make_uint4(0u, 0u, 0u, 0u);
-        sw[wrow_id][(wquarter * 2 + 0) ^ swz] = make_uint4(
-            q4_unpack_lo(r.x), q4_unpack_hi(r.x), q4_unpack_lo(r.y), q4_unpack_hi(r.y));
-        sw[wrow_id][(wquarter * 2 + 1) ^ swz] = make_uint4(
-            q4_unpack_lo(r.z), q4_unpack_hi(r.z), q4_unpack_lo(r.w), q4_unpack_hi(r.w));
-        if (wquarter == 0) s_wsc[wrow_id] = wvalid ? nc_bf16_to_f32_dev(__ldg(gs + kb)) : 0.0f;
-
-        #pragma unroll
-        for (int it = tid; it < 128 * 8; it += 256) {
-            const int row = it >> 3;
-            const int chunk = it & 7;
-            const int gm = m0 + row;
-            const uint4 av = (gm < M)
-                ? __ldg(reinterpret_cast<const uint4*>(xh + (size_t)gm * (size_t)K + (size_t)(kb << 7) + (size_t)(chunk << 4)))
-                : make_uint4(0u, 0u, 0u, 0u);
-            sa[row][chunk ^ (row & 7)] = av;
-        }
-        if (tid < 128) {
-            const int gm = m0 + tid;
-            s_xsc[tid] = (gm < M) ? xsc[(size_t)gm * (size_t)KB + kb] : 0.0f;
-        }
-        __syncthreads();
-
-        q4_i8v c[4];
-        #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) c[mi] = q4_i8v{0, 0, 0, 0, 0, 0, 0, 0};
-        const int mbase = mg * 64;
-        #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            const uint4 bv = sw[b_row][ks ^ (b_row & 7)];
-            const q4_i4v b = {(int)bv.x, (int)bv.y, (int)bv.z, (int)bv.w};
-            #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-                const int a_row = mbase + mi * 16 + l16;
-                const uint4 av = sa[a_row][ks ^ (a_row & 7)];
-                const q4_i4v af = {(int)av.x, (int)av.y, (int)av.z, (int)av.w};
-                c[mi] = q4_wmma_s8(af, b, c[mi]);
-            }
-        }
-        const float ws = valid_n ? s_wsc[b_row] : 0.0f;
-        #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int mt0 = mbase + mi * 16 + 2 * i + hi;
-                const int gm = m0 + mt0;
-                if (gm < M) acc[mi][i] = fmaf(ws * s_xsc[mt0], i2f_fast(c[mi][i]), acc[mi][i]);
-            }
-        }
-        __syncthreads();
-    }
-    if (!valid_n) return;
-    #pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int gm = m0 + mg * 64 + mi * 16 + 2 * i + hi;
-            if (gm < M) {
-                if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
-                    y[(size_t)gm * (size_t)N + out_n] = nc_f32_to_bf16_dev(acc[mi][i]);
-                else
-                    y[(size_t)gm * (size_t)N + out_n] = acc[mi][i];
-            }
-        }
-    }
-#else
-    (void)q; (void)sc; (void)xh; (void)xsc; (void)M; (void)N; (void)K; (void)y;
-#endif
-}
-
 // Krater-style decode window on gfx1100 matrix units: K is split over SL waves per
 // 32-row output tile so the small-M case has enough waves to fill the XTX. Each wave
 // keeps its own WMMA fragments, writes the valid rows to LDS, and slice 0 reduces in
@@ -1515,10 +1401,12 @@ inline bool launch_q4_hip_prefill(
         dim3 pg((unsigned)(K >> 7), (unsigned)M);
         k_s8k_act_prep<false><<<pg, 32, 0, stream>>>(A, K, xh, nullptr, xsc);
     }
+    // MT=2 measured fastest on gfx1100 (better occupancy than MT=4 at chunk
+    // 192/256); the arithmetic order per output element is unchanged.
     static const int q4_mt = [] {
         const char* e = std::getenv("STRATA_NC_Q4_MT");
-        const int v = (e && *e) ? std::atoi(e) : 4;
-        return (v == 1 || v == 2 || v == 4) ? v : 4;
+        const int v = (e && *e) ? std::atoi(e) : 2;
+        return (v == 1 || v == 2 || v == 4) ? v : 2;
     }();
     if (q4_mt == 1) {
         dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 15) / 16));

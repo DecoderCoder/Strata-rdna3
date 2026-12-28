@@ -2036,9 +2036,12 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
     const int K = cfg_.num_experts_per_tok;
     const int L = cfg_.expert_latent_dim;
     const int I = cfg_.expert_hidden_dim;
+    // Default on: private per-task FP32 rows + fixed-order combine make prefill
+    // deterministic and preserve the original per-task arithmetic exactly.
+    // STRATA_NC_PREFILL_W2_PARTIALS=0 restores the atomic accumulation path.
     static const bool pref_w2_partials = [] {
         const char* e = std::getenv("STRATA_NC_PREFILL_W2_PARTIALS");
-        return e && *e && std::atoi(e) != 0;
+        return !(e && *e) || std::atoi(e) != 0;
     }();
 
     auto& g0 = impl_->gpus[0];

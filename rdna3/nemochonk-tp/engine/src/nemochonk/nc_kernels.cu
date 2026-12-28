@@ -7831,22 +7831,26 @@ static void launch_mxfp4_wmma_grouped(
     k_mxfp4_wmma_grouped<MT, true><<<g1, 128, 0, stream>>>(
         latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr, nullptr,
         inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+    // Default: order-preserving warp-private kernel for gfx1100 W2. Opt-outs:
+    // STRATA_NC_W2_WARP_PRIVATE=0 restores the generic grouped kernel;
+    // STRATA_NC_W2_SLICED=1 selects the faster K-sliced experimental variant
+    // (different FP32 summation order; not bit-identical to the reference).
     static const bool w2_warp_private = [] {
         const char* e = std::getenv("STRATA_NC_W2_WARP_PRIVATE");
-        return e && *e && std::atoi(e) != 0;
+        return !(e && *e) || std::atoi(e) != 0;
     }();
     static const bool w2_sliced = [] {
         const char* e = std::getenv("STRATA_NC_W2_SLICED");
         return e && *e && std::atoi(e) != 0;
     }();
-    if (w2_warp_private && (latent_dim & 63) == 0 && (inter_dim & 63) == 0) {
-        dim3 g2p((unsigned)((latent_dim + 63) / 64), (unsigned)n_groups);
-        k_mxfp4_w2_wmma_warp_private<MT><<<g2p, 128, 0, stream>>>(
-            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials,
-            latent_dim, inter_dim);
-    } else if (w2_sliced && (latent_dim & 15) == 0 && (inter_dim & 63) == 0) {
+    if (w2_sliced && (latent_dim & 15) == 0 && (inter_dim & 63) == 0) {
         dim3 g2s((unsigned)((latent_dim + 15) / 16), (unsigned)n_groups);
         k_mxfp4_w2_wmma_sliced<MT><<<g2s, 128, 0, stream>>>(
+            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials,
+            latent_dim, inter_dim);
+    } else if (w2_warp_private && (latent_dim & 63) == 0 && (inter_dim & 63) == 0) {
+        dim3 g2p((unsigned)((latent_dim + 63) / 64), (unsigned)n_groups);
+        k_mxfp4_w2_wmma_warp_private<MT><<<g2p, 128, 0, stream>>>(
             inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials,
             latent_dim, inter_dim);
     } else {
