@@ -156,6 +156,7 @@ struct NcLinearWeight {
 struct NcTpProducerAr;
 void nc_quant_bf16_to_s8k(const __nv_bfloat16* src, int8_t* dst_q, float* dst_sc,
                           int N, int K, cudaStream_t stream);
+void nc_q4_prefill_set_variant(int variant);
 void nc_quant_bf16_to_q4(const __nv_bfloat16* src, uint8_t* dst_q, __nv_bfloat16* dst_sc,
                          int N, int K, cudaStream_t stream);
 void nc_moe_zero_stats_dump();
@@ -391,7 +392,8 @@ void nc_mxfp4_experts_gpu_grouped(
     // w2_partials[n_tasks][latent_dim] and reduce them in task order instead of
     // issuing global FP32 atomicAdds. Caller guarantees storage and lifetime.
     float* w2_partials = nullptr, const int32_t* token_task_ids = nullptr,
-    int topk = 0, int n_tokens = 0, int p5_mode = 0, int p5_stage_mask = 3);
+    int topk = 0, int n_tokens = 0, int p5_mode = 0, int p5_stage_mask = 3,
+    bool w2_col = false);
 
 // Phase 6 GPU-resident MoE routing plan: local histogram/prefix/stable scatter
 // followed by deterministic compact descriptors and token->task mapping.
@@ -466,7 +468,7 @@ void nc_mxfp4_experts_gpu_direct_t1(
     cudaStream_t stream, int exp_start = 0, int exp_end = -1,
     const int32_t* d_local_map = nullptr, const uint8_t* host_spill = nullptr,
     uint64_t* policy_counts = nullptr, float* d_partials = nullptr,
-    bool deterministic_w2 = false);
+    bool deterministic_w2 = false, bool w2_col = false);
 
 void nc_mxfp4_experts_gpu_direct_small(
     const __nv_bfloat16* latent_in,
@@ -476,7 +478,8 @@ void nc_mxfp4_experts_gpu_direct_small(
     GpuExpertGroup* d_groups, int32_t* d_group_tok_ids, float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int T, int E, int K, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, int exp_start = 0, int exp_end = -1);
+    cudaStream_t stream, int exp_start = 0, int exp_end = -1,
+    bool w2_col = false);
 
 // Fast planar Q4/Q8 draft LM head for MTP speculative drafting (verify pass remains exact BF16)
 void nc_quantize_draft_head_q4(const __nv_bfloat16* W_bf16, uint8_t* W_q4, __half* W_scale,

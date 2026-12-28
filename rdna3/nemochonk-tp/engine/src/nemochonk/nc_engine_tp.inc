@@ -525,6 +525,15 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
             m.is_kquant = false;
             m.w1_qtype = NcQuantType::MXFP4_OCP;
             m.w2_qtype = NcQuantType::MXFP4_OCP;
+            const bool w2_col_env = [] {
+                const char* e = std::getenv("STRATA_NC_W2_COL");
+                return e && *e && std::atoi(e) != 0;
+            }();
+            m.w2_layout = (w2_col_env && L == 768 && I == 4096 &&
+                           layer_eb.w2_packed + layer_eb.w2_scale ==
+                               (size_t)(L / 128) * (size_t)(I / 32) * 2176u)
+                              ? ExpertW2Layout::ColumnCell128x32
+                              : ExpertW2Layout::RowMajorOcp;
             m.eb = layer_eb;
             m.pinned_mxfp4_no_host = true;
             m.all_vram_identity = true;
@@ -2080,13 +2089,15 @@ void NcEngine::tp_enqueue_whole_trunk_rank(int r, int T, bool is_sparse, int seq
                     g.d_latent_in, m.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                     g.d_topk_ids, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
                     E, K, L, I, cfg_.clamp_scale, g.stream, e0, e1,
-                    nullptr, nullptr, nullptr, g.d_expert_partials, nc_direct_w2_deterministic());
+                    nullptr, nullptr, nullptr, g.d_expert_partials, nc_direct_w2_deterministic(),
+                    m.w2_layout == ExpertW2Layout::ColumnCell128x32);
             } else {
                 nc_mxfp4_experts_gpu_direct_small(
                     g.d_latent_in, m.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                     g.d_topk_ids, g.d_topk_wts, g.d_groups, g.d_task_tok, g.d_task_wt,
                     g.d_moe_inter, g.d_latent_accum,
-                    T, E, K, L, I, cfg_.clamp_scale, g.stream, e0, e1);
+                    T, E, K, L, I, cfg_.clamp_scale, g.stream, e0, e1,
+                    m.w2_layout == ExpertW2Layout::ColumnCell128x32);
             }
             // ONE fused AllReduce for [latent_accum (T*768 f32) | shared_out (T*3072 bf16)]!
             impl_->tp_ar.launch_fast_f32_bf16(r, g.d_latent_accum, (int64_t)T * L,
@@ -2403,7 +2414,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                     g.d_latent_in, g.d_plan_groups_res + (size_t)cat * g.plan_cap_groups,
                     ng_res[cat], g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg_.clamp_scale, g.stream, false, false, cat_mt(cat, 1),
-                    nullptr, nullptr, 0, 0, cat_mode(cat), 1);
+                    nullptr, nullptr, 0, 0, cat_mode(cat), 1,
+                    m.w2_layout == ExpertW2Layout::ColumnCell128x32);
                 pp_add(pp_res_launch_ms, tl);
                 pp_res_groups += 0;
             }
@@ -2414,7 +2426,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                     g.d_latent_in, g.d_plan_groups_res + (size_t)cat * g.plan_cap_groups,
                     ng_res[cat], g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg_.clamp_scale, g.stream, false, false, cat_mt(cat, 2),
-                    w2p_res, nullptr, 0, 0, cat_mode(cat), 2);
+                    w2p_res, nullptr, 0, 0, cat_mode(cat), 2,
+                    m.w2_layout == ExpertW2Layout::ColumnCell128x32);
                 pp_add(pp_res_launch_ms, tl);
             }
             if (partial_res) {
@@ -2588,7 +2601,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                                 g.d_latent_in, g.d_plan_groups_spill[h] + (size_t)cat * g.plan_cap_groups,
                                 ng_b[cat], g.d_spill_tok[h], g.d_spill_wt[h], g.d_moe_inter, g.d_latent_accum,
                                 L, I, cfg_.clamp_scale, g.stream, false, false, cat_mt(cat, 1),
-                                nullptr, nullptr, 0, 0, cat_mode(cat), 1);
+                                nullptr, nullptr, 0, 0, cat_mode(cat), 1,
+                    m.w2_layout == ExpertW2Layout::ColumnCell128x32);
                             pp_add(pp_spill_launch_ms, tl);
                         }
                         for (int cat = 0; cat < 4; ++cat) {
@@ -2598,7 +2612,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                                 g.d_latent_in, g.d_plan_groups_spill[h] + (size_t)cat * g.plan_cap_groups,
                                 ng_b[cat], g.d_spill_tok[h], g.d_spill_wt[h], g.d_moe_inter, g.d_latent_accum,
                                 L, I, cfg_.clamp_scale, g.stream, false, false, cat_mt(cat, 2),
-                                w2p_b, nullptr, 0, 0, cat_mode(cat), 2);
+                                w2p_b, nullptr, 0, 0, cat_mode(cat), 2,
+                                m.w2_layout == ExpertW2Layout::ColumnCell128x32);
                             pp_add(pp_spill_launch_ms, tl);
                         }
                         if (partial_b) {
@@ -2800,7 +2815,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_groups + ng, 1, g.d_task_tok + toff, g.d_task_wt + toff,
                         g.d_moe_inter, g.d_latent_accum, L, I, cfg_.clamp_scale,
-                        g.stream, false, true, 0);
+                        g.stream, false, true, 0, nullptr, nullptr, 0, 0, 0, 3,
+                        m.w2_layout == ExpertW2Layout::ColumnCell128x32);
                     toff += cnt;
                     ng++;
                 }
@@ -2880,7 +2896,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                     g.d_latent_in, g.d_groups, n_groups, g.d_task_tok, g.d_task_wt,
                     g.d_moe_inter, g.d_latent_accum, L, I, cfg_.clamp_scale,
                     g.stream, nc_wmma_tc_ok(g.sm_version), false, rank_mtiles,
-                    w2_partials, w2_partials ? g.d_token_task_ids[2] : nullptr, K, T, rank_mode);
+                    w2_partials, w2_partials ? g.d_token_task_ids[2] : nullptr, K, T, rank_mode, 3,
+                    m.w2_layout == ExpertW2Layout::ColumnCell128x32);
                 pp_add(pp_res_launch_ms, tl);
             }
         }
@@ -3038,7 +3055,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                             g.d_latent_in, g.d_spill_groups[h], ng, g.d_spill_tok[h], g.d_spill_wt[h],
                             g.d_moe_inter, g.d_latent_accum, L, I, cfg_.clamp_scale,
                             g.stream, false, false, rank_mtiles,
-                            w2_partials, w2_partials ? g.d_token_task_ids[h] : nullptr, K, T, rank_mode);
+                            w2_partials, w2_partials ? g.d_token_task_ids[h] : nullptr, K, T, rank_mode, 3,
+                            m.w2_layout == ExpertW2Layout::ColumnCell128x32);
                         (void)(cudaEventRecord(g.ev_spill_done[h], g.stream));
                         pp_add(pp_spill_launch_ms, tl);
                     }
@@ -3150,13 +3168,15 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
                         g.d_topk_ids, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
                         E, K, L, I, cfg_.clamp_scale, g.stream,
                         impl_->tp_exp_start[(size_t)r], impl_->tp_exp_end[(size_t)r],
-                        nullptr, nullptr, nullptr, g.d_expert_partials, nc_direct_w2_deterministic());
+                        nullptr, nullptr, nullptr, g.d_expert_partials, nc_direct_w2_deterministic(),
+                        m.moe.w2_layout == ExpertW2Layout::ColumnCell128x32);
                 } else {
                     nc_mxfp4_experts_gpu_direct_small(
                         g.d_latent_in, m.moe.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                         g.d_topk_ids, g.d_topk_wts, g.d_groups, g.d_task_tok, g.d_task_wt,
                         g.d_moe_inter, g.d_latent_accum, T, E, K, L, I, cfg_.clamp_scale, g.stream,
-                        impl_->tp_exp_start[(size_t)r], impl_->tp_exp_end[(size_t)r]);
+                        impl_->tp_exp_start[(size_t)r], impl_->tp_exp_end[(size_t)r],
+                        m.moe.w2_layout == ExpertW2Layout::ColumnCell128x32);
                 }
                 impl_->tp_ar.launch_fast_f32_bf16(r, g.d_latent_accum, (int64_t)T * L, g.d_shared_out, (int64_t)T * H, g.stream);
                 nc_rmsnorm_f32_to_bf16(g.d_latent_accum, m.moe.latent_norm, g.d_latent_normed, T, L, cfg_.norm_eps, g.stream, nullptr);
@@ -3297,12 +3317,14 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
                                                g.d_topk_ids, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
                                                E, K, L, I, cfg_.clamp_scale, g.stream,
                                                impl_->tp_exp_start[(size_t)r], impl_->tp_exp_end[(size_t)r],
-                                               nullptr, nullptr, nullptr, g.d_expert_partials, nc_direct_w2_deterministic());
+                                               nullptr, nullptr, nullptr, g.d_expert_partials, nc_direct_w2_deterministic(),
+                                               m.moe.w2_layout == ExpertW2Layout::ColumnCell128x32);
             } else {
                 nc_mxfp4_experts_gpu_direct_small(g.d_latent_in, m.moe.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                                                   g.d_topk_ids, g.d_topk_wts, g.d_groups, g.d_task_tok, g.d_task_wt,
                                                   g.d_moe_inter, g.d_latent_accum, T, E, K, L, I, cfg_.clamp_scale, g.stream,
-                                                  impl_->tp_exp_start[(size_t)r], impl_->tp_exp_end[(size_t)r]);
+                                                  impl_->tp_exp_start[(size_t)r], impl_->tp_exp_end[(size_t)r],
+                                                  m.moe.w2_layout == ExpertW2Layout::ColumnCell128x32);
             }
             if (use_fast_ar) impl_->tp_ar.launch_fast_f32_bf16(r, g.d_latent_accum, (int64_t)T * L, g.d_shared_out, (int64_t)T * H, g.stream);
         }
@@ -4310,7 +4332,8 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                                                            (spill_zc || phase_resident) ? m.d_tp_slot_map : nullptr,
                                                            (spill_zc || phase_resident) ? m.tp_host_spill : nullptr,
                                                            (phase_resident && m.tp_phase_policy_enabled) ? m.d_policy_counts : nullptr,
-                                                           g.d_expert_partials, nc_direct_w2_deterministic());
+                                                           g.d_expert_partials, nc_direct_w2_deterministic(),
+                                                           m.w2_layout == ExpertW2Layout::ColumnCell128x32);
                             NC_CUDA_CHECK(cudaEventRecord(g.ev_routed_done, g.copy_stream));
                             if (phase_resident && m.tp_phase_stats_enabled &&
                                 m.d_phase_stats != nullptr && m.h_phase_stats != nullptr) {
@@ -4583,12 +4606,14 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                                                                    e0_rank, e1_rank,
                                                                    (spill_zc || m.tp_phase_decode_resident) ? m.d_tp_slot_map : nullptr,
                                                                    (spill_zc || m.tp_phase_decode_resident) ? m.tp_host_spill : nullptr,
-                                                                   nullptr, g.d_expert_partials, nc_direct_w2_deterministic());
+                                                                   nullptr, g.d_expert_partials, nc_direct_w2_deterministic(),
+                                                                   m.w2_layout == ExpertW2Layout::ColumnCell128x32);
                                 } else {
                                     nc_mxfp4_experts_gpu_direct_small(g.d_latent_in, m.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                                                                       g.d_topk_ids, g.d_topk_wts, g.d_groups, g.d_task_tok, g.d_task_wt,
                                                                       g.d_moe_inter, g.d_latent_accum, chunk, E, K, L, I, cfg_.clamp_scale, g.stream,
-                                                                      e0_rank, e1_rank);
+                                                                      e0_rank, e1_rank,
+                                                                      m.w2_layout == ExpertW2Layout::ColumnCell128x32);
                                 }
                             } else {
                                 NC_CUDA_CHECK(cudaStreamWaitEvent(g.stream, g.ev_routed_done, 0));

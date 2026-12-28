@@ -456,6 +456,45 @@ inline void convert_mxfp4_blk_to_ocp(const uint8_t* src, uint8_t* dst_packed, ui
     }
 }
 
+// Lossless repack of a row-major OCP MXFP4 matrix [rows, cols] (packed
+// nibbles [rows, cols/2] + one UE8M0 scale byte per 32 columns) into the
+// Phase 8 striped column-major cell layout used for exact zero-column skip:
+// each cell covers 128 rows x 32 columns = 128 scale bytes + 32 columns x
+// 64 packed bytes (rows j and j+64 nibble-paired in byte j).  Only the exact
+// NemoChonk W2 geometry 768x4096 is supported; the byte size is unchanged
+// (1,671,168 B per expert), so callers can replace the combined w2_packed +
+// w2_scale region in place.  dst must not alias src_packed/src_scale.
+inline void convert_mxfp4_ocp_to_col_cells(const uint8_t* src_packed,
+                                           const uint8_t* src_scale,
+                                           uint8_t* dst, int rows, int cols) noexcept {
+    if (rows != 768 || cols != 4096) return;
+    constexpr int kRowBytes = 2048;   // cols / 2
+    constexpr int kNb = 128;          // cols / 32
+    constexpr int kCellBytes = 2176;
+    for (int s = 0; s < 6; ++s) {
+        for (int b = 0; b < kNb; ++b) {
+            uint8_t* cell = dst + ((size_t)s * kNb + b) * kCellBytes;
+            for (int j = 0; j < 128; ++j) {
+                cell[j] = src_scale[(size_t)(s * 128 + j) * kNb + b];
+            }
+            for (int j = 0; j < 64; ++j) {
+                const int rlo = s * 128 + j;
+                const int rhi = rlo + 64;
+                const uint8_t* lo = src_packed + (size_t)rlo * kRowBytes + (size_t)b * 16;
+                const uint8_t* hi = src_packed + (size_t)rhi * kRowBytes + (size_t)b * 16;
+                for (int c = 0; c < 16; ++c) {
+                    const uint8_t lb = lo[c];
+                    const uint8_t hb = hi[c];
+                    cell[128 + (size_t)(2 * c) * 64 + j] =
+                        (uint8_t)((lb & 0x0Fu) | ((hb & 0x0Fu) << 4));
+                    cell[128 + (size_t)(2 * c + 1) * 64 + j] =
+                        (uint8_t)((lb >> 4) | ((hb >> 4) << 4));
+                }
+            }
+        }
+    }
+}
+
 }  // namespace nc_dq
 
 // ---- Multi-Shard GGUF v2/v3 Reader ----

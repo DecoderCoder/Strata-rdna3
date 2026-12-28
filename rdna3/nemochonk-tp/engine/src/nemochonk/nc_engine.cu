@@ -111,6 +111,14 @@ struct ExpertBytes {
     size_t total() const { return w1_packed + w1_scale + w2_packed + w2_scale; }
 };
 
+// Explicit W2 storage layout.  RowMajorOcp is the Phase 7 GGUF-converted
+// representation; ColumnCell128x32 replaces the combined w2_packed+w2_scale
+// region with lossless 128-row x 32-column striped cells of identical size.
+enum class ExpertW2Layout : uint8_t {
+    RowMajorOcp = 0,
+    ColumnCell128x32 = 1,
+};
+
 struct WideConnWeights {
     float* d_read_logit = nullptr;
     float* d_write_logit = nullptr;
@@ -291,6 +299,7 @@ struct MoeLayerWeights {
     // Per-layer expert geometry & format (MXFP4, K-quant Q4_K/Q6_K/Q5_K/Q3_K/Q8_0, or Strata S_K!)
     ExpertBytes eb;
     bool is_kquant = false;
+    ExpertW2Layout w2_layout = ExpertW2Layout::RowMajorOcp;
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
     NcQuantType w2_qtype = NcQuantType::MXFP4_OCP;
     std::string gguf_up_exps;
@@ -2580,10 +2589,18 @@ struct NcEngine::Impl {
             if (!src.read_slice(m.gguf_down_exps, (uint64_t)e * m.eb.raw_w2, r2.data(), m.eb.raw_w2, err)) return false;
             nc_dq::convert_mxfp4_blk_to_ocp(r1.data(), dst, dst + m.eb.w1_packed,
                                             cfg.expert_hidden_dim, cfg.expert_latent_dim);
-            nc_dq::convert_mxfp4_blk_to_ocp(r2.data(),
-                                            dst + m.eb.w1_packed + m.eb.w1_scale,
-                                            dst + m.eb.w1_packed + m.eb.w1_scale + m.eb.w2_packed,
+            const size_t w2_off = m.eb.w1_packed + m.eb.w1_scale;
+            const size_t s2_off = w2_off + m.eb.w2_packed;
+            nc_dq::convert_mxfp4_blk_to_ocp(r2.data(), dst + w2_off, dst + s2_off,
                                             cfg.expert_latent_dim, cfg.expert_hidden_dim);
+            if (m.w2_layout == ExpertW2Layout::ColumnCell128x32) {
+                const size_t w2_bytes = m.eb.w2_packed + m.eb.w2_scale;
+                std::vector<uint8_t> tmp(w2_bytes);
+                nc_dq::convert_mxfp4_ocp_to_col_cells(dst + w2_off, dst + s2_off,
+                                                      tmp.data(), cfg.expert_latent_dim,
+                                                      cfg.expert_hidden_dim);
+                std::memcpy(dst + w2_off, tmp.data(), w2_bytes);
+            }
             return true;
         }
     }
@@ -2999,13 +3016,14 @@ struct NcEngine::Impl {
             nc_mxfp4_experts_gpu_direct_t1(
                 g.d_latent_in, m.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                 g.d_topk_ids, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
-                E, K, L, I, cfg.clamp_scale, g.stream);
+                E, K, L, I, cfg.clamp_scale, g.stream, 0, -1, nullptr, nullptr, nullptr,
+                g.d_expert_partials, true, false);
         } else {
             nc_mxfp4_experts_gpu_direct_small(
                 g.d_latent_in, m.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                 g.d_topk_ids, g.d_topk_wts, g.d_groups, g.d_task_tok, g.d_task_wt,
                 g.d_moe_inter, g.d_latent_accum,
-                T, E, K, L, I, cfg.clamp_scale, g.stream);
+                T, E, K, L, I, cfg.clamp_scale, g.stream, 0, -1, false);
         }
         uint8_t* lat_q8 = (T <= 6 && nc_qtype_is_kquant(m.up_proj.qtype)) ? g.d_act_q8 : nullptr;
         nc_rmsnorm_f32_to_bf16(g.d_latent_accum, m.latent_norm, g.d_latent_normed, T, L, cfg.norm_eps, g.stream, lat_q8);

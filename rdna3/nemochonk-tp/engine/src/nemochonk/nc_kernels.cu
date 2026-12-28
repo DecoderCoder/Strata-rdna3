@@ -8629,6 +8629,141 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_warp_private(
 #endif
 }
 
+// Phase 8 column-major W2 prefill kernel.  Consumes the lossless striped
+// 128-row x 32-column cell layout in-place (same byte size as row-major
+// w2_packed+w2_scale) and reproduces the reference warp-private BF16 WMMA
+// arithmetic: one CTA owns a 128-row stripe, loads two adjacent 32-column
+// cells vectorially into LDS, gathers each row's nibbles into the same XOR-8
+// swizzled BF16 staging layout, then runs the identical K64 block/half order.
+// N=768, K=4096 is enforced by the launcher.
+template <int MT>
+__global__ void __launch_bounds__(256) k_mxfp4_w2_wmma_col(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const GpuExpertGroup* __restrict__ groups,
+    const int32_t* __restrict__ group_tok_ids,
+    const float* __restrict__ group_weights,
+    float* __restrict__ latent_accum,
+    float* __restrict__ w2_partials,
+    int N, int K) {
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+    constexpr int M_ROWS = MT * 16;
+    constexpr int kCellBytes = 2176;
+    constexpr int kCells = 128; // K/32
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = grp.count;
+    if (cnt <= 0) return;
+    __shared__ __align__(16) uint8_t s_cell[2][kCellBytes];
+    __shared__ __align__(16) uint4 sw[8][16][8];
+    __shared__ __align__(16) uint4 sa[M_ROWS][8];
+    __shared__ uint8_t s_sc[8][2][16];
+    __shared__ int32_t s_toks[M_ROWS];
+    __shared__ float s_wt[M_ROWS];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int stripe = blockIdx.x;
+    const int row_in_stripe = warp * 16 + l16;
+    const int out_n = stripe * 128 + row_in_stripe;
+    const bool wvalid = out_n < N;
+    if (tid < cnt) {
+        s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+        s_wt[tid] = group_weights[grp.tok_offset + tid];
+    }
+    const uint8_t* const cell_base = grp.w2_packed +
+        ((size_t)stripe * (size_t)kCells) * (size_t)kCellBytes;
+    const int kb_all = K >> 6;
+    const int active_mt = (cnt + 15) >> 4;
+    nc_f32x8 acc[MT];
+    #pragma unroll
+    for (int mi = 0; mi < MT; ++mi) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[mi][i] = 0.0f;
+    }
+    for (int kb = 0; kb < kb_all; ++kb) {
+        const uint8_t* const c0 = cell_base + (size_t)(kb * 2) * (size_t)kCellBytes;
+        constexpr int kU4 = 2 * kCellBytes / 16;
+        for (int it = tid; it < kU4; it += 256) {
+            reinterpret_cast<uint4*>(&s_cell[0][0])[it] =
+                __ldg(reinterpret_cast<const uint4*>(c0) + it);
+        }
+        #pragma unroll
+        for (int it = tid; it < M_ROWS * 8; it += 256) {
+            const int row = it >> 3;
+            const int chunk = it & 7;
+            uint4 av = make_uint4(0u, 0u, 0u, 0u);
+            if (row < cnt) {
+                const size_t xrow = (size_t)(grp.tok_offset + row);
+                av = __ldg(reinterpret_cast<const uint4*>(
+                    inter_in + xrow * (size_t)K + (size_t)(kb << 6) + (size_t)(chunk << 3)));
+            }
+            sa[row][chunk ^ (row & 7)] = av;
+        }
+        __syncthreads();
+
+        // Row's low/high nibble within the cell byte and its 64-byte column block.
+        const int jrow = row_in_stripe & 63;
+        const bool upper = row_in_stripe >= 64;
+        const uint8_t* const my_cell = &s_cell[hi][0];
+        s_sc[warp][hi][l16] = wvalid ? my_cell[row_in_stripe] : (uint8_t)0;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            uint32_t p = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint8_t byte = my_cell[128 + (w * 8 + k) * 64 + jrow];
+                const uint32_t nib = upper ? (uint32_t)(byte >> 4) : (uint32_t)(byte & 15u);
+                p |= nib << (4 * k);
+            }
+            uint32_t ow[4];
+            nc_mxfp4_u32_to_bf16x8(p, ow);
+            sw[warp][l16][(hi * 4 + w) ^ (l16 & 7)] =
+                make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        }
+        __syncwarp();
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const nc_bf16x16 b0 = nc_lds_bf16_frag(sw[warp][l16], half * 2, l16);
+            const nc_bf16x16 b1 = nc_lds_bf16_frag(sw[warp][l16], half * 2 + 1, l16);
+            const float sc = wvalid ? 0.5f * d_e8m0_to_f32(s_sc[warp][half][l16]) : 0.0f;
+            #pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+                if (mi >= active_mt) break;
+                const int a_row = mi * 16 + l16;
+                const nc_bf16x16 a0 = nc_lds_bf16_frag(sa[a_row], half * 2, a_row);
+                const nc_bf16x16 a1 = nc_lds_bf16_frag(sa[a_row], half * 2 + 1, a_row);
+                nc_f32x8 part = nc_wmma_bf16_zero();
+                part = nc_wmma_bf16(a0, b0, part);
+                part = nc_wmma_bf16(a1, b1, part);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[mi][i] = fmaf(part[i], sc, acc[mi][i]);
+            }
+        }
+        __syncthreads();
+    }
+    if (!wvalid) return;
+    #pragma unroll
+    for (int mi = 0; mi < MT; ++mi) {
+        if (mi >= active_mt) break;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = mi * 16 + 2 * i + hi;
+            if (m < cnt) {
+                if (w2_partials != nullptr) {
+                    w2_partials[(size_t)(grp.tok_offset + m) * (size_t)N + out_n] = acc[mi][i] * s_wt[m];
+                } else {
+                    atomicAdd(&latent_accum[(size_t)s_toks[m] * (size_t)N + out_n], acc[mi][i] * s_wt[m]);
+                }
+            }
+        }
+    }
+#else
+    (void)inter_in; (void)groups; (void)group_tok_ids; (void)group_weights;
+    (void)latent_accum; (void)w2_partials; (void)N; (void)K;
+#endif
+}
+
 // Reduce private per-task FP32 W2 rows in ascending task order. token_task_ids
 // holds up to K task slots per token (or -1); the caller clears latent_accum
 // before the first batch and later spill batches add into the same rows.
@@ -8682,12 +8817,15 @@ static void launch_mxfp4_wmma_grouped(
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
     float* w2_partials = nullptr, const int32_t* token_task_ids = nullptr, int topk = 0, int n_tokens = 0,
-    int p5_mode = 0, int p5_stage_mask = 3) {
+    int p5_mode = 0, int p5_stage_mask = 3, bool w2_col = false) {
 #if defined(STRATA_USE_HIP)
     const bool p5_dims = (latent_dim & 63) == 0 && (inter_dim & 63) == 0 &&
                          (p5_mode < 3 || ((latent_dim & 127) == 0 && (inter_dim & 127) == 0));
+    // W1 still uses the row-major FP16 selector when requested; the W2 branch
+    // below prefers the column-aware kernel whenever w2_col is active.
     const bool p5 = p5_mode > 0 && p5_dims;
 #else
+    (void)w2_col;
     const bool p5 = false;
 #endif
     if (p5_stage_mask & 1) {
@@ -8734,7 +8872,12 @@ static void launch_mxfp4_wmma_grouped(
     }();
     if (p5_stage_mask & 2) {
 #if defined(STRATA_USE_HIP)
-    if (p5 && p5_mode >= 3) {
+    if (w2_col && latent_dim == 768 && inter_dim == 4096) {
+        dim3 g2c((unsigned)(latent_dim / 128), (unsigned)n_groups);
+        k_mxfp4_w2_wmma_col<MT><<<g2c, 256, 0, stream>>>(
+            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials,
+            latent_dim, inter_dim);
+    } else if (p5 && p5_mode >= 3) {
         dim3 g((unsigned)(latent_dim / 128), (unsigned)n_groups);
         if (p5_mode == 4) {
             k_mxfp4_fp16_tile128<false, true, false><<<g, 256, 0, stream>>>(
@@ -8785,7 +8928,7 @@ void nc_mxfp4_experts_gpu_grouped(
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
     bool use_tc, bool deterministic, int wmma_mtiles,
     float* w2_partials, const int32_t* token_task_ids, int topk, int n_tokens, int p5_mode,
-    int p5_stage_mask) {
+    int p5_stage_mask, bool w2_col) {
     if (n_groups <= 0) return;
     if (deterministic) {
         // Validation mode: one expert group at a time, fixed launch order, no atomics
@@ -8809,13 +8952,13 @@ void nc_mxfp4_experts_gpu_grouped(
         const int mt = wmma_mtiles >= 8 ? 8 : (wmma_mtiles >= 4 ? 4 : 1);
         if (mt == 8) launch_mxfp4_wmma_grouped<8>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
                                                   inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream,
-                                                  w2_partials, token_task_ids, topk, n_tokens, p5_mode, p5_stage_mask);
+                                                  w2_partials, token_task_ids, topk, n_tokens, p5_mode, p5_stage_mask, w2_col);
         else if (mt == 4) launch_mxfp4_wmma_grouped<4>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
                                                        inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream,
-                                                       w2_partials, token_task_ids, topk, n_tokens, p5_mode, p5_stage_mask);
+                                                       w2_partials, token_task_ids, topk, n_tokens, p5_mode, p5_stage_mask, w2_col);
         else launch_mxfp4_wmma_grouped<1>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
                                           inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream,
-                                          w2_partials, token_task_ids, topk, n_tokens, p5_mode, p5_stage_mask);
+                                          w2_partials, token_task_ids, topk, n_tokens, p5_mode, p5_stage_mask, w2_col);
         return;
     }
     use_tc = false;  // CUDA WMMA/Tensor Core grouped kernels are compiled out (empty) on HIP
@@ -9076,6 +9219,162 @@ void nc_moe_zero_stats_dump() {
     }
 }
 
+// Phase 8 exact-zero column skipping on the lossless striped column-major W2
+// layout.  Activation preparation preserves the Phase 3 Krater-style Q8 cell
+// arithmetic (one FP16 scale + 32 nonnegative int8 codes per 32-column block)
+// as a separate approximate experimental path; weight layout itself is a pure
+// lossless permutation of the expert's existing w2_packed+w2_scale bytes.
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+__device__ __forceinline__ uint32_t w2col_nz_bytes(uint32_t v) {
+    v = (v + 0x7f7f7f7fu) & 0x80808080u;
+    return ((v >> 7) * 0x01020408u) >> 24 & 15u;
+}
+__device__ __forceinline__ uint32_t w2col_twice(uint32_t n) {
+    const uint32_t mag = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, n & 0x07070707u);
+    const uint32_t neg = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, n & 0x07070707u);
+    const uint32_t s = n & 0x08080808u, m = (s << 5) - (s >> 3);
+    return (neg & m) | (mag & ~m);
+}
+#endif
+
+// Quantize one routed task's nonnegative BF16 W1 output [inter_dim] into
+// inter_dim/32 blocks of 36 bytes (FP16 scale, FP16 sum=0, 32 int8 codes).
+__global__ void __launch_bounds__(32) k_mxfp4_w2_col_quant(
+    const __nv_bfloat16* __restrict__ inter_in, uint8_t* __restrict__ hq) {
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+    const int b = blockIdx.x;
+    const int task = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const float v = fmaxf(nc_bf16_to_f32_dev(__ldg(inter_in + (size_t)task * 4096u + (size_t)b * 32u + lane)), 0.0f);
+    float amax = v;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    int q = 0;
+    if (scale > 0.0f) q = max(0, min(127, __float2int_rn(v / scale)));
+    uint8_t* h = hq + ((size_t)task * 128u + (size_t)b) * 36u;
+    if (lane == 0) {
+        const __half hs = __float2half_rn(scale);
+        uint16_t hb = 0;
+        __builtin_memcpy(&hb, &hs, 2);
+        *reinterpret_cast<uint16_t*>(h) = hb;
+        *reinterpret_cast<uint16_t*>(h + 2) = 0;
+    }
+    h[4 + lane] = (uint8_t)q;
+#else
+    (void)inter_in; (void)hq;
+#endif
+}
+
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+__device__ __forceinline__ void w2col_entries(const uint8_t* w, const uint8_t* hq,
+                                              int wave, int lane, float* part) {
+    constexpr int kRows = 768, kCells = 128, kWaves = 32, kCell = 2176, kStripe = 128;
+    float acc[4] = {};
+    const bool top = lane >= 16;
+    const int d4 = 4 * (lane & 15);
+    const uint32_t* const base = reinterpret_cast<const uint32_t*>(w + d4);
+    constexpr int PER = kCells / kWaves;
+    const int b0 = wave * PER;
+#pragma unroll 1
+    for (int i = 0; i < PER; ++i) {
+        const int b = b0 + i;
+        const uint8_t* h = hq + (size_t)b * 36u;
+        const uint16_t hbits = *reinterpret_cast<const uint16_t*>(h);
+        const float sa = __half2float(__ushort_as_half(hbits));
+        const uint32_t* q4 = reinterpret_cast<const uint32_t*>(h + 4);
+        uint32_t mask = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) mask |= w2col_nz_bytes(q4[k]) << (4 * k);
+        if (mask == 0) continue;
+        const uint32_t* const cell = base + (size_t)b * (kCell / 4);
+        const uint32_t s0 = cell[0], s1 = cell[16];
+        int sum[4] = {};
+#pragma unroll 1
+        while (mask != 0) {
+            const int first = __builtin_ctz(mask);
+            uint32_t x[2][4], code[2] = {};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const bool on = mask != 0;
+                const int c = on ? __builtin_ctz(mask) : first;
+                mask &= mask - (on ? 1u : 0u);
+                x[k >> 2][k & 3] = cell[32 + 16 * c];
+                code[k >> 2] |= (on ? (q4[c >> 2] >> (8 * (c & 3))) & 255u : 0u) << (8 * (k & 3));
+            }
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint32_t a0 = __builtin_amdgcn_perm(x[p][1], x[p][0], 0x05010400u);
+                const uint32_t a1 = __builtin_amdgcn_perm(x[p][1], x[p][0], 0x07030602u);
+                const uint32_t b0_ = __builtin_amdgcn_perm(x[p][3], x[p][2], 0x05010400u);
+                const uint32_t b1_ = __builtin_amdgcn_perm(x[p][3], x[p][2], 0x07030602u);
+                const uint32_t r[4] = {__builtin_amdgcn_perm(b0_, a0, 0x05040100u),
+                                       __builtin_amdgcn_perm(b0_, a0, 0x07060302u),
+                                       __builtin_amdgcn_perm(b1_, a1, 0x05040100u),
+                                       __builtin_amdgcn_perm(b1_, a1, 0x07060302u)};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t four = w2col_twice(r[j] >> (top ? 4 : 0));
+                    sum[j] = __builtin_amdgcn_sudot4(true, four, true, code[p], sum[j], false);
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int ex = (int)(((top ? s1 : s0) >> (8 * (j & 3))) & 255u) - 128;
+            acc[j] = fmaf(__builtin_amdgcn_ldexpf((float)sum[j], ex), sa, acc[j]);
+        }
+    }
+    const int half = (lane >> 4) * 64;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) part[(half + d4 + j) * kWaves + wave] = acc[j];
+}
+#endif
+
+__global__ void __launch_bounds__(1024) k_mxfp4_w2_accum_col_t1(
+    const uint8_t* __restrict__ hq, const uint8_t* __restrict__ expert_pool,
+    size_t eb_total, size_t off_w2, const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_wts, float* __restrict__ latent_accum,
+    float* __restrict__ partials, int exp_start, int exp_end, int latent_dim, int inter_dim,
+    const int32_t* __restrict__ local_map, const uint8_t* __restrict__ host_spill) {
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+    constexpr int kCells = 128, kCell = 2176;
+    __shared__ float part[128 * 32];
+    const int task_i = blockIdx.y;
+    const int e = topk_ids[task_i];
+    if (e < exp_start || e >= exp_end) return;
+    const int local = e - exp_start;
+    const int enc = local_map ? local_map[local] : local;
+    const uint8_t* base = (local_map && enc < 0)
+        ? host_spill + (size_t)(-enc - 1) * eb_total
+        : expert_pool + (size_t)(local_map ? enc : local) * eb_total;
+    const int tid = threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane = tid & 31;
+    const uint8_t* w = base + off_w2 + (size_t)blockIdx.x * kCells * kCell;
+    const uint8_t* hqx = hq + (size_t)task_i * kCells * 36u;
+    w2col_entries(w, hqx, wave, lane, part);
+    __syncthreads();
+    if (tid < 128) {
+        float s[32];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) s[k] = part[tid * 32 + k];
+#pragma unroll
+        for (int k = 16; k > 0; k >>= 1)
+#pragma unroll
+            for (int j = 0; j < k; ++j) s[j] += s[j + k];
+        const int row = blockIdx.x * 128 + tid;
+        const float val = s[0] * topk_wts[task_i];
+        if (partials != nullptr) partials[(size_t)task_i * (size_t)latent_dim + row] = val;
+        else atomicAdd(&latent_accum[row], val);
+    }
+#else
+    (void)hq; (void)expert_pool; (void)eb_total; (void)off_w2; (void)topk_ids;
+    (void)topk_wts; (void)latent_accum; (void)partials; (void)exp_start; (void)exp_end;
+    (void)latent_dim; (void)inter_dim; (void)local_map; (void)host_spill;
+#endif
+}
+
 // Diagnostic deterministic W2 accumulation for T=1: each routed task writes its
 // own FP32 partial instead of atomicAdd, then a fixed-order kernel sums tasks.
 __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_direct_t1_det(
@@ -9201,7 +9500,7 @@ void nc_mxfp4_experts_gpu_direct_t1(
     int E, int K, int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream, int exp_start, int exp_end,
     const int32_t* d_local_map, const uint8_t* host_spill, uint64_t* policy_counts,
-    float* d_partials, bool deterministic_w2) {
+    float* d_partials, bool deterministic_w2, bool w2_col) {
     if (K <= 0) return;
     const int e1 = (exp_end < 0) ? E : exp_end;
     dim3 g1((inter_dim + 15) / 16, K);
@@ -9216,6 +9515,45 @@ void nc_mxfp4_experts_gpu_direct_t1(
     if (zero_stats) k_moe_zero_stats<<<64, 256, 0, stream>>>(inter_scratch, d_topk_ids, K, inter_dim, exp_start, e1);
     dim3 g2((latent_dim + 3) / 4, K);
     const bool det = deterministic_w2 && d_partials != nullptr;
+    if (w2_col && latent_dim == 768 && inter_dim == 4096) {
+        const int nb = inter_dim / 32;
+        uint8_t* d_hq = reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(inter_scratch) +
+            ((size_t)K * (size_t)inter_dim * 2u + 255u & ~size_t(255u)));
+        // Small per-device metadata cache: K*128*36 bytes (<=64 KiB for T=1).
+        // Keyed by device because TP ranks call this from the same host process
+        // on different GPUs.
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0 || cur_dev >= 32) return;
+        static uint8_t* s_hq[32] = {};
+        static size_t s_hq_bytes[32] = {};
+        const size_t need = (size_t)K * (size_t)nb * 36u;
+        if (need > s_hq_bytes[cur_dev]) {
+            if (s_hq[cur_dev]) cudaFree(s_hq[cur_dev]);
+            if (cudaMalloc(&s_hq[cur_dev], need) != cudaSuccess) {
+                s_hq[cur_dev] = nullptr; s_hq_bytes[cur_dev] = 0; return;
+            }
+            s_hq_bytes[cur_dev] = need;
+        }
+        uint8_t* const hq_dev = s_hq[cur_dev];
+        (void)d_hq;
+        dim3 gq((unsigned)nb, (unsigned)K);
+        k_mxfp4_w2_col_quant<<<gq, 32, 0, stream>>>(inter_scratch, hq_dev);
+        if (d_partials != nullptr) {
+            cudaMemsetAsync(d_partials, 0, (size_t)K * (size_t)latent_dim * sizeof(float), stream);
+            dim3 gc((unsigned)(latent_dim / 128), (unsigned)K);
+            k_mxfp4_w2_accum_col_t1<<<gc, 1024, 0, stream>>>(
+                hq_dev, d_expert_pool, eb_total, off_w2, d_topk_ids, d_topk_wts,
+                latent_accum, d_partials, exp_start, e1, latent_dim, inter_dim, d_local_map, host_spill);
+            k_mxfp4_reduce_t1_partials<<<(latent_dim + 255) / 256, 256, 0, stream>>>(
+                d_partials, K, latent_dim, latent_accum);
+        } else {
+            dim3 gc((unsigned)(latent_dim / 128), (unsigned)K);
+            k_mxfp4_w2_accum_col_t1<<<gc, 1024, 0, stream>>>(
+                hq_dev, d_expert_pool, eb_total, off_w2, d_topk_ids, d_topk_wts,
+                latent_accum, nullptr, exp_start, e1, latent_dim, inter_dim, d_local_map, host_spill);
+        }
+        return;
+    }
     if (det) {
         cudaMemsetAsync(d_partials, 0, (size_t)K * (size_t)latent_dim * sizeof(float), stream);
         k_mxfp4_w2_accum_direct_t1_det<<<g2, 128, 0, stream>>>(
@@ -9515,10 +9853,26 @@ void nc_mxfp4_experts_gpu_direct_small(
     GpuExpertGroup* d_groups, int32_t* d_group_tok_ids, float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int T, int E, int K, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, int exp_start, int exp_end) {
+    cudaStream_t stream, int exp_start, int exp_end, bool w2_col) {
     const int n_max = T * K;
     if (n_max <= 0) return;
     const int e1 = (exp_end < 0) ? E : exp_end;
+    if (w2_col && latent_dim == 768 && inter_dim == 4096) {
+        // Small verification batches reuse the exact T=1 column-skip path per
+        // token; each token has its own K-task slice and latent row.  Atomics
+        // match the existing small-batch accumulation semantics.
+        for (int t = 0; t < T; ++t) {
+            nc_mxfp4_experts_gpu_direct_t1(
+                latent_in + (size_t)t * (size_t)latent_dim,
+                d_expert_pool, eb_total, off_s1, off_w2, off_s2,
+                d_topk_ids + (size_t)t * (size_t)K,
+                d_topk_wts + (size_t)t * (size_t)K,
+                inter_scratch, latent_accum + (size_t)t * (size_t)latent_dim,
+                E, K, latent_dim, inter_dim, clamp_scale, stream, exp_start, e1,
+                nullptr, nullptr, nullptr, nullptr, false, true);
+        }
+        return;
+    }
     const bool ep_sharded = (exp_start > 0 || e1 < E);
     const int gy = ep_sharded ? std::min(n_max, (T <= 3) ? 12 : 20) : n_max;
     k_build_vram_groups_small<<<1, 64, 0, stream>>>(

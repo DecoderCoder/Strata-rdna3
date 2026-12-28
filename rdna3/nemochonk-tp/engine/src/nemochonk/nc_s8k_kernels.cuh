@@ -1253,6 +1253,234 @@ __global__ void __launch_bounds__(128) k_q4_prefill_wmma_lds(
 #endif
 }
 
+// Phase 8 Dense-Q4 prefill v2: 256-thread, rectangular N_TILE x (M_WARPS*MTW*16)
+// tile with register prefetch across K128 blocks.  Each CTA stages a larger
+// weight/activation tile into the same XOR-8 swizzled LDS, cutting weight reads
+// and unpack work per token while preserving the exact per-output arithmetic
+// order of the Phase 7 kernel (integer WMMA per K128 block, then one FP32 scale
+// FMA).  Template geometry:
+//   N_TILE=64/128 output rows, N_WARPS=N_TILE/16, M_WARPS=8/N_WARPS,
+//   MTW = 16-token fragments per warp, M_ROWS=M_WARPS*MTW*16.
+template <typename OutT, int N_TILE, int M_WARPS, int MTW, int MINB = 1>
+__global__ void __launch_bounds__(256, MINB) k_q4_prefill_wmma_v2(
+    const uint8_t* __restrict__ q, const __nv_bfloat16* __restrict__ sc,
+    const int8_t* __restrict__ xh, const float* __restrict__ xsc,
+    int M, int N, int K, OutT* __restrict__ y) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int N_WARPS = N_TILE / 16;
+    static_assert(N_WARPS * M_WARPS == 8, "v2 tile must use 8 warps");
+    constexpr int M_ROWS = M_WARPS * MTW * 16;
+    constexpr int W_U4 = N_TILE * 4;   // 64 packed bytes = 4 uint4 per row and K128 block
+    constexpr int A_U4 = M_ROWS * 8;   // 128 activation bytes = 8 uint4 per row
+    static_assert(W_U4 % 256 == 0 && A_U4 % 256 == 0, "v2 tile mapping must divide 256 threads");
+    constexpr int WPT = W_U4 / 256;
+    constexpr int APT = A_U4 / 256;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int warp_n = warp % N_WARPS;
+    const int warp_m = warp / N_WARPS;
+    const int m0 = blockIdx.y * M_ROWS;
+    const int b_row = warp_n * 16 + l16;
+    const int out_n = blockIdx.x * N_TILE + b_row;
+    const bool valid_n = out_n < N;
+    const int KB = K >> 7;
+
+    __shared__ __align__(16) uint4 sw[N_TILE][8];
+    __shared__ __align__(16) uint4 sa[M_ROWS][8];
+    __shared__ float s_wsc[N_TILE];
+    __shared__ float s_xsc[M_ROWS];
+
+    float acc[MTW][8];
+    #pragma unroll
+    for (int mi = 0; mi < MTW; ++mi)
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[mi][i] = 0.0f;
+
+    uint4 wraw[WPT];
+    uint4 araw[APT];
+    float wsc_raw = 0.0f;
+    float xsc_raw = 0.0f;
+
+    auto load_blk = [&](int kbv) {
+        const size_t woff = (size_t)kbv * 64u;
+        #pragma unroll
+        for (int i = 0; i < WPT; ++i) {
+            const int idx = tid * WPT + i;
+            const int row = idx >> 2;
+            const int qchunk = idx & 3;
+            const int grow = blockIdx.x * N_TILE + row;
+            wraw[i] = (grow < N)
+                ? __ldg(reinterpret_cast<const uint4*>(q + (size_t)grow * (size_t)(K >> 1) + woff + (size_t)qchunk * 16u))
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (tid < N_TILE) {
+            const int grow = blockIdx.x * N_TILE + tid;
+            wsc_raw = (grow < N) ? nc_bf16_to_f32_dev(__ldg(sc + (size_t)grow * (size_t)KB + kbv)) : 0.0f;
+        }
+        const size_t aoff = (size_t)kbv * 128u;
+        #pragma unroll
+        for (int i = 0; i < APT; ++i) {
+            const int idx = tid * APT + i;
+            const int row = idx >> 3;
+            const int achunk = idx & 7;
+            const int gm = m0 + row;
+            araw[i] = (gm < M)
+                ? __ldg(reinterpret_cast<const uint4*>(xh + (size_t)gm * (size_t)K + aoff + (size_t)achunk * 16u))
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (tid < M_ROWS) {
+            const int gm = m0 + tid;
+            xsc_raw = (gm < M) ? __ldg(xsc + (size_t)gm * (size_t)KB + kbv) : 0.0f;
+        }
+    };
+
+    load_blk(0);
+    for (int kb = 0; kb < KB; ++kb) {
+        #pragma unroll
+        for (int i = 0; i < WPT; ++i) {
+            const int idx = tid * WPT + i;
+            const int row = idx >> 2;
+            const int qchunk = idx & 3;
+            const uint4 r = wraw[i];
+            const int swz = row & 7;
+            sw[row][(2 * qchunk) ^ swz] = make_uint4(
+                q4_unpack_lo(r.x), q4_unpack_hi(r.x), q4_unpack_lo(r.y), q4_unpack_hi(r.y));
+            sw[row][(2 * qchunk + 1) ^ swz] = make_uint4(
+                q4_unpack_lo(r.z), q4_unpack_hi(r.z), q4_unpack_lo(r.w), q4_unpack_hi(r.w));
+        }
+        #pragma unroll
+        for (int i = 0; i < APT; ++i) {
+            const int idx = tid * APT + i;
+            const int row = idx >> 3;
+            const int achunk = idx & 7;
+            sa[row][achunk ^ (row & 7)] = araw[i];
+        }
+        if (tid < N_TILE) s_wsc[tid] = wsc_raw;
+        if (tid < M_ROWS) s_xsc[tid] = xsc_raw;
+        __syncthreads();
+
+        if (kb + 1 < KB) load_blk(kb + 1);
+
+        q4_i8v c[MTW];
+        #pragma unroll
+        for (int mi = 0; mi < MTW; ++mi) c[mi] = q4_i8v{0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const uint4 bv = sw[b_row][ks ^ (b_row & 7)];
+            const q4_i4v b = {(int)bv.x, (int)bv.y, (int)bv.z, (int)bv.w};
+            #pragma unroll
+            for (int mi = 0; mi < MTW; ++mi) {
+                const int a_row = (warp_m * MTW + mi) * 16 + l16;
+                const uint4 av = sa[a_row][ks ^ (a_row & 7)];
+                const q4_i4v af = {(int)av.x, (int)av.y, (int)av.z, (int)av.w};
+                c[mi] = q4_wmma_s8(af, b, c[mi]);
+            }
+        }
+        const float ws = valid_n ? s_wsc[b_row] : 0.0f;
+        #pragma unroll
+        for (int mi = 0; mi < MTW; ++mi) {
+            const int mi_glob = warp_m * MTW + mi;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int mt0 = mi_glob * 16 + 2 * i + hi;
+                const int gm = m0 + mt0;
+                if (gm < M) {
+                    acc[mi][i] = fmaf(ws * s_xsc[mt0], i2f_fast(c[mi][i]), acc[mi][i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (!valid_n) return;
+    #pragma unroll
+    for (int mi = 0; mi < MTW; ++mi) {
+        const int mi_glob = warp_m * MTW + mi;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int gm = m0 + mi_glob * 16 + 2 * i + hi;
+            if (gm < M) {
+                if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
+                    y[(size_t)gm * (size_t)N + out_n] = nc_f32_to_bf16_dev(acc[mi][i]);
+                else
+                    y[(size_t)gm * (size_t)N + out_n] = acc[mi][i];
+            }
+        }
+    }
+#else
+    (void)q; (void)sc; (void)xh; (void)xsc; (void)M; (void)N; (void)K; (void)y;
+#endif
+}
+
+// Variant selector for A/B benchmarking and rollback. 0 keeps the original
+// Phase 7 64x32 kernel; 1..6 select v2 geometries.
+inline int& q4_tile_variant_ref() {
+    static int v = [] {
+        const char* e = std::getenv("STRATA_NC_Q4_TILE");
+        if (!e || !*e) return -1; // auto shape dispatch; 0 restores Phase 7 kernel
+        if (!std::strcmp(e, "old") || !std::strcmp(e, "0")) return 0;
+        if (!std::strcmp(e, "64x32")) return 1;
+        if (!std::strcmp(e, "64x64")) return 2;
+        if (!std::strcmp(e, "128x32")) return 3;
+        if (!std::strcmp(e, "128x64")) return 4;
+        if (!std::strcmp(e, "128x128")) return 5;
+        if (!std::strcmp(e, "64x128")) return 6;
+        return std::atoi(e);
+    }();
+    return v;
+}
+
+inline int q4_tile_variant_for(int M, int N, int K) {
+    const int sel = q4_tile_variant_ref();
+    if (sel >= 0) return sel;
+    // Deterministic offline-tuned static table (no startup benchmark):
+    // 64x128 wins nearly all long-prompt shapes; small resident batches keep
+    // higher-occupancy 64x64/64x32 tiles instead of over-padding M to 128.
+    if (M <= 512 && N <= 768) return 1;
+    if (M <= 2048 && N <= 2048) return 2;
+    if (M <= 2048 && N <= 3072 && K <= 2048) return 2;
+    if (M <= 512 && K <= 1024) return 2;
+    return 6;
+}
+
+template <typename OutT>
+inline bool launch_q4_prefill_v2(
+    const uint8_t* wq, const __nv_bfloat16* wsc,
+    const int8_t* xh, const float* xsc,
+    int M, int N, int K, OutT* C, cudaStream_t stream, int variant) {
+#if defined(STRATA_USE_HIP)
+    auto launch = [&](auto n_tile_tag, auto m_warps_tag, auto mtw_tag, auto minb_tag) {
+        constexpr int NT = decltype(n_tile_tag)::value;
+        constexpr int MW = decltype(m_warps_tag)::value;
+        constexpr int MT = decltype(mtw_tag)::value;
+        constexpr int MB = decltype(minb_tag)::value;
+        constexpr int MR = MW * MT * 16;
+        dim3 grid((unsigned)((N + NT - 1) / NT), (unsigned)((M + MR - 1) / MR));
+        k_q4_prefill_wmma_v2<OutT, NT, MW, MT, MB><<<grid, 256, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C);
+    };
+    constexpr auto B1 = std::integral_constant<int, 1>{};
+    constexpr auto B2 = std::integral_constant<int, 2>{};
+    switch (variant) {
+        case 1: launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{}, B1); return true;
+        case 2: launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, B1); return true;
+        case 3: launch(std::integral_constant<int, 128>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{}, B1); return true;
+        case 4: launch(std::integral_constant<int, 128>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, B1); return true;
+        case 5: launch(std::integral_constant<int, 128>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}, B1); return true;
+        case 6: launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, B1); return true;
+        case 7: launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, B2); return true;
+        case 8: launch(std::integral_constant<int, 128>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, B2); return true;
+        case 9: launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, B2); return true;
+        default: return false;
+    }
+#else
+    (void)wq; (void)wsc; (void)xh; (void)xsc; (void)M; (void)N; (void)K; (void)C; (void)stream; (void)variant;
+    return false;
+#endif
+}
+
 // Krater-style decode window on gfx1100 matrix units: K is split over SL waves per
 // 32-row output tile so the small-M case has enough waves to fill the XTX. Each wave
 // keeps its own WMMA fragments, writes the valid rows to LDS, and slice 0 reduces in
@@ -1401,6 +1629,9 @@ inline bool launch_q4_hip_prefill(
         dim3 pg((unsigned)(K >> 7), (unsigned)M);
         k_s8k_act_prep<false><<<pg, 32, 0, stream>>>(A, K, xh, nullptr, xsc);
     }
+    const int tile_variant = s8k::q4_tile_variant_for(M, N, K);
+    if (tile_variant > 0 && s8k::launch_q4_prefill_v2<OutT>(wq, wsc, xh, xsc, M, N, K, C, stream, tile_variant))
+        return true;
     // MT=2 measured fastest on gfx1100 (better occupancy than MT=4 at chunk
     // 192/256); the arithmetic order per output element is unchanged.
     static const int q4_mt = [] {
@@ -1539,6 +1770,10 @@ inline void launch_q4_decode_impl(
             default: s8k::k_q4_gemv_256<6, OutT, 8, false><<<g, 256, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, NcTpProducerAr{}); break;
         }
     }
+}
+
+void nc_q4_prefill_set_variant(int variant) {
+    s8k::q4_tile_variant_ref() = variant;
 }
 
 void nc_quant_bf16_to_q4(const __nv_bfloat16* src, uint8_t* dst_q, __nv_bfloat16* dst_sc,
