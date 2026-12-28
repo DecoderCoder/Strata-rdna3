@@ -605,8 +605,10 @@ struct GpuCtx {
     float*         d_latent_in_f32 = nullptr;
     float*         d_latent_accum = nullptr;
     float*         d_expert_partials = nullptr; // diagnostic deterministic T=1 W2 accumulation
-    int32_t*       d_token_task_ids[2] = {};    // per-token routed task slots for private prefill W2 partials
-    int32_t*       h_token_task_ids[2] = {};
+    // Slots 0/1 are the double-buffered spill batches; slot 2 is reserved for
+    // the resident batch so spill planning can never overwrite its token map.
+    int32_t*       d_token_task_ids[3] = {};    // per-token routed task slots for private prefill W2 partials
+    int32_t*       h_token_task_ids[3] = {};
     float*         d_latent_cpu_in = nullptr;
     __nv_bfloat16* d_latent_normed = nullptr;
     __nv_bfloat16* d_moe_inter = nullptr;
@@ -876,7 +878,7 @@ struct GpuCtx {
         free_host(h_w1_ptrs); free_host(h_s1_ptrs);
         free_host(h_w2_ptrs); free_host(h_s2_ptrs);
         free_host(h_task_tok); free_host(h_task_wt);
-        for (int i = 0; i < 2; ++i) { free_host(h_token_task_ids[i]); d_token_task_ids[i] = nullptr; }
+        for (int i = 0; i < 3; ++i) { free_host(h_token_task_ids[i]); d_token_task_ids[i] = nullptr; }
         free_host(h_groups);
         free_host(h_plan_counts); free_host(h_plan_offsets); free_host(h_plan_meta);
         free_host(h_plan_batch_lists); free_host(h_plan_batch_slot_lists);
@@ -2784,7 +2786,11 @@ struct NcEngine::Impl {
         nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream);
 
         const int32_t* sparse_ptr = nullptr;
-        if (pos_start + T > cfg.dsa_topk) {
+        static const bool dsa_dense_forced = [] {
+            const char* e = std::getenv("STRATA_NC_DSA_DENSE");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        if (!dsa_dense_forced && pos_start + T > cfg.dsa_topk) {
             if (d.fused_in_mode == 0) {
                 nc_linear(g.cublas, x_in, d.idx_w_proj, g.d_idx_w, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
             }

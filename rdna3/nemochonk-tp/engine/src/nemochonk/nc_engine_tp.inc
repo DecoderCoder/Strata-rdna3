@@ -68,7 +68,7 @@ static bool nc_export_spill_stats_enabled() {
 static bool nc_direct_w2_deterministic() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_NC_DET_W2");
-        return e && *e && std::atoi(e) != 0;
+        return !(e && *e) || std::atoi(e) != 0;
     }();
     return on;
 }
@@ -102,6 +102,17 @@ static bool nc_kv_host_enabled() {
 static bool nc_idx8_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_NC_IDX_INT8");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+// Phase 7 diagnostic control: force dense (all causal keys) MQA attention.
+// Keeps the sparse indexer/top-k code compiled and selectable while allowing
+// dense-vs-sparse parity checks without changing the default path.
+static bool nc_dsa_dense_forced() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_NC_DSA_DENSE");
         return e && *e && std::atoi(e) != 0;
     }();
     return on;
@@ -281,6 +292,7 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         if (!(g.d_task_wt  = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
         if (!(g.d_token_task_ids[0] = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
         if (!(g.d_token_task_ids[1] = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
+        if (!(g.d_token_task_ids[2] = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
         if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax * K, err))) return false;
 
         // Phase 6 compact GPU plan metadata (device scratch is allocated after
@@ -332,6 +344,7 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         NC_CUDA_CHECK(cudaMallocHost(&g.h_task_wt,  (size_t)Tmax * K * sizeof(float)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_token_task_ids[0], (size_t)Tmax * K * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_token_task_ids[1], (size_t)Tmax * K * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMallocHost(&g.h_token_task_ids[2], (size_t)Tmax * K * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_groups,   (size_t)Tmax * K * sizeof(GpuExpertGroup)));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_handoff, cudaEventDisableTiming));
@@ -1680,6 +1693,7 @@ void NcEngine::tp_enqueue_dsa_rank(int r, int b, bool is_mtp,
     int ring_stg = -1;
     const bool kv_decode = host_kv && T == 1;
     const bool kv_paged_prefill = host_kv && !d_pos && T > 1 && g.kv_host_paged &&
+                                  !nc_dsa_dense_forced() &&
                                   (pos_start + T > cfg_.dsa_topk);
     const bool ring_eligible = host_kv && g.kv_decode_ring[0] != nullptr && !kv_paged_prefill &&
                                ((T == 1 && (kv_topk || (pos_start + 1 <= cfg_.dsa_topk))) ||
@@ -1832,7 +1846,8 @@ void NcEngine::tp_enqueue_dsa_rank(int r, int b, bool is_mtp,
         nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_d, g.stream, d_pos);
     }
 
-    const bool is_sparse = d_pos ? force_sparse : (pos_start + T > cfg_.dsa_topk);
+    const bool is_sparse = !nc_dsa_dense_forced() &&
+                           (d_pos ? force_sparse : (pos_start + T > cfg_.dsa_topk));
     const int32_t* sparse_ptr = nullptr;
     if (is_sparse) {
         const bool idx_t = phase_begin(g.ev_ph_idx_s, g.ev_ph_idx_e, g.ph_idx_pend, g.ph_idx_ms, g.ph_idx_skipped);
@@ -2274,7 +2289,7 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                                 g.d_plan_counts, g.d_plan_offsets,
                                 g.d_plan_bucket_tok, g.d_plan_bucket_wt,
                                 g.d_plan_chunk_hist, g.d_plan_route_pos, g.plan_stream);
-            cudaMemsetAsync(g.d_token_task_ids[0], 0xFF, nslots * sizeof(int32_t), g.plan_stream);
+            cudaMemsetAsync(g.d_token_task_ids[2], 0xFF, nslots * sizeof(int32_t), g.plan_stream);
             nc_moe_plan_build_resident(
                 g.d_plan_counts, g.d_plan_offsets, g.d_plan_bucket_tok, g.d_plan_bucket_wt,
                 spill_on ? m.d_tp_slot_map : nullptr, local_E, spill_on ? 1 : 0,
@@ -2287,7 +2302,7 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
             nc_moe_plan_map_tokens_resident(
                 g.d_topk_ids, g.d_plan_route_pos, g.d_plan_bucket_to_task,
                 spill_on ? m.d_tp_slot_map : nullptr, spill_on ? 1 : 0,
-                T, K, e0, local_E, g.d_token_task_ids[0], g.plan_stream);
+                T, K, e0, local_E, g.d_token_task_ids[2], g.plan_stream);
             if (plan_prof) cudaEventRecord(g.ev_plan_work_end, g.plan_stream);
             cudaEventRecord(g.ev_plan_res, g.plan_stream);
             cudaMemcpyAsync(g.h_plan_counts, g.d_plan_counts,
@@ -2405,7 +2420,7 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
             if (partial_res) {
                 auto tl = pp_now();
                 nc_mxfp4_w2_partial_reduce_external(
-                    w2p_res, g.d_token_task_ids[0], K, g.d_latent_accum, T, L, g.stream);
+                    w2p_res, g.d_token_task_ids[2], K, g.d_latent_accum, T, L, g.stream);
                 pp_add(pp_res_launch_ms, tl);
             }
 
@@ -2834,15 +2849,15 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                 const size_t inter_bytes = (size_t)tok_off * (size_t)I * 2u;
                 w2_partials = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(g.d_moe_inter) + inter_bytes);
                 const size_t nslots = (size_t)T * (size_t)K;
-                std::fill(g.h_token_task_ids[0], g.h_token_task_ids[0] + nslots, (int32_t)-1);
+                std::fill(g.h_token_task_ids[2], g.h_token_task_ids[2] + nslots, (int32_t)-1);
                 for (int task = 0; task < tok_off; ++task) {
                     const int t = g.h_task_tok[task];
-                    int32_t* slots = g.h_token_task_ids[0] + (size_t)t * (size_t)K;
+                    int32_t* slots = g.h_token_task_ids[2] + (size_t)t * (size_t)K;
                     int s = 0;
                     while (s < K && slots[s] >= 0) ++s;
                     if (s < K) slots[s] = task;
                 }
-                cudaMemcpyAsync(g.d_token_task_ids[0], g.h_token_task_ids[0], nslots * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
+                cudaMemcpyAsync(g.d_token_task_ids[2], g.h_token_task_ids[2], nslots * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
                 pp_add(pp_res_upload_ms, tu);
                 pp_upload_calls++;
                 pp_upload_bytes += nslots * sizeof(int32_t);
@@ -2865,7 +2880,7 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                     g.d_latent_in, g.d_groups, n_groups, g.d_task_tok, g.d_task_wt,
                     g.d_moe_inter, g.d_latent_accum, L, I, cfg_.clamp_scale,
                     g.stream, nc_wmma_tc_ok(g.sm_version), false, rank_mtiles,
-                    w2_partials, w2_partials ? g.d_token_task_ids[0] : nullptr, K, T, rank_mode);
+                    w2_partials, w2_partials ? g.d_token_task_ids[2] : nullptr, K, T, rank_mode);
                 pp_add(pp_res_launch_ms, tl);
             }
         }
@@ -3089,7 +3104,7 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
 
     // Fast path: T <= 5 MTP draft / catchup inside ONE Whole-Step CUDA Graph per GPU!
     if (T <= 5 && impl_->seg_graphs_on && !impl_->tp_mtp[0].has_fuse && prev_h_row_offset <= 5) {
-        const bool is_sparse = (mtp_pos + T > cfg_.dsa_topk);
+        const bool is_sparse = !nc_dsa_dense_forced() && (mtp_pos + T > cfg_.dsa_topk);
         const int seq_bucket = is_sparse ? std::min(opts_.max_ctx, ((mtp_pos + T + 4095) / 4096) * 4096) : 0;
         const uint64_t key = (2ULL << 60)
                            | ((uint64_t)prev_h_mode << 0)
@@ -4138,7 +4153,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
         const bool det_validate = nc_validate_deterministic();
         // Fast path: Whole-Pass CUDA Graph per GPU for T <= 6 (ALL 40 layers + 72 AllReduces + LM head in 1 launch/GPU!)
         if (chunk <= 6 && impl_->seg_graphs_on && !three_taps && !det_validate && !nc_kv_host_enabled() && !nc_idx8_enabled()) {
-            const bool is_sparse = (cur_pos_ + chunk > cfg_.dsa_topk);
+            const bool is_sparse = !nc_dsa_dense_forced() && (cur_pos_ + chunk > cfg_.dsa_topk);
             const int seq_bucket = is_sparse ? std::min(opts_.max_ctx, ((cur_pos_ + chunk + 4095) / 4096) * 4096) : 0;
             const uint64_t key = (1ULL << 60) | ((uint64_t)chunk << 0)
                                | ((uint64_t)(impl_->record_gdp_hist ? 1 : 0) << 4)
