@@ -399,6 +399,17 @@ unchanged. No production matmul was switched: Q8_0 activation error, full
 teacher-forced validation, and migration of all W2 consumers/upload/phase/
 CPU fallback plus multi-expert grouping remain required.
 
+Round-8 benchmark addition (`k_w2_row_q8` in `nc_w2_col_bench`): keeps the
+current row-major weight layout, uses the same Q8_0 activation cells and
+packed `sudot4` math as `col_opt` (identical RMS error to `col_opt`), no
+zero-column skipping. With 5 local active experts, mean of 120 launches:
+row BF16 19.76/19.66/19.71/19.72/19.71 us; row Q8 17.15/16.21/18.13/18.14/
+18.15 us at 0/25/50/75/90% zeros => only 1.09–1.21x on W2 (1.09x at real
+91% sparsity). `col_opt` at the same points is 19.42/18.26/15.34/11.93/
+10.67 us (1.02–1.85x). So packed INT8 math alone is a small gain and not
+worth changing activation numerics; the column zero-skip is the main lever.
+Row-Q8 is benchmark-only, not integrated.
+
 ## 5. Not completed in Phase 3 / explicit follow-ups
 
 - Column-major expert W2 striped 128-row x 32-column cell format with exact
