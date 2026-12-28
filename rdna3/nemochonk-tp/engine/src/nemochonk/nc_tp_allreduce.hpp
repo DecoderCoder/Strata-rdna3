@@ -71,6 +71,7 @@ struct NcTpAllReduce {
     cudaStream_t ar_in_stream[2]        = {};          // dedicated NVLink stage-1 reduce stream (allows overlap with compute!)
     cudaStream_t reduce_stream[2]       = {};
     cudaEvent_t  ev_ready[MAX_RANKS]    = {};
+    cudaEvent_t  ev_copy_done[MAX_RANKS] = {}; // TP2: peer pull finished, source may be overwritten
     cudaEvent_t  ev_pair_done[2][LARGE_MAX_CHUNKS] = {};
     cudaEvent_t  ev_d2h[2][LARGE_MAX_CHUNKS]       = {};
     cudaEvent_t  ev_h2d[2][LARGE_MAX_CHUNKS]       = {};

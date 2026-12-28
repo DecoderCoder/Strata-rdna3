@@ -695,10 +695,11 @@ bool NcTpAllReduce::init(const std::vector<int>& gpus, std::string& err, size_t 
     if (n == 2) {
         for (int r = 0; r < 2; ++r) {
             cudaSetDevice(dev_ids[r]);
-            if (cudaMalloc(&d_large_peer[r], large_buf_bytes) != cudaSuccess) {
+            if (cudaMalloc(&d_large_peer[r], large_buf_bytes) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev_copy_done[r], cudaEventDisableTiming) != cudaSuccess) {
                 cudaSetDevice(prev_dev);
                 destroy();
-                err = "NcTpAllReduce: cudaMalloc large peer buf failed";
+                err = "NcTpAllReduce: alloc TP2 large peer buffer/event failed";
                 return false;
             }
         }
@@ -747,6 +748,7 @@ void NcTpAllReduce::destroy() {
             if (d_prod_counter[r])  { cudaFree(d_prod_counter[r]);  d_prod_counter[r] = nullptr; }
             if (d_timeout_err[r])   { cudaFree(d_timeout_err[r]);   d_timeout_err[r] = nullptr; }
             if (d_large_peer[r])    { cudaFree(d_large_peer[r]);    d_large_peer[r] = nullptr; }
+            if (ev_copy_done[r])    { cudaEventDestroy(ev_copy_done[r]); ev_copy_done[r] = nullptr; }
             if (ev_ready[r])        { cudaEventDestroy(ev_ready[r]); ev_ready[r] = nullptr; }
         }
         if (h_bridge_buf[r]) { cudaFreeHost(h_bridge_buf[r]); h_bridge_buf[r] = nullptr; }
@@ -904,39 +906,46 @@ void nc_ar_large_impl(const NcTpAllReduce& ar, T* const* ptrs, int64_t n_elems,
         }
 
         if (ar.tp_size == 2) {
-            // 2-GPU NVLink direct peer copy + add (both GPUs pull in parallel).
-            // Validation mode adds phase barriers: copy must read the peer buffer before the
-            // peer's in-place add rewrites it, and add must finish before the next layer.
+            // 2-GPU direct peer copy + add (both GPUs pull in parallel). Each rank's
+            // in-place add writes the same source buffer that the peer's copy reads,
+            // so the add MUST wait for the peer copy-completion event. The Phase 2
+            // code only synchronised under DETERMINISTIC_VALIDATE, which masked a
+            // normal-mode read/write race. Event dependencies make normal and
+            // validation executions use the same ordering without host blocking.
             const bool det_ar = [] {
                 const char* de = std::getenv("STRATA_NC_DETERMINISTIC_VALIDATE");
-                return de && *de && std::atoi(de) != 0;
+                const char* ae = std::getenv("STRATA_NC_AR_SYNC");
+                return (de && *de && std::atoi(de) != 0) ||
+                       (ae && *ae && std::atoi(ae) != 0);
             }();
-            cudaSetDevice(ar.dev_ids[0]);
-            cudaStreamWaitEvent(streams[0], ar.ev_ready[1], 0);
-            cudaMemcpyPeerAsync(ar.d_large_peer[0], ar.dev_ids[0],
-                                ptrs[1] + slice_off, ar.dev_ids[1], slice_bytes, streams[0]);
-
-            cudaSetDevice(ar.dev_ids[1]);
-            cudaStreamWaitEvent(streams[1], ar.ev_ready[0], 0);
-            cudaMemcpyPeerAsync(ar.d_large_peer[1], ar.dev_ids[1],
-                                ptrs[0] + slice_off, ar.dev_ids[0], slice_bytes, streams[1]);
-            if (det_ar) {
-                cudaSetDevice(ar.dev_ids[0]);
-                (void)cudaStreamSynchronize(streams[0]);
-                cudaSetDevice(ar.dev_ids[1]);
-                (void)cudaStreamSynchronize(streams[1]);
+            for (int r = 0; r < 2; ++r) {
+                const int peer = r ^ 1;
+                cudaSetDevice(ar.dev_ids[r]);
+                cudaStreamWaitEvent(streams[r], ar.ev_ready[peer], 0);
+                cudaMemcpyPeerAsync(ar.d_large_peer[r], ar.dev_ids[r],
+                                    ptrs[peer] + slice_off, ar.dev_ids[peer], slice_bytes, streams[r]);
+                cudaEventRecord(ar.ev_copy_done[r], streams[r]);
             }
-
-            cudaSetDevice(ar.dev_ids[0]);
-            nc_ar_launch_add<T>(ptrs[0] + slice_off, reinterpret_cast<const T*>(ar.d_large_peer[0]), slice_cnt, streams[0]);
-
-            cudaSetDevice(ar.dev_ids[1]);
-            nc_ar_launch_add<T>(ptrs[1] + slice_off, reinterpret_cast<const T*>(ar.d_large_peer[1]), slice_cnt, streams[1]);
             if (det_ar) {
-                cudaSetDevice(ar.dev_ids[0]);
-                (void)cudaStreamSynchronize(streams[0]);
-                cudaSetDevice(ar.dev_ids[1]);
-                (void)cudaStreamSynchronize(streams[1]);
+                for (int r = 0; r < 2; ++r) {
+                    cudaSetDevice(ar.dev_ids[r]);
+                    (void)cudaStreamSynchronize(streams[r]);
+                }
+            }
+            for (int r = 0; r < 2; ++r) {
+                const int peer = r ^ 1;
+                cudaSetDevice(ar.dev_ids[r]);
+                // ptrs[r] is the source of the peer's copy: wait for that copy before overwriting it.
+                cudaStreamWaitEvent(streams[r], ar.ev_copy_done[peer], 0);
+                nc_ar_launch_add<T>(ptrs[r] + slice_off,
+                                    reinterpret_cast<const T*>(ar.d_large_peer[r]),
+                                    slice_cnt, streams[r]);
+            }
+            if (det_ar) {
+                for (int r = 0; r < 2; ++r) {
+                    cudaSetDevice(ar.dev_ids[r]);
+                    (void)cudaStreamSynchronize(streams[r]);
+                }
             }
             continue;
         }
