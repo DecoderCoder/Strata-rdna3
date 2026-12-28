@@ -77,10 +77,15 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   total request latency from these components (single run, not A/B).
 - **Krater methodology/source comparison**: author 4,610 tok/s prompt is
   single-card Windows hybrid CPU/GPU Mistral at ~25K via streamed bench.py
-  read task; 160 tok/s generation includes MTP/EAGLE-3. Local 1.7–3.0K
-  prefill and MTP-off decode are not apples-to-apples; six-task streamed and
-  25K retrieval not rerun. Column-major Krater W2 source analysed (768x4096,
-  128x32 cells, 2176 B, 32 waves, sudot4, zero-column mask); migration open.
+  read task; 160 tok/s generation includes MTP/EAGLE-3. Round-9 local probe
+  (`tools/krater_local_probe.py`, exact six write prompts + Hamburg read
+  fixture, CLI timers, MTP off): six-task write average 2,394 tokens / 14.930 s
+  =160.35 tok/s (tasks 157.86–161.22); read 24,287 tokens prefill 10.218 s =
+  2,376.80 tok/s, TTFT10.218 s, code found, decode121.85 tok/s. Author
+  prefill gap 1.94x, TTFT1.93x slower locally; engines/OS/model variant differ,
+  measured on same prompt construction. Column-major Krater W2 source
+  analysed (768x4096, 128x32 cells, 2176 B, 32 waves, sudot4, zero-column
+  mask); migration open.
 - **Direct peer multi-CTA producer test** (`nc_tp_peer_bench`): 96 CTA ring
   epilogue 17.9–20.0 us vs mapped host 13.45 us; rejected producer-side
   replacement. Single-CTA peer read 8.58 us remains candidate for future

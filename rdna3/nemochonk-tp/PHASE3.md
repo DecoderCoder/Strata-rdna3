@@ -327,13 +327,35 @@ temperature 1.0/top_p 0.95, client-timed from first to last streamed text
 chunk with `completion_tokens-1` divided by that span, averaged over total
 tokens/total seconds. The six tasks are therefore streamed-server and
 spec-decode numbers (160 includes the drafter), not raw64 greedy CLI decode.
-Our local comparable prompt measurements are raw prefill/tg CLI, MTP off:
+Round-9 local reproduction: `tools/krater_local_probe.py` uses those exact
+six write prompts (including the 4,500-char `dflash2_vocab_map.hpp` edit
+fixture copied from `analysis/krater`) and the exact read construction with
+the three Krater server source files x6 and a random 5-digit Hamburg code.
+It runs our final CLI once per task (not streamed; CLI `pp`/`tg` timers),
+MTP off, temperature 1.0/top_p 0.95, `--reasoning low` for all tasks; write
+tasks use resident chunk192 ctx8192, read uses spill16/stage10 chunk512
+ctx32768 with `--expert-profile nemochonk.eprof.mixed`. Raw logs/JSON are in
+server `results-opt/phase3/krater_probe/`. Write tasks (prompt tok / prefill
+tok/s / decode tok/s): reasoning1 60/918.32/160.71; reasoning2
+55/884.83/160.74; new code 46/804.59/160.80; edit a file
+1273/1782.43/157.86; json 60/933.51/161.22; prose 38/716.18/160.85.
+Total 2,394 counted output tokens (399 per task) over 14.930 s of decode =
+**160.35 tok/s average**, essentially the author-reported 160 tok/s but with
+**MTP/EAGLE off** and our fine-tuned model/sampling; this is a response-rate
+match on the same prompts, not proof about the drafter. Read task:
+**24,287 prompt tokens**, prefill 10.218 s = **2,376.80 tok/s**, TTFT 10.218 s,
+first streamed/local output found code 34236 (`found=true`), decode 37 tokens
+at 121.85 tok/s after the long prompt (24% below short-prompt rate).
+Author-reported 4,610 tok/s / 5.3 s is **1.94x faster** prefill / 1.93x lower
+TTFT than our measured local 2,376.8 tok/s / 10.218 s on this read fixture.
+The gap is across engine build (Krater native Windows/ROCm7.10 single-card
+hybrid CPU/GPU on Ryzen 9800X3D vs our Linux ROCm7.17 dual-card TP2/EP2 with
+cold-spill chunk512), model variant/tokenizer, and prompt routing; same
+prompts and code methodology, different engines/hardware configuration. No
+claim that our engine is faster than Krater at prefill; the measured gap is
+now concrete instead of only estimated. Earlier local raw measurements:
 resident 1K/4K 1,528/1,485 (chunk128) or 1,730/1,715 (chunk192) tok/s;
-Phase 1 resident/phase 16K/28K/32K prefill 2,972/2,820/2,798 tok/s. The
-remaining ~1.55x to author 4,610 at ~25K is thus across engine build, OS/driver,
-single-card hybrid CPU/GPU vs two-card ROCm TP2, and prompt content. The actual
-six-task streamed benchmark and a 25K random-code retrieval run were not
-reproduced in this phase; no apples-to-apples Krater win is claimed.
+Phase 1 phase-mode 16K/28K/32K prefill 2,972/2,820/2,798 tok/s.
 
 Column-major W2 source detail from `analysis/krater/src/kernels/cuda/mxfp4_col.cu`:
 the gfx11 kernel is guarded to rows=768, cols=4096 (our expert latent rows
