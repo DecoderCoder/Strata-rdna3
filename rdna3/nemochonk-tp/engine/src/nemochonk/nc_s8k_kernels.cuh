@@ -1515,13 +1515,17 @@ inline bool launch_q4_hip_prefill(
         dim3 pg((unsigned)(K >> 7), (unsigned)M);
         k_s8k_act_prep<false><<<pg, 32, 0, stream>>>(A, K, xh, nullptr, xsc);
     }
-    static const bool q4_w8 = [] {
-        const char* e = std::getenv("STRATA_NC_Q4_W8");
-        return e && *e && std::atoi(e) != 0;
+    static const int q4_mt = [] {
+        const char* e = std::getenv("STRATA_NC_Q4_MT");
+        const int v = (e && *e) ? std::atoi(e) : 4;
+        return (v == 1 || v == 2 || v == 4) ? v : 4;
     }();
-    if (q4_w8 && M > 64) {
-        dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 127) / 128));
-        k_q4_prefill_wmma_lds_w8<OutT><<<grid, 256, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C);
+    if (q4_mt == 1) {
+        dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 15) / 16));
+        k_q4_prefill_wmma_lds<OutT, 1><<<grid, 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C);
+    } else if (q4_mt == 2) {
+        dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 31) / 32));
+        k_q4_prefill_wmma_lds<OutT, 2><<<grid, 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C);
     } else {
         dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64));
         k_q4_prefill_wmma_lds<OutT, 4><<<grid, 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C);
