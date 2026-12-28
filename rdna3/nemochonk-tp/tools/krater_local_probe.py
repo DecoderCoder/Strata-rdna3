@@ -215,18 +215,27 @@ def _parse_spill_stats(path: Path) -> dict | None:
 
 def run_request(tag: str, prompt: str, cfg: dict, args, run_dir: Path, spill_stats: bool) -> dict:
     run_dir.mkdir(parents=True, exist_ok=True)
+    temp_val = args.temp if getattr(args, "temp", None) is not None else 1.0
+    top_p_val = args.top_p if getattr(args, "top_p", None) is not None else 0.95
     cmd = [
         str(args.bin), "--model", str(args.model), "--chat", prompt, "--gen", str(cfg["gen"]),
         "--gpus", "2", "--tp", "2", "--ctx", str(cfg["ctx"]), "--chunk", str(cfg["chunk"]),
         "--mtp", "0", "--cuda-graph", "0", "--cpu-threads", "32",
-        "--reasoning", "low", "--temp", "1.0", "--top-p", "0.95", "--kv", "bf16",
+        "--reasoning", "low", "--temp", str(temp_val), "--top-p", str(top_p_val), "--kv", "bf16",
     ]
+    if getattr(args, "seed", None) is not None:
+        cmd += ["--seed", str(args.seed)]
     if tag.startswith("read_"):
         cmd += ["--expert-profile", str(args.profile)]
     stats_path = run_dir / f"{tag}.spill.json" if spill_stats else None
     if stats_path is not None and stats_path.exists():
         stats_path.unlink()
     env = selected_env(cfg, stats_path, args.spill_stats_every)
+    for item in getattr(args, "env", []) or []:
+        if "=" not in item:
+            raise ValueError(f"--env expects KEY=VALUE, got {item!r}")
+        key, value = item.split("=", 1)
+        env[key] = value
     time_file = run_dir / f"{tag}.time.txt"
     wrapped = ["/usr/bin/time", "-v", "-o", str(time_file)] + cmd
     start = time.perf_counter()
@@ -446,6 +455,10 @@ def main() -> int:
     parser.add_argument("--spill-stats", dest="spill_stats", action="store_true", default=True)
     parser.add_argument("--no-spill-stats", dest="spill_stats", action="store_false")
     parser.add_argument("--spill-stats-every", type=int, default=1)
+    parser.add_argument("--temp", type=float, help="sampling temperature (default 1.0, original)")
+    parser.add_argument("--top-p", type=float, help="nucleus top-p (default 0.95, original)")
+    parser.add_argument("--seed", type=int, help="sampling seed (default engine 42)")
+    parser.add_argument("--env", action="append", default=[], help="extra KEY=VALUE environment override")
     parser.add_argument("--label", help="override output tag for read")
     args = parser.parse_args()
     if args.list_configs:

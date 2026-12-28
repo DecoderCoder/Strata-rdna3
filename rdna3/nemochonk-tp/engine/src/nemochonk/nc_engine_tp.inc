@@ -2043,6 +2043,48 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
         const char* e = std::getenv("STRATA_NC_PREFILL_W2_PARTIALS");
         return !(e && *e) || std::atoi(e) != 0;
     }();
+    // Phase 5 experimental prefill selectors.  Mode 0 is the unchanged Phase 4
+    // BF16 reference.  1/2: native FP16 tile64 with BF16/unrounded-FP16 W1->W2
+    // intermediate.  3/4: Krater-style 128x128 FP16 tile with BF16/FP16
+    // intermediate.  Tile128 falls back to the reference for small expert
+    // groups unless STRATA_NC_MOE_TILE128_MIN_COUNT is lowered (0 forces it).
+    static const int p5_mode = [] {
+        const char* k = std::getenv("STRATA_NC_PREFILL_KERNEL");
+        if (k && *k) {
+            if (!std::strcmp(k, "bf16") || !std::strcmp(k, "reference")) return 0;
+            if (!std::strcmp(k, "fp16") || !std::strcmp(k, "fp16_tile64")) return 1;
+            if (!std::strcmp(k, "fp16_unrounded") || !std::strcmp(k, "fp16_tile64_unrounded")) return 2;
+            if (!std::strcmp(k, "fp16_tile128")) return 3;
+            if (!std::strcmp(k, "fp16_tile128_unrounded")) return 4;
+            const int v = std::atoi(k);
+            if (v >= 0 && v <= 4) return v;
+        }
+        const bool fp16 = [] {
+            const char* e = std::getenv("STRATA_NC_PREFILL_FP16");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        if (!fp16) return 0;
+        const bool tile128 = [] {
+            const char* e = std::getenv("STRATA_NC_MOE_TILE128");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        const bool inter_fp16 = [] {
+            const char* e = std::getenv("STRATA_NC_PREFILL_FP16_INTER");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        if (tile128) return inter_fp16 ? 4 : 3;
+        return inter_fp16 ? 2 : 1;
+    }();
+    static const int p5_tile128_min_count = [] {
+        const char* e = std::getenv("STRATA_NC_MOE_TILE128_MIN_COUNT");
+        return e && *e ? std::max(0, std::atoi(e)) : 64;
+    }();
+    static bool p5_announced = false;
+    if (p5_mode > 0 && !p5_announced) {
+        std::fprintf(stderr, "[nc-tp][prefill] expert FP16 selector mode=%d tile=%d inter_fp16=%d tile128_min_count=%d\n",
+                     p5_mode, p5_mode >= 3 ? 128 : 64, (int)(p5_mode == 2 || p5_mode == 4), p5_tile128_min_count);
+        p5_announced = true;
+    }
 
     auto& g0 = impl_->gpus[0];
     cudaSetDevice(g0.dev_id);
@@ -2078,6 +2120,34 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
         const int e0 = impl_->tp_exp_start[(size_t)r];
         const int e1 = impl_->tp_exp_end[(size_t)r];
         const int local_E = e1 - e0;
+        int rank_mode = 0;
+        int rank_mtiles = wmma_mtiles;
+        size_t rank_max_g = max_g;
+        if (gfx11_mxfp4_wmma && p5_mode > 0) {
+            const bool dims64 = (L % 64) == 0 && (I % 64) == 0;
+            const bool dims128 = dims64 && (L % 128) == 0 && (I % 128) == 0;
+            if (p5_mode >= 3) {
+                int max_bucket = 0;
+                for (int idx = 0; idx < local_E; ++idx) {
+                    const size_t bs = impl_->gpu_buckets[(size_t)(e0 + idx)].size();
+                    if ((int)bs > max_bucket) max_bucket = (int)bs;
+                }
+                if (dims128 && max_bucket >= p5_tile128_min_count) {
+                    rank_mode = p5_mode;
+                    rank_mtiles = 8;
+                    rank_max_g = 128;
+                }
+            } else if (dims64) {
+                rank_mode = p5_mode;
+            }
+            static int p5_logged_rank[2] = {-1, -1};
+            if (r >= 0 && r < 2 && p5_logged_rank[r] != rank_mode) {
+                std::fprintf(stderr, "[nc-tp][prefill] rank %d expert kernel=%s groups_max=%zu mtiles=%d\n",
+                             r, rank_mode == 0 ? "bf16_reference" : (rank_mode >= 3 ? "fp16_tile128" : "fp16_tile64"),
+                             rank_max_g, rank_mtiles);
+                p5_logged_rank[r] = rank_mode;
+            }
+        }
 
         cudaSetDevice(g.dev_id);
         if (g.h2d_groups_pending) {
@@ -2188,8 +2258,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
             if (bk.empty()) continue;
             if (m.tp_spill_count > 0) m.tp_sel_resident += bk.size();
             if ((size_t)idx < m.tp_route_counts.size()) m.tp_route_counts[(size_t)idx] += bk.size();
-            for (size_t off = 0; off < bk.size(); off += max_g) {
-                const int cnt = (int)std::min(max_g, bk.size() - off);
+            for (size_t off = 0; off < bk.size(); off += rank_max_g) {
+                const int cnt = (int)std::min(rank_max_g, bk.size() - off);
                 GpuExpertGroup& grp = g.h_groups[n_groups++];
                 grp.w1_packed  = m.gpu_w1_p(slot, m.eb);
                 grp.w1_scale   = m.gpu_w1_s(slot, m.eb);
@@ -2230,8 +2300,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
             nc_mxfp4_experts_gpu_grouped(
                 g.d_latent_in, g.d_groups, n_groups, g.d_task_tok, g.d_task_wt,
                 g.d_moe_inter, g.d_latent_accum, L, I, cfg_.clamp_scale,
-                g.stream, nc_wmma_tc_ok(g.sm_version), false, wmma_mtiles,
-                w2_partials, w2_partials ? g.d_token_task_ids[0] : nullptr, K, T);
+                g.stream, nc_wmma_tc_ok(g.sm_version), false, rank_mtiles,
+                w2_partials, w2_partials ? g.d_token_task_ids[0] : nullptr, K, T, rank_mode);
         }
         if (m.tp_spill_count > 0) {
             const size_t eb_total = m.eb.total();
@@ -2279,8 +2349,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                         const int idx = sp_list[(size_t)(s0 + j)];
                         const int slot = m.tp_spill_keep + h * half + j;
                         const auto& bk = impl_->gpu_buckets[(size_t)(e0 + idx)];
-                        for (size_t o = 0; o < bk.size(); o += max_g) {
-                            const int cnt = (int)std::min(max_g, bk.size() - o);
+                        for (size_t o = 0; o < bk.size(); o += rank_max_g) {
+                            const int cnt = (int)std::min(rank_max_g, bk.size() - o);
                             GpuExpertGroup& grp = g.h_spill_groups[h][ng++];
                             grp.w1_packed  = m.gpu_w1_p(slot, m.eb);
                             grp.w1_scale   = m.gpu_w1_s(slot, m.eb);
@@ -2341,8 +2411,8 @@ void NcEngine::tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T) {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_spill_groups[h], ng, g.d_spill_tok[h], g.d_spill_wt[h],
                         g.d_moe_inter, g.d_latent_accum, L, I, cfg_.clamp_scale,
-                        g.stream, false, false, wmma_mtiles,
-                        w2_partials, w2_partials ? g.d_token_task_ids[h] : nullptr, K, T);
+                        g.stream, false, false, rank_mtiles,
+                        w2_partials, w2_partials ? g.d_token_task_ids[h] : nullptr, K, T, rank_mode);
                     (void)(cudaEventRecord(g.ev_spill_done[h], g.stream));
                     m.tp_prefill_batches++;
                     if (i + 2 < nb) {

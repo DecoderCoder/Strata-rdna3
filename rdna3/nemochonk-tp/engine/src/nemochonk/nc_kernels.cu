@@ -7415,6 +7415,8 @@ __device__ __forceinline__ nc_bf16x16 nc_lds_bf16_frag(const uint4* row, int ks,
 }
 #endif
 
+#include "nc_prefill_fp16.cuh"
+
 template <int MT, bool IS_W1>
 __global__ void __launch_bounds__(128) k_mxfp4_wmma_grouped(
     const __nv_bfloat16* __restrict__ x_in,
@@ -7697,8 +7699,13 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_warp_private(
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int cnt = grp.count;
     if (cnt <= 0) return;
+    // MT=1 keeps the original warp-private activation views.  MT>1 shares one
+    // CTA activation tile: the historical fixed sa[4][16] indexed rows up to
+    // MT*16-1 (out of bounds), and four full private views exceed the usable
+    // gfx11 block LDS budget.  The weight staging and FP32 order are unchanged.
+    constexpr int SA_COPIES = (MT == 1) ? 4 : 1;
     __shared__ __align__(16) uint4 sw[4][16][8];
-    __shared__ __align__(16) uint4 sa[4][16][8];
+    __shared__ __align__(16) uint4 sa[SA_COPIES][M_ROWS][8];
     __shared__ uint8_t s_sc[4][2][16];
     __shared__ int32_t s_toks[M_ROWS];
     __shared__ float s_wt[M_ROWS];
@@ -7740,20 +7747,37 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_warp_private(
             sw[warp][l16][(hi * 4 + j) ^ swz] = make_uint4(ow[j][0], ow[j][1], ow[j][2], ow[j][3]);
         }
         s_sc[warp][hi][l16] = wvalid ? __ldg(gs + (size_t)kb * 2u + (size_t)hi) : (uint8_t)0;
-        #pragma unroll
-        for (int it = lane; it < M_ROWS * 8; it += 32) {
-            const int row = it >> 3;
-            const int chunk = it & 7;
-            uint4 av = make_uint4(0u, 0u, 0u, 0u);
-            if (row < cnt) {
-                const size_t xrow = (size_t)(grp.tok_offset + row);
-                av = __ldg(reinterpret_cast<const uint4*>(
-                    inter_in + xrow * (size_t)K + (size_t)(kb << 6) + (size_t)(chunk << 3)));
+        if constexpr (MT == 1) {
+            #pragma unroll
+            for (int it = lane; it < M_ROWS * 8; it += 32) {
+                const int row = it >> 3;
+                const int chunk = it & 7;
+                uint4 av = make_uint4(0u, 0u, 0u, 0u);
+                if (row < cnt) {
+                    const size_t xrow = (size_t)(grp.tok_offset + row);
+                    av = __ldg(reinterpret_cast<const uint4*>(
+                        inter_in + xrow * (size_t)K + (size_t)(kb << 6) + (size_t)(chunk << 3)));
+                }
+                sa[warp][row][chunk ^ (row & 7)] = av;
             }
-            sa[warp][row][chunk ^ (row & 7)] = av;
+            __threadfence_block();
+            __syncwarp();
+        } else {
+            #pragma unroll
+            for (int it = tid; it < M_ROWS * 8; it += 128) {
+                const int row = it >> 3;
+                const int chunk = it & 7;
+                uint4 av = make_uint4(0u, 0u, 0u, 0u);
+                if (row < cnt) {
+                    const size_t xrow = (size_t)(grp.tok_offset + row);
+                    av = __ldg(reinterpret_cast<const uint4*>(
+                        inter_in + xrow * (size_t)K + (size_t)(kb << 6) + (size_t)(chunk << 3)));
+                }
+                sa[0][row][chunk ^ (row & 7)] = av;
+            }
+            __syncthreads();
         }
-        __threadfence_block();
-        __syncwarp();
+        const int sa_slot = (MT == 1) ? warp : 0;
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
             const nc_bf16x16 b0 = nc_lds_bf16_frag(sw[warp][l16], half * 2, l16);
@@ -7763,8 +7787,8 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_warp_private(
             for (int mi = 0; mi < MT; ++mi) {
                 if (mi >= active_mt) break;
                 const int a_row = mi * 16 + l16;
-                const nc_bf16x16 a0 = nc_lds_bf16_frag(sa[warp][a_row], half * 2, a_row);
-                const nc_bf16x16 a1 = nc_lds_bf16_frag(sa[warp][a_row], half * 2 + 1, a_row);
+                const nc_bf16x16 a0 = nc_lds_bf16_frag(sa[sa_slot][a_row], half * 2, a_row);
+                const nc_bf16x16 a1 = nc_lds_bf16_frag(sa[sa_slot][a_row], half * 2 + 1, a_row);
                 nc_f32x8 part = nc_wmma_bf16_zero();
                 part = nc_wmma_bf16(a0, b0, part);
                 part = nc_wmma_bf16(a1, b1, part);
@@ -7772,8 +7796,12 @@ __global__ void __launch_bounds__(128) k_mxfp4_w2_wmma_warp_private(
                 for (int i = 0; i < 8; ++i) acc[mi][i] = fmaf(part[i], sc, acc[mi][i]);
             }
         }
-        __threadfence_block();
-        __syncwarp();
+        if constexpr (MT == 1) {
+            __threadfence_block();
+            __syncwarp();
+        } else {
+            __syncthreads();
+        }
     }
     if (!wvalid) return;
     const int out_n = grow;
@@ -7819,6 +7847,30 @@ __global__ void k_mxfp4_w2_partial_reduce(
     }
 }
 
+#if defined(STRATA_USE_HIP)
+template <int MT, bool OUT_FP16>
+static void launch_p5_w1_tile64(
+    const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups,
+    const int32_t* d_group_tok_ids, __nv_bfloat16* inter_out,
+    int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
+    dim3 g((unsigned)((inter_dim + 63) / 64), (unsigned)n_groups);
+    k_mxfp4_fp16_w1_tile64<MT, OUT_FP16><<<g, 128, 0, stream>>>(
+        latent_in, d_groups, d_group_tok_ids, inter_out, inter_dim, latent_dim,
+        clamp_scale, 1.0f / clamp_scale);
+}
+
+template <int MT, bool IN_FP16>
+static void launch_p5_w2_tile64(
+    const __nv_bfloat16* inter_scratch, const GpuExpertGroup* d_groups, int n_groups,
+    const int32_t* d_group_tok_ids, const float* d_group_weights,
+    float* latent_accum, float* w2_partials, int latent_dim, int inter_dim, cudaStream_t stream) {
+    dim3 g((unsigned)((latent_dim + 63) / 64), (unsigned)n_groups);
+    k_mxfp4_fp16_w2_tile64<MT, IN_FP16><<<g, 128, 0, stream>>>(
+        inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials,
+        latent_dim, inter_dim);
+}
+#endif
+
 template <int MT>
 static void launch_mxfp4_wmma_grouped(
     const __nv_bfloat16* latent_in,
@@ -7826,11 +7878,45 @@ static void launch_mxfp4_wmma_grouped(
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
-    float* w2_partials = nullptr, const int32_t* token_task_ids = nullptr, int topk = 0, int n_tokens = 0) {
-    dim3 g1((unsigned)((inter_dim + 63) / 64), (unsigned)n_groups);
-    k_mxfp4_wmma_grouped<MT, true><<<g1, 128, 0, stream>>>(
-        latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr, nullptr,
-        inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+    float* w2_partials = nullptr, const int32_t* token_task_ids = nullptr, int topk = 0, int n_tokens = 0,
+    int p5_mode = 0, int p5_stage_mask = 3) {
+#if defined(STRATA_USE_HIP)
+    const bool p5_dims = (latent_dim & 63) == 0 && (inter_dim & 63) == 0 &&
+                         (p5_mode < 3 || ((latent_dim & 127) == 0 && (inter_dim & 127) == 0));
+    const bool p5 = p5_mode > 0 && p5_dims;
+#else
+    const bool p5 = false;
+#endif
+    if (p5_stage_mask & 1) {
+#if defined(STRATA_USE_HIP)
+    if (p5 && p5_mode >= 3) {
+        dim3 g((unsigned)(inter_dim / 128), (unsigned)n_groups);
+        if (p5_mode == 4) {
+            k_mxfp4_fp16_tile128<true, false, true><<<g, 256, 0, stream>>>(
+                latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr, nullptr,
+                inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+        } else {
+            k_mxfp4_fp16_tile128<true, false, false><<<g, 256, 0, stream>>>(
+                latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr, nullptr,
+                inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+        }
+    } else if (p5 && p5_mode == 2) {
+        if constexpr (MT == 8) launch_p5_w1_tile64<8, true>(latent_in, d_groups, n_groups, d_group_tok_ids, inter_scratch, latent_dim, inter_dim, clamp_scale, stream);
+        else if constexpr (MT == 4) launch_p5_w1_tile64<4, true>(latent_in, d_groups, n_groups, d_group_tok_ids, inter_scratch, latent_dim, inter_dim, clamp_scale, stream);
+        else launch_p5_w1_tile64<1, true>(latent_in, d_groups, n_groups, d_group_tok_ids, inter_scratch, latent_dim, inter_dim, clamp_scale, stream);
+    } else if (p5) {
+        if constexpr (MT == 8) launch_p5_w1_tile64<8, false>(latent_in, d_groups, n_groups, d_group_tok_ids, inter_scratch, latent_dim, inter_dim, clamp_scale, stream);
+        else if constexpr (MT == 4) launch_p5_w1_tile64<4, false>(latent_in, d_groups, n_groups, d_group_tok_ids, inter_scratch, latent_dim, inter_dim, clamp_scale, stream);
+        else launch_p5_w1_tile64<1, false>(latent_in, d_groups, n_groups, d_group_tok_ids, inter_scratch, latent_dim, inter_dim, clamp_scale, stream);
+    } else
+#endif
+    {
+        dim3 g1((unsigned)((inter_dim + 63) / 64), (unsigned)n_groups);
+        k_mxfp4_wmma_grouped<MT, true><<<g1, 128, 0, stream>>>(
+            latent_in, d_groups, d_group_tok_ids, nullptr, inter_scratch, nullptr, nullptr,
+            inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+    }
+    }
     // Default: order-preserving warp-private kernel for gfx1100 W2. Opt-outs:
     // STRATA_NC_W2_WARP_PRIVATE=0 restores the generic grouped kernel;
     // STRATA_NC_W2_SLICED=1 selects the faster K-sliced experimental variant
@@ -7843,6 +7929,29 @@ static void launch_mxfp4_wmma_grouped(
         const char* e = std::getenv("STRATA_NC_W2_SLICED");
         return e && *e && std::atoi(e) != 0;
     }();
+    if (p5_stage_mask & 2) {
+#if defined(STRATA_USE_HIP)
+    if (p5 && p5_mode >= 3) {
+        dim3 g((unsigned)(latent_dim / 128), (unsigned)n_groups);
+        if (p5_mode == 4) {
+            k_mxfp4_fp16_tile128<false, true, false><<<g, 256, 0, stream>>>(
+                inter_scratch, d_groups, d_group_tok_ids, d_group_weights, nullptr, latent_accum, w2_partials,
+                latent_dim, inter_dim, 0.0f, 0.0f);
+        } else {
+            k_mxfp4_fp16_tile128<false, false, false><<<g, 256, 0, stream>>>(
+                inter_scratch, d_groups, d_group_tok_ids, d_group_weights, nullptr, latent_accum, w2_partials,
+                latent_dim, inter_dim, 0.0f, 0.0f);
+        }
+    } else if (p5 && p5_mode == 2) {
+        if constexpr (MT == 8) launch_p5_w2_tile64<8, true>(inter_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials, latent_dim, inter_dim, stream);
+        else if constexpr (MT == 4) launch_p5_w2_tile64<4, true>(inter_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials, latent_dim, inter_dim, stream);
+        else launch_p5_w2_tile64<1, true>(inter_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials, latent_dim, inter_dim, stream);
+    } else if (p5) {
+        if constexpr (MT == 8) launch_p5_w2_tile64<8, false>(inter_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials, latent_dim, inter_dim, stream);
+        else if constexpr (MT == 4) launch_p5_w2_tile64<4, false>(inter_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials, latent_dim, inter_dim, stream);
+        else launch_p5_w2_tile64<1, false>(inter_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, w2_partials, latent_dim, inter_dim, stream);
+    } else
+#endif
     if (w2_sliced && (latent_dim & 15) == 0 && (inter_dim & 63) == 0) {
         dim3 g2s((unsigned)((latent_dim + 15) / 16), (unsigned)n_groups);
         k_mxfp4_w2_wmma_sliced<MT><<<g2s, 128, 0, stream>>>(
@@ -7862,6 +7971,7 @@ static void launch_mxfp4_wmma_grouped(
     if (w2_partials != nullptr && token_task_ids != nullptr && topk > 0 && n_tokens > 0)
         k_mxfp4_w2_partial_reduce<<<(unsigned)n_tokens, 256, 0, stream>>>(
             w2_partials, token_task_ids, topk, latent_accum, n_tokens, latent_dim);
+    }
 }
 
 void nc_mxfp4_experts_gpu_grouped(
@@ -7871,7 +7981,8 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
     bool use_tc, bool deterministic, int wmma_mtiles,
-    float* w2_partials, const int32_t* token_task_ids, int topk, int n_tokens) {
+    float* w2_partials, const int32_t* token_task_ids, int topk, int n_tokens, int p5_mode,
+    int p5_stage_mask) {
     if (n_groups <= 0) return;
     if (deterministic) {
         // Validation mode: one expert group at a time, fixed launch order, no atomics
@@ -7895,13 +8006,13 @@ void nc_mxfp4_experts_gpu_grouped(
         const int mt = wmma_mtiles >= 8 ? 8 : (wmma_mtiles >= 4 ? 4 : 1);
         if (mt == 8) launch_mxfp4_wmma_grouped<8>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
                                                   inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream,
-                                                  w2_partials, token_task_ids, topk, n_tokens);
+                                                  w2_partials, token_task_ids, topk, n_tokens, p5_mode, p5_stage_mask);
         else if (mt == 4) launch_mxfp4_wmma_grouped<4>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
                                                        inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream,
-                                                       w2_partials, token_task_ids, topk, n_tokens);
+                                                       w2_partials, token_task_ids, topk, n_tokens, p5_mode, p5_stage_mask);
         else launch_mxfp4_wmma_grouped<1>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
                                           inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream,
-                                          w2_partials, token_task_ids, topk, n_tokens);
+                                          w2_partials, token_task_ids, topk, n_tokens, p5_mode, p5_stage_mask);
         return;
     }
     use_tc = false;  // CUDA WMMA/Tensor Core grouped kernels are compiled out (empty) on HIP
