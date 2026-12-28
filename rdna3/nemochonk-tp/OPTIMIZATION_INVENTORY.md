@@ -45,6 +45,13 @@ MTP/CUDA graphs off. Original GGUF files are read-only.
   top-1 99.78–99.89%; with DET_W2 two independent 890-position runs are
   bit-identical (KL 0, max abs diff 0). First default top-1 flip: structured
   prompt position 360; remaining noise isolated to W2 atomic order.
+- **First divergent layer/token measured** (round 10, env
+  `STRATA_NC_T1_TAP[_AT|_ALL]` in `nc_engine_tp.inc`): two default raw64
+  runs, 63 T1 steps x40 layers; steps0..38 identical; first diff step39
+  (0-based), layer24 (ffn=2 MoE, mixer=0 GDP), 2106/9216 floats,
+  maxabs0.0342941, rms0.00134023, layers0..23 identical at step39 (same
+  input token). Step50 large layer0 diffs are downstream greedy-token
+  divergence. Default off, raw128 170.94 tok/s unchanged within noise.
 - **Critical-path and communication profile** (`13cafa6a`,
   `tools/analyze_decode_profile.py`): current raw64 trace, per-agent union
   busy/overlap/gaps and kernel categories; isolated mapped-host, peer-DMA,

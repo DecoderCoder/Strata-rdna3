@@ -72,11 +72,30 @@ difference are zero.
 First logged top-1 flip in the fixed default repeats: prompt index 4
 (`structured`), position 360, target 1050, top-1 1588 vs 1980, symmetric KL
 0.00677. Worst KL positions were 847/851 near the end of that prompt (KL sym
-0.0641/0.0541). Per-layer hidden taps were not instrumented, so the exact
-first divergent layer is not claimed; the bit-exact `DET_W2` result isolates
-the divergence to T1 routed-expert W2 accumulation order, which means the
-first divergent hidden state is in the first executed MoE T1 W2 kernel of the
-token, before it can surface as a top-1 logit flip at position 360.
+0.0641/0.0541).
+
+Round-10 per-layer hidden taps (`STRATA_NC_T1_TAP=<file>` plus
+`STRATA_NC_T1_TAP_AT=N` for one decode step or `STRATA_NC_T1_TAP_ALL=1` for
+all steps; rank0 wide-residual streams R*H floats appended after every block,
+plus stderr `ffn=`/`mixer=` block types; default off, no extra copy/launch).
+Two independent default-atomic raw64 runs (`--ids 1,21424`, gen64, chunk192)
+were byte-compared: 63 T1 steps x40 layers. Steps 0..38 were bit-identical
+across all 40 layers. **First differing step: 39 (0-based T1 decode forward);
+first differing layer: 24 (0-based, ffn=2 MoE, mixer=0 GDP)**; at that point
+2106/9216 stream floats differed, max abs 0.0342941, RMS diff 0.00134023,
+while layers 0..23 at step39 were still identical (same input token). The
+divergence is therefore in layer24's routed MoE path, consistent with T1
+routed W2 atomic accumulation order isolated by `DET_W2` bit-exactness (and
+not the mixer/GDP or all-reduce path). A later step50 tap showed large
+layer0 differences (max abs ~15.9) because by then the greedy token
+trajectories had diverged; that is downstream token divergence, not the
+first hidden divergence. The structured-prompt top-1 logit flip at position
+360 remains the earliest observed logit-surface symptom, on a different,
+longer prompt trajectory; first hidden divergence is now measured directly
+on raw64 step39 layer24. Diagnostic hook is env-gated in
+`nc_engine_tp.inc`; default run after adding it was 170.94 tok/s raw128 on
+this binary (no tap env) and the tap env writes exact binary dumps for
+offline comparison.
 
 Standalone test (`nc_tp_ar_stress`, 60 iterations in ctest; direct runs 100 and
 40 with `STRATA_NC_AR_SYNC=1`): 6 KiB F32 slices (N=196608 floats, 768 KiB)
