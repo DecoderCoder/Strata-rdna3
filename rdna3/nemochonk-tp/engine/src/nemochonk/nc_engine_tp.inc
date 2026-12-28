@@ -3387,6 +3387,24 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
             }
 
             const int n_blocks = cfg_.num_blocks();
+            // Optional parity diagnostic: dump rank0 wide-residual streams after
+            // every block of the first T1 decode forward (default off).
+            const char* t1_tap_path = std::getenv("STRATA_NC_T1_TAP");
+            static bool t1_tap_done = false;
+            static int t1_tap_calls = 0;
+            const char* t1_tap_at_env = std::getenv("STRATA_NC_T1_TAP_AT");
+            const int t1_tap_at = (t1_tap_at_env && *t1_tap_at_env) ? std::atoi(t1_tap_at_env) : 0;
+            int t1_tap_step = -1;
+            if (chunk == 1) t1_tap_step = t1_tap_calls++;
+            const char* t1_tap_all_env = std::getenv("STRATA_NC_T1_TAP_ALL");
+            const bool t1_tap_all = t1_tap_all_env && *t1_tap_all_env && std::atoi(t1_tap_all_env) != 0;
+            const bool t1_tap_on = t1_tap_path && *t1_tap_path && chunk == 1 &&
+                (t1_tap_all || (t1_tap_step == t1_tap_at && !t1_tap_done)) && TP >= 1;
+            FILE* t1_tap_fp = nullptr;
+            if (t1_tap_on) {
+                t1_tap_fp = std::fopen(t1_tap_path, t1_tap_all ? "ab" : "wb");
+                if (!t1_tap_fp) std::fprintf(stderr, "[nc] WARN: cannot open T1 tap file %s\n", t1_tap_path);
+            }
             for (int b = 0; b < n_blocks; ++b) {
                 progress_beat("layer", done / opts_.max_chunk, b, false);
                 const auto& spec = cfg_.blocks[(size_t)b];
@@ -3780,6 +3798,23 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                                       cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
                     }
                 }
+                if (t1_tap_fp) {
+                    auto& g0 = impl_->gpus[0];
+                    NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
+                    std::vector<float> t1_tap_buf((size_t)chunk * (size_t)H * (size_t)R);
+                    NC_CUDA_CHECK(cudaMemcpyAsync(t1_tap_buf.data(), g0.d_streams,
+                                                  t1_tap_buf.size() * sizeof(float),
+                                                  cudaMemcpyDeviceToHost, g0.stream));
+                    NC_CUDA_CHECK(cudaStreamSynchronize(g0.stream));
+                    std::fwrite(t1_tap_buf.data(), sizeof(float), t1_tap_buf.size(), t1_tap_fp);
+                    std::fflush(t1_tap_fp);
+                    std::fprintf(stderr, "[nc] T1 tap layer %d ffn=%d mixer=%d\n", b,
+                                 (int)spec.ffn, (int)spec.mixer);
+                }
+            }
+            if (t1_tap_fp) {
+                std::fclose(t1_tap_fp);
+                t1_tap_done = true;
             }
 
             // Final norm + save last hidden state on all TP ranks
