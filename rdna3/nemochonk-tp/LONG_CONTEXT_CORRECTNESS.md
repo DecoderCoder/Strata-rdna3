@@ -127,3 +127,34 @@ placements 5/25/50/75/95% (fixed seeds and prompt hashes recorded in
 tokens are staged through the same script (`--chunk` plus per-run logs). The
 first confirmed root cause was independent of chunk size: both chunk512 CPU
 plan and chunk1024/4096 GPU plan failed identically before the token-map fix.
+
+## 6. Phase 9 validation on final binary
+
+Final binary `aab05988…` (`commit 2474965b` + later doc commit):
+
+- CTest 12/12 pass; new `nc_topk_test` covers scores from 2K to 32K, ties,
+  −∞/±0, unaligned stride and topk 32/2048 with CPU and legacy references.
+- Exact default path vs frozen Phase 8 (`numerics_exact.json`, 890 teacher-
+  forced positions, chunk4096/spill40/stage12 phase validation):
+  **top-1/5/10 100%, all KL/abs/CE/perplexity deltas exactly 0.0**.
+  This validates H4/KPG32 indexer, IDX_TILE384 and GDP factor1024 arithmetic
+  as bitwise-preserving on the reference configuration.
+- Combined experimental fast path (`ATTN_WMMA=1`, `ATTN_HILO=0`,
+  `W2_COL=1`, `PREFILL_KERNEL=fp16_tile128`, 890 positions,
+  `numerics_fast_experimental.json`): top-1 **99.4382%** (5 disagreements),
+  top-5 mean overlap 0.8854, top-10 0.8807, KL A→B mean 0.003145 / p95
+  0.01513 / p99 0.06117 / max 0.40718, KL B→A mean 0.003179 / max 0.39064,
+  symmetric KL mean 0.006324 / p95 0.02986 / p99 0.10539 / max 0.79782,
+  mean abs logit diff 0.2615 / max9.993, CE delta +0.004241, perplexity
+  delta +0.006062 (1.42624→1.43231). First top-1 divergence prompt index4
+  (structured), pos349. This is an approximate experimental configuration,
+  not the exact default.
+- W2 column exact BF16 T=1 decode bitwise identical to row-major deterministic
+  on 768 outputs (`nc_w2_col_test`).
+- Long-context decode: Hamburg 24,287-token prompt strict final `34236` on
+  final binary; phase transition 212–213 ms; steady-state decode from CLI
+  timer after subtracting transition is documented in PHASE9.md. A dedicated
+  client-observed TTFT + per-token latency harness and full 8K/16K/24K/32K
+  teacher-forced checkpoint sweep were **not completed** in this session;
+  those are explicit Phase 10 work items. Existing 890-position suite includes
+  long-context_amber (259 positions), plus staged retrieval up to 24,287.

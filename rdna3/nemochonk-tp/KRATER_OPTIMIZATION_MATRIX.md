@@ -392,3 +392,26 @@ Spend the next engineering effort where the measured 1K chunk-256 prefill time i
 - **Still open**: 4610 tok/s target not yet reached (best 4387.7, +5.1% to
   go); hierarchical top-k, WMMA indexer, attention register pressure and
   long 8k-32k teacher-forced checkpoints remain secondary/ongoing items.
+
+## Phase 9 status (implemented/validated; see PHASE9*.md)
+
+- **Exceeded published Krater prompt throughput on internal engine timer**:
+  Phase 8 frozen A/B/C strict chunk8192 medians 4000.13 / 4250.46 / 4386.17
+  tok/s. Phase 9 exact-indexer/GDP/IDX384/transition changes reach ~4755–4818
+  tok/s on C depending attention hi+lo/hi-only; experimental F (hi-only WMMA
+  attention + FP16 tile128 W1 + W2 col) single-run ~4918 tok/s / 4.94 s,
+  strict `34236`. This is not directly comparable to Krater's published 4610
+  single-GPU/MTP-on/client-TTFT figure; see KRATER_COMPARISON.md.
+- **Indexer/top-k**: exact H4/KPG32 scorer bitwise identical to old scorer;
+  IDX_TILE32→384; top-k raw c8192 498.1→159.1 ms (IDX128 checkpoint);
+  adaptive histogram top-k exact but slower (opt-in only).
+- **GDP**: factor CTA1024 default; seq JW4 neutral (opt-in).
+- **Column W2**: exact BF16 T=1 path (`STRATA_NC_W2_COL_EXACT=1`) bitwise
+  identical to row-major deterministic; slower than Q8 col so Q8 column
+  remains the experimental decode default; split-K rejected.
+- **Phase transition**: stage-slot reuse 260→213 ms, reload 7.30→4.51 GB.
+  Target <200 ms not reached; VMM/H2D floor ~213 ms.
+- **Validation**: exact 890-pos suite 0 diff; combined F numerics top-1
+  99.4382%, mean KL0.003145, ppl +0.00606; CTest12/12. Full 8k–32k
+  checkpoints, matched client TTFT, Krater six-task final rerun, decode
+  ≥185 tok/s and phase<200 ms remain open Phase 10 work.

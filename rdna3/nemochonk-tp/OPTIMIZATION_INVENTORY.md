@@ -410,3 +410,42 @@ Full report: [PHASE4.md](PHASE4.md); trace breakdown:
   parser tests; profiles and standalone benchmark artifacts under
   `results-opt/phase8/`. See PHASE8_PROGRESS.md, DENSE_Q4_PROFILE.md,
   W2_LAYOUT_DESIGN.md and PHASE8.md.
+
+## Phase 9 additions (implemented, validated; final benchmarks captured)
+
+- **IDX_TILE 32→384**: `GpuCtx::IDX_TILE` now groups 384 queries per
+  indexer/top-k launch; 48 MiB score scratch at ctx32K (decode shrinks with
+  Tmax); WY alias prefers `d_moe_inter`. Top-k raw both GPUs 498.1→159.1 ms
+  in c8192 profile at IDX128 checkpoint (−68%); final single run +~20 ms
+  wall over IDX128. `nc_topk_test` exact vs CPU/legacy (13 cases).
+- **Exact H4/KPG32 indexer**: `k_dsa_indexer_scores_vec_h4` hoists Q FP32
+  conversion to registers, loads shared Q once per CTA, 32 keys per 16-lane
+  group; bitwise identical scores to old scorer (0 mismatches in
+  `nc_sparse_attention_test`). Raw indexer 980.4→583.3 ms at H4/KPG8 in
+  chunk8192 profile (−40.5%); KPG32 −~18 ms wall vs KPG8.
+- **GDP WY factor<1024>**: 1024-thread CTA on existing 96×96 triangular
+  inverse; same arithmetic order, exact suite 0 diff; factor path default
+  1024 (512/256 env fallback), raw GDP 1007.5→963.2 ms in profile.
+- **Phase-transition stage-slot reuse**: keep verified prefill ring-stage cold
+  experts in place, sort remaining spill IDs for contiguous extension DMA,
+  skip H2D. Transition260→212–213 ms; reload7.30→4.51 GB (−38%); all
+  correctness/strict checks pass.
+- **Exact BF16 column W2 T=1**: `k_mxfp4_w2_col_exact_t1_bf16`
+  (`STRATA_NC_W2_COL_EXACT=1`) reads lossless column cells, no Q8
+  quantisation, same per-block dot and 32-wave reduce tree; bitwise identical
+  to row-major deterministic (768/768). Microbench row31.2 / col exact52.3 /
+  col Q8~30.3 µs; exact path opt-in (slower).
+- **Opt-in approximations**: hi-only WMMA attention (`STRATA_NC_ATTN_HILO=0`)
+  and FP16 tile128 expert prefill (`STRATA_NC_PREFILL_KERNEL=fp16_tile128`).
+  Defaults keep hi+lo WMMA/BF16 W1 and scalar default. Combined fast config
+  validated on 890 positions (top-1 99.4382%, mean KL0.003145, ppl delta
+  +0.00606) and strict Hamburg; not production default.
+- **Rejected/disabled-by-default**: adaptive hierarchical top-k (exact but
+  1.3–1.6× slower isolated; opt-in), Q2 indexer (exact, neutral/slower;
+  opt-in), W2 split-K (slower raw decode; opt-in), GDP seq JW4 (neutral;
+  opt-in), Dense Q4 dispatch variant (no profile gain; reverted).
+- **Validation**: CTest 12/12; exact 890-pos suite bitwise 100% identical;
+  W2 layout/prefill/exact decode tests; strict Hamburg; staged retrieval and
+  long-context captures tracked in PHASE9_BENCHMARKS.md. See PHASE9.md,
+  PHASE9_PROGRESS.md, TOPK_INDEXER_OPTIMIZATION.md, W2_EXACT_DECODE.md,
+  PHASE_TRANSITION_PROFILE.md, KRATER_COMPARISON.md.

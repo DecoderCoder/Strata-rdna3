@@ -89,6 +89,45 @@ Not covered: 64K+ real prompts, WMMA sparse attention, column-major expert down
 projection with zero-column skipping, conservative non-greedy sampling equivalence
 for WY, and speculative decoding (still disabled, prior EAGLE-3 port was slower).
 
+### Phase 8/9 native RDNA3 results (2026-12-29)
+
+Measured on 2x RX 7900 XTX (gfx1100, 96 CU, 24 GiB), Threadripper 3970X
+(no AVX-512), ROCm 10.2 / HIP 7.17, TP2/EP2, BF16 KV, MTP off, greedy.
+Hamburg prompt 24,287 tokens, gen256, high reasoning, chunk8192/spill46/stage16,
+3 alternating pairs on the final binary
+`strata-nemochonk-pr` SHA-256 `aab05988…` (frozen Phase 8 reference
+`70103cc0…`). All runs strict final `34236`, reasoning completed, 0 truncation.
+
+| Config (final Phase 9 binary) | Prefill median tok/s | Prefill median s | Transition ms | vs Phase 8 |
+|---|---:|---:|---:|---:|
+| Phase 8 A scalar row W2 | 4000.13 | 6.072 | 260.5 | baseline |
+| Phase 8 B WMMA hi+lo row W2 | 4250.46 | 5.714 | 260.9 | baseline |
+| Phase 8 C WMMA hi+lo col W2 | 4386.17 | 5.537 | 259.9 | baseline |
+| Phase 9 A exact scalar row W2 | 4338.90 | 5.598 | 212.5 | +8.47% |
+| Phase 9 B WMMA hi+lo row W2 | 4640.20 | 5.234 | 213.1 | +9.17% |
+| Phase 9 C WMMA hi+lo col W2 | 4794.59 | 5.066 | 212.8 | +9.31% |
+| Phase 9 F experimental fastest (hi-only attention + FP16 tile128 W1) | 4938.50 | 4.918 | 212.2 | +12.6% vs C |
+
+Phase 9 C crosses published Krater 4610 prompt tok/s on the internal timer and
+improves transition from ~260 to ~213 ms (reload bytes 7.30→4.51 GB, −38%).
+F crosses the 4800–5000 strong target on the internal timer (4.918 s). F is
+approximate (890-pos top-1 99.4382%, mean KL0.003145, perplexity +0.00606) and
+opt-in: `STRATA_NC_ATTN_WMMA=1 STRATA_NC_W2_COL=1 STRATA_NC_ATTN_HILO=0
+STRATA_NC_PREFILL_KERNEL=fp16_tile128`. Default exact path A is bitwise
+identical to Phase 8 A on the 890-position suite (all deltas 0); column layout
+and exact BF16 column decode are bitwise identical to row-major on unit tests.
+Raw decode and retrieval details: [PHASE9.md](PHASE9.md),
+[PHASE9_BENCHMARKS.md](PHASE9_BENCHMARKS.md),
+[TOPK_INDEXER_OPTIMIZATION.md](TOPK_INDEXER_OPTIMIZATION.md),
+[W2_EXACT_DECODE.md](W2_EXACT_DECODE.md),
+[PHASE_TRANSITION_PROFILE.md](PHASE_TRANSITION_PROFILE.md),
+[KRATER_COMPARISON.md](KRATER_COMPARISON.md).
+
+Final raw decode (resident chunk192, MTP off): C column W2 raw64 **180.23**,
+raw256 **180.38**, raw1024 **179.31** tok/s (3 pairs; Phase 8 C179.86/178.79);
+A raw256/1024 170.25/168.86; B 170.14/168.71. Raw decode target185+ was not
+reached; full matrices and rejected experiments are in PHASE9_BENCHMARKS.md.
+
 ## What is in the port
 
 - packed INT4 dense weights with per-128 BF16 scales and dp4a GEMV
