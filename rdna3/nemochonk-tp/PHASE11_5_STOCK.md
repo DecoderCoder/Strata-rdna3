@@ -212,6 +212,20 @@ Plain MTP is the fastest here (+7.7% decode vs off); v9 fixed/adaptive does not 
 plain on this short prose prompt, although its acceptance percentage is higher at
 small depth.  Policy rounds: auto5 81/127 emitted; auto5s 84/127.
 
+Three alternating fresh-process rounds (orders off→plain→auto5s, reversed, then
+off→plain→auto5s again; `bench_C_english128_finalists3/results.json`) confirm the
+finalist ordering with very low spread:
+
+| finalist (3 runs) | decode mean tok/s (min–max) | accept mean % | request ms mean | load_s mean | ITL p50/p95 mean ms | output sha |
+|---|---:|---:|---:|---:|---:|---|
+| off | 149.59 (149.33–149.82) | — | 909.41 | 59.10 | 6.55 / 7.65 | c8dcd17f (all 3) |
+| plain MTP d3 | **161.24 (161.07–161.32)** | 37.2 | **847.79** | 61.08 | 4.34 / 13.08 | c8dcd17f (all 3) |
+| v9 auto5s | 151.21 (151.04–151.37) | 41.3 | 917.68 | 59.76 | 5.87 / 11.71 | c8dcd17f (all 3) |
+
+Plain MTP wins this short-prose final: +7.8% decode and −6.8% request time vs off;
+v9 auto5s is +1.1% decode but its policy overhead makes request time slightly worse
+than off on this workload.  Auto5s/MTP outputs were token-identical across all rounds.
+
 ### 5.2 JSON response, profile C, json prompt, 36 prompt tokens, gen 128
 
 | config | load_s | internal prefill s | decode tok/s | tg_s | req_ms | ITL p50/p95 ms | accept % (n/draft) | tok/step | wall_s | output sha |
@@ -299,8 +313,9 @@ Hamburg at 64K was not attempted in this pass (32K fit and passed first).
 5.19 s test time; includes new `nc_basalt_test` and the existing GPU tests
 (`gpu = 4.67 sec*proc (11 tests)`).  Saved: `results-opt/phase11_5_stock/ctest.log`.
 `nc_basalt_test`, target `strata-basalt-inspect PACK`, and sidecar inspection all
-exited 0 (`inspection/*.log`).  Post-run kernel fault scan: `-- No entries --`; no
-leftover `strata-nemochonk`/`basalt` processes (`health/`).  Model hashes in
+exited 0 (`inspection/*.log`).  Post-run and post-finalists kernel fault scan:
+`-- No entries --`; no leftover `strata-nemochonk`/`basalt` processes (`health/`).
+Model hashes in
 `manifest.txt` match §1 exactly (pack 59,214,119,810 bytes SHA `a4112e…`, sidecar
 114,851,840 bytes SHA `3b78b1…`), confirming model files were not modified.
 
@@ -320,12 +335,15 @@ Strata A/B tables.  Prior Krater server/v9 published results remain in
 - No Krater logits/KL table in this pass (greedy-token and tensor-value gates only).
   The first 8 greedy tokens match exactly for one deterministic prompt; broader prompt
   parity and numeric logit tolerance remain untested.
-- Only one fresh-process pair per config (`--pairs 1`) was measured on each workload,
-  not three alternating rounds; decode differences of a few percent (especially writes
-  and short runs) are within run-to-run/page-cache noise.  Treat the larger effects
-  (JSON v9 +24–29%, writes edit +20%, Hamburg +26%) as directional evidence and repeat
-  finalists with alternating rounds before claiming precise gains.  No warm/cold-prefix
-  matrix beyond Hamburg's warm second run was measured.
+- Three alternating fresh-process rounds were run for the profile-C english128
+  finalists (off, plain MTP d3, v9 auto5s; §5.1).  All other configs/workloads were a
+  single fresh-process pair (`--pairs 1`); decode differences of a few percent there
+  (especially writes and short runs) are within run-to-run/page-cache noise.  Treat the
+  larger effects (JSON v9 +24–29%, writes edit +20%, Hamburg +26%) as directional
+  evidence and repeat those finalists with alternating rounds before claiming precise
+  gains.  No warm/cold-prefix matrix beyond Hamburg's warm second run was measured.
+  Total: 12 result files, 42 completed fresh-process runs in
+  `results-opt/phase11_5_stock/`.
 - Uncensored was not run with the exact same v9 draft weights: its existing v10 GGUF
   is a separate reference and the stock v9 sidecar overlays the stock Basalt pack's
   own draft experts/router/indexer; this is an explicit draft-weight confound.  Its
