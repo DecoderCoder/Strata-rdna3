@@ -1366,6 +1366,23 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         }
     }
     reset_state();
+    if (opts.mtp_policy == "auto") {
+        const char* force = std::getenv("STRATA_NC_MTP_POLICY_FORCE");
+        if (force && *force) {
+            std::string ferr;
+            if (!impl_->mtp_controller.set_forced_schedule(force, ferr)) {
+                err = "STRATA_NC_MTP_POLICY_FORCE: " + ferr;
+                return false;
+            }
+            std::fprintf(stderr, "[nc-tp][mtp-policy] forced_schedule=%s\n", force);
+        }
+        std::fprintf(stderr,
+                     "[nc-tp][mtp-policy] mode=auto loaded=%d three_taps=%d max_depth=%d lookup_min_match=%d lookup_max_t=%d mtp_sample=%d "
+                     "note=loaded-zero keeps target maintenance; legacy flags unchanged when policy absent\n",
+                     (int)(impl_->mtp.loaded && !impl_->tp_mtp.empty()),
+                     (int)(!impl_->tp_mtp.empty() && impl_->tp_mtp[0].has_fuse),
+                     opts_.mtp_depth, opts_.lookup_min_match, opts_.lookup_max_t, (int)opts_.mtp_sample);
+    }
 
     const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1530,6 +1547,10 @@ bool NcEngine::tp_save_prefix_checkpoint() {
 
 int NcEngine::tp_reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
     if (!token_ids || prompt_len <= 1) { reset_state(); return 0; }
+    // Each request starts with fresh controller evidence/cooldowns; prefix
+    // reuse only touches KV/GDP/MTP state, not the policy statistics.
+    impl_->mtp_controller.reset();
+    impl_->mtp_output_budget = -1;
     const int max_match = prompt_len - 1;
     if (cur_pos_ > 0 && cur_pos_ <= max_match &&
         (int)active_tokens_.size() == cur_pos_ &&
@@ -1586,6 +1607,8 @@ int NcEngine::tp_reuse_prefix(const int* token_ids, int prompt_len, std::string&
     impl_->mtp_accept_ema = 0.70;
     impl_->mtp_eff_depth = opts_.mtp_depth;
     impl_->mtp_cooldown = 0;
+    impl_->mtp_controller.reset();
+    impl_->mtp_output_budget = -1;
     return best->pos;
 }
 
@@ -4451,6 +4474,32 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                 return verify_direct_req && m.tp_spill_count > 0 && m.tp_spill_stage <= 64 &&
                        (m.tp_phase_decode_resident || !impl_->tp_phase_requested);
             };
+            if (verify_direct_env && verify_lm_mode >= 2 && chunk >= 2 && chunk <= 6 && !t1_consistent) {
+                static std::atomic<int> direct_logged{0};
+                static std::atomic<int> fallback_logged{0};
+                if (verify_direct_req) {
+                    int expected = 0;
+                    if (direct_logged.compare_exchange_strong(expected, 1)) {
+                        std::fprintf(stderr, "[nc-tp][verify] dispatch=verify_direct T=%d profile=%s spill_ring=%d stage_cfg=%d phase=%d\n",
+                                     chunk, nc_direct_w2_deterministic() ? "deterministic" : "non_det_w2",
+                                     (int)spill_ring, spill_stage_cfg, (int)impl_->tp_phase_requested);
+                    }
+                } else {
+                    const char* why = !nc_direct_w2_deterministic() ? "det_w2_off" :
+                                      !spill_on ? "spill_off" :
+                                      !spill_ring ? "spill_ring_off" :
+                                      spill_stage_cfg > 64 ? "stage_gt64" :
+                                      K > 10 ? "K_gt10" :
+                                      (L != 768 || I != 4096) ? "geometry" :
+                                      (impl_->tp_phase_requested && !impl_->tp_phase_decode_active) ? "phase_not_decode" :
+                                      "conditions";
+                    int expected = 0;
+                    if (fallback_logged.compare_exchange_strong(expected, 1)) {
+                        std::fprintf(stderr, "[nc-tp][verify] dispatch=fallback reason=%s T=%d spill_ring=%d stage_cfg=%d\n",
+                                     why, chunk, (int)spill_ring, spill_stage_cfg);
+                    }
+                }
+            }
             const bool fused_ar_on = !t1_consistent && !det_validate && (chunk == 1) && use_fast_ar && direct_moe && impl_->tp_ar.producer_supported();
             static const bool wide_fuse_wr_on = [] {
                 const char* e = std::getenv("STRATA_NC_WIDE_FUSE_WR");
@@ -5509,20 +5558,159 @@ bool NcEngine::mtp_probe_sequence(const std::vector<int>& token_ids, int max_dep
 
 bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                                 std::vector<int>& out_tokens, std::string& err) {
+    using RoundClock = std::chrono::steady_clock;
+    auto elapsed_ms = [](RoundClock::time_point a, RoundClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t_round0 = RoundClock::now();
     out_tokens.clear();
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1)));
-    const bool three_taps = impl_->mtp.loaded && !impl_->tp_mtp.empty() && impl_->tp_mtp[0].has_fuse;
-    const bool have_lookup = !three_taps && (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
-                              nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
     depth = nc_max_verify_drafts(depth, opts_.max_chunk);
+    const bool auto_policy = (opts_.mtp_policy == "auto");
+    const bool three_taps = impl_->mtp.loaded && !impl_->tp_mtp.empty() && impl_->tp_mtp[0].has_fuse;
+    const bool lookup_cfg = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
+                             nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
+    const bool have_lookup = !auto_policy && !three_taps && lookup_cfg;
+    const int TP = impl_->tp_size;
+    const int H  = cfg_.dim;
+    const int l_V = impl_->tp_local_V;
+    const int saved_pos = cur_pos_;
+    const int saved_mtp_pos = impl_->mtp.pos;
+    static const bool round_timing = [] {
+        const char* e = std::getenv("STRATA_NC_MTP_ROUND_TIMING");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    static const bool policy_trace = [] {
+        const char* e = std::getenv("STRATA_NC_MTP_POLICY_TRACE");
+        return e && *e && std::atoi(e) != 0;
+    }();
+
     int req_depth = depth;
-    if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
+    if (!auto_policy && opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
         req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
         if (req_depth == 0) {
             if (++impl_->mtp_cooldown >= 16) { impl_->mtp_cooldown = 0; req_depth = 1; }
         }
     }
-    if ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
+
+    int32_t lbuf[5] = {};
+    int suffix_ln = 0;
+    int suffix_match = 0;
+    int suffix_source = 0;
+    bool used_lookup = false;
+    std::vector<int> draft_ids;
+    NcMtpPolicyDecision auto_dec{};
+    double auto_controller_ms = 0.0;
+    std::string auto_fallback_reason;
+
+    if (auto_policy) {
+        NcMtpPolicyCandidate cand;
+        if (impl_->mtp.loaded && lookup_cfg && depth > 0) {
+            impl_->sync_suffix_and_append(active_tokens_, last_token);
+            int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1, 5);
+            max_l = std::min(max_l, depth);
+            if (max_l > 0) {
+                suffix_ln = impl_->suffix_drafter->propose(max_l, lbuf);
+                suffix_match = impl_->suffix_drafter->last_match();
+                suffix_source = impl_->suffix_drafter->last_source();
+            }
+            if (suffix_ln >= 1 && suffix_match >= 3) {
+                cand.available = true;
+                cand.length = suffix_ln;
+                cand.match = suffix_match;
+                cand.source = suffix_source;
+            }
+        }
+        const auto ctl0 = RoundClock::now();
+        auto_dec = impl_->mtp_controller.choose(impl_->mtp_controller.rounds(), saved_pos, opts_.max_ctx,
+                                                impl_->mtp_output_budget, sp ? 1 : 0,
+                                                impl_->mtp.loaded ? depth : 0, cand);
+        auto_controller_ms = elapsed_ms(ctl0, RoundClock::now());
+        impl_->mtp_controller.add_controller_ms(auto_controller_ms);
+
+        if (auto_dec.action == NcMtpPolicyDecision::Action::Neural &&
+            (!impl_->mtp.loaded || auto_dec.planned_depth <= 0 || auto_dec.planned_depth > depth)) {
+            auto_fallback_reason = !impl_->mtp.loaded ? "neural_not_loaded" : "neural_depth_cap";
+        } else if (auto_dec.action == NcMtpPolicyDecision::Action::Suffix) {
+            if (!impl_->mtp.loaded || !cand.available || impl_->suffix_drafter == nullptr) {
+                auto_fallback_reason = "suffix_unavailable";
+            } else if (auto_dec.planned_depth <= 0 || auto_dec.planned_depth > suffix_ln || suffix_match < 3) {
+                auto_fallback_reason = "suffix_invalid_candidate";
+            } else if (saved_pos + 1 + auto_dec.planned_depth > opts_.max_ctx) {
+                auto_fallback_reason = "suffix_context_cap";
+            }
+        }
+        if (!auto_fallback_reason.empty()) {
+            auto_dec.action = NcMtpPolicyDecision::Action::Off;
+            auto_dec.source = 0;
+            auto_dec.planned_depth = 0;
+            auto_dec.probe = false;
+            auto_dec.fallback = true;
+            auto_dec.predicted_tokens = 1.0;
+            auto_dec.predicted_ms = 1.0 / std::max(1e-6, auto_dec.off_rate);
+            auto_dec.predicted_rate = auto_dec.off_rate;
+        }
+        if (auto_dec.fallback) {
+            std::fprintf(stderr, "[nc-tp][mtp-policy] fallback round=%u reason=%s requested_depth=%d\n",
+                         auto_dec.round,
+                         auto_fallback_reason.empty() ? "forced_schedule_unavailable" : auto_fallback_reason.c_str(),
+                         auto_dec.requested_depth);
+        }
+
+        if (auto_dec.action == NcMtpPolicyDecision::Action::Neural) {
+            req_depth = auto_dec.planned_depth;
+        } else if (auto_dec.action == NcMtpPolicyDecision::Action::Suffix) {
+            draft_ids.reserve((size_t)auto_dec.planned_depth);
+            for (int i = 0; i < auto_dec.planned_depth; ++i) draft_ids.push_back((int)lbuf[i]);
+            used_lookup = true;
+            req_depth = 0;
+        } else {
+            // Loaded-zero action: one ordinary target token, keeping the loaded drafter's
+            // hidden taps / KV catch-up current so a later switch back is valid.
+            int nxt = 0;
+            if (sp) {
+                std::vector<float> lg;
+                if (!tp_forward_input_impl(&last_token, nullptr, 1, true, &lg, nullptr, 0, err)) return false;
+                nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+            } else if (!tp_forward_input_impl(&last_token, nullptr, 1, false, nullptr, &nxt, 0, err)) {
+                return false;
+            }
+            for (int r = 0; r < TP; ++r) {
+                auto& g = impl_->gpus[(size_t)r];
+                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+            }
+            out_tokens.push_back(nxt);
+            const auto t_round1 = RoundClock::now();
+            NcMtpPolicyOutcome o;
+            o.actual_depth = 0;
+            o.accepted = 0;
+            o.committed = 1;
+            o.round_ms = elapsed_ms(t_round0, t_round1);
+            o.fallback = auto_dec.fallback;
+            o.fallback_reason = auto_fallback_reason.empty()
+                ? (auto_dec.fallback ? "forced_schedule_unavailable" : "") : auto_fallback_reason.c_str();
+            impl_->mtp_controller.observe(auto_dec, o);
+            if (policy_trace) {
+                const auto& ld = impl_->mtp_controller.last_decision();
+                std::fprintf(stderr,
+                    "[nc-tp][mtp-policy-trace] round=%u action=%s source=%d requested_depth=%d actual_depth=%d "
+                    "predicted_tokens=%.3f predicted_ms=%.3f predicted_tok_ms=%.4f baseline_off_tok_ms=%.4f "
+                    "accepted=%d committed=%d round_ms=%.3f cooldown=%d probe=%d fallback=%d fallback_reason=%s "
+                    "regime=%d mode=%d match=%d avail=%d controller_ms=%.4f\n",
+                    ld.round, NcMtpPolicy::action_name(ld.source), ld.source, ld.requested_depth, 0,
+                    ld.predicted_tokens, ld.predicted_ms, ld.predicted_rate,
+                    impl_->mtp_controller.off_ms_for(saved_pos, sp ? 1 : 0),
+                    0, 1, o.round_ms, ld.cooldown_after, (int)ld.probe, (int)ld.fallback,
+                    impl_->mtp_controller.fallback_reason()[0] ? impl_->mtp_controller.fallback_reason() : "none",
+                    ld.regime, ld.mode, 0, 0, auto_controller_ms);
+            }
+            return true;
+        }
+    }
+
+    // Legacy historical behavior (policy flag absent) is preserved exactly here.
+    if (!auto_policy && (!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
         int nxt = 0;
         if (sp) {
             std::vector<float> lg;
@@ -5535,22 +5723,12 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         return true;
     }
 
-    const int TP = impl_->tp_size;
-    const int H  = cfg_.dim;
-    const int l_V = impl_->tp_local_V;
-    const int saved_pos = cur_pos_;
-    const int saved_mtp_pos = impl_->mtp.pos;
-    // Diagnostic round timing; enabled only by env. With it on, boundaries are
-    // synchronized so draft / target-submit / verify-wait / rollback-refresh are
-    // separable. It is not used for headline unprofiled throughput.
-    static const bool round_timing = [] {
-        const char* e = std::getenv("STRATA_NC_MTP_ROUND_TIMING");
-        return e && *e && std::atoi(e) != 0;
-    }();
+    auto t_draft0 = RoundClock::now();
+    auto t_draft1 = t_draft0;
+    auto t_verify0 = t_draft0;
+    auto t_submit1 = t_draft0;
+
     // Oracle-drafter diagnostic: replay prerecorded target tokens as proposals.
-    // target_only skips draft computation and MTP cache refresh (O1); full runs
-    // the real draft chain/refresh then discards its proposals (O2). Mutating
-    // positions with probability 1-pct gives controlled acceptance (O3).
     struct OracleState {
         bool enabled = false;
         bool full = false;
@@ -5576,24 +5754,17 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         if (seed && *seed) o.rng.seed((uint64_t)std::strtoull(seed, nullptr, 10));
         return o;
     }();
-    using RoundClock = std::chrono::steady_clock;
-    const auto t_round0 = RoundClock::now();
-    const auto t_draft0 = t_round0;
-    auto t_draft1 = t_draft0;
-    auto t_verify0 = t_draft0;
-    auto t_submit1 = t_draft0;
 
-    std::vector<int> draft_ids;
-    bool used_lookup = false;
-    if (have_lookup) {
+    if (!auto_policy && have_lookup) {
         impl_->sync_suffix_and_append(active_tokens_, last_token);
         const int max_l = std::clamp(nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk), 1, 5);
-        int32_t lbuf[5] = {};
-        const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
+        suffix_ln = impl_->suffix_drafter->propose(max_l, lbuf);
+        suffix_match = impl_->suffix_drafter->last_match();
+        suffix_source = impl_->suffix_drafter->last_source();
         const int min_accept_len = (impl_->mtp.loaded && depth >= 2) ? 2 : 1;
-        if (ln >= min_accept_len && saved_pos + 1 + ln < opts_.max_ctx) {
-            draft_ids.reserve((size_t)ln);
-            for (int i = 0; i < ln; ++i) draft_ids.push_back((int)lbuf[i]);
+        if (suffix_ln >= min_accept_len && saved_pos + 1 + suffix_ln < opts_.max_ctx) {
+            draft_ids.reserve((size_t)suffix_ln);
+            for (int i = 0; i < suffix_ln; ++i) draft_ids.push_back((int)lbuf[i]);
             used_lookup = true;
         }
     }
@@ -5640,7 +5811,7 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
     const bool oracle_active = oracle_state.enabled && !used_lookup && (size_t)(cur_pos_ + 1) < oracle_state.toks.size();
     const bool oracle_skip_mtp_state = oracle_active && !oracle_state.full;
 
-    // Save d_saved_last_h into d_mtp_x on all ranks before lookup verify overwrites it
+    // Save d_saved_last_h into d_mtp_x on all ranks before lookup verify overwrites it.
     if (used_lookup && impl_->mtp.loaded) {
         cudaError_t r_errs[4] = {};
         impl_->tp_pool.run([&](int r) {
@@ -5739,7 +5910,7 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         stats_.mtp_drafted += (uint64_t)draft_ids.size();
         stats_.mtp_accepted += (uint64_t)accepted;
         stats_.mtp_steps += 1;
-        if (opts_.mtp_adaptive && depth > 1 && !draft_ids.empty()) {
+        if (!auto_policy && opts_.mtp_adaptive && depth > 1 && !draft_ids.empty()) {
             const double step_acc = (double)accepted / (double)draft_ids.size();
             impl_->mtp_accept_ema = 0.80 * impl_->mtp_accept_ema + 0.20 * step_acc;
             if (impl_->mtp_accept_ema >= 0.65) impl_->mtp_eff_depth = depth;
@@ -5800,22 +5971,21 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         });
         cur_pos_ = saved_pos + accepted + 1;
         active_tokens_.resize((size_t)cur_pos_);
-        if (impl_->mtp.loaded && used_lookup) {
-            if (impl_->mtp.pos < opts_.max_ctx) {
-                if (!tp_run_mtp_batch(&last_token, 2 /*d_mtp_x*/, 1, false, nullptr, false, err)) return false;
-            }
-            if (accepted > 0 && impl_->mtp.pos < opts_.max_ctx) {
-                const int catchup = std::min(accepted, opts_.max_ctx - impl_->mtp.pos);
-                if (!tp_run_mtp_batch(draft_ids.data(), 1 /*d_final_h*/, catchup, false, nullptr, false, err)) return false;
-            }
-        }
-    } else if (impl_->mtp.loaded && !three_taps && used_lookup) {
+    }
+
+    // Suffix proposals skip neural drafting, so their committed MTP cache slots are
+    // reconstructed from verified target rows: anchor first (saved previous target
+    // hidden lives in d_mtp_x), then accepted draft tokens. EAGLE-3 three-tap uses
+    // d_fused_h rows for both the anchor and accepted draft refresh; plain MTP uses
+    // d_final_h rows for accepted drafts. Rejected proposals are never committed.
+    if (impl_->mtp.loaded && used_lookup) {
         if (impl_->mtp.pos < opts_.max_ctx) {
             if (!tp_run_mtp_batch(&last_token, 2 /*d_mtp_x*/, 1, false, nullptr, false, err)) return false;
         }
         if (accepted > 0 && impl_->mtp.pos < opts_.max_ctx) {
             const int catchup = std::min(accepted, opts_.max_ctx - impl_->mtp.pos);
-            if (!tp_run_mtp_batch(draft_ids.data(), 1 /*d_final_h*/, catchup, false, nullptr, false, err)) return false;
+            if (!tp_run_mtp_batch(draft_ids.data(), three_taps ? 3 /*d_fused_h*/ : 1 /*d_final_h*/,
+                                  catchup, false, nullptr, false, err)) return false;
         }
     }
 
@@ -5835,7 +6005,7 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
     }
 
     const auto t_rollback_submit = RoundClock::now();
-    if (round_timing) {
+    if (round_timing || auto_policy) {
         for (int r = 0; r < TP; ++r) {
             auto& g = impl_->gpus[(size_t)r];
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
@@ -5843,15 +6013,42 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         }
     }
     const auto t_round1 = RoundClock::now();
-    auto ms = [](RoundClock::time_point a, RoundClock::time_point b) {
-        return std::chrono::duration<double, std::milli>(b - a).count();
-    };
+    const double round_ms = elapsed_ms(t_round0, t_round1);
+    if (auto_policy) {
+        NcMtpPolicyOutcome o;
+        o.actual_depth = (int)draft_ids.size();
+        o.accepted = accepted;
+        o.committed = (int)out_tokens.size();
+        o.round_ms = round_ms;
+        o.match = used_lookup ? suffix_match : 0;
+        o.available_len = used_lookup ? suffix_ln : 0;
+        o.fallback = auto_dec.fallback;
+        o.fallback_reason = auto_fallback_reason.empty()
+            ? (auto_dec.fallback ? "forced_schedule_unavailable" : "") : auto_fallback_reason.c_str();
+        impl_->mtp_controller.observe(auto_dec, o);
+        if (policy_trace) {
+            const auto& ld = impl_->mtp_controller.last_decision();
+            const int ld_depth = (ld.action == NcMtpPolicyDecision::Action::Off) ? 0 : o.actual_depth;
+            std::fprintf(stderr,
+                "[nc-tp][mtp-policy-trace] round=%u action=%s source=%d requested_depth=%d actual_depth=%d "
+                "predicted_tokens=%.3f predicted_ms=%.3f predicted_tok_ms=%.4f baseline_off_tok_ms=%.4f "
+                "accepted=%d committed=%d round_ms=%.3f cooldown=%d probe=%d fallback=%d fallback_reason=%s "
+                "regime=%d mode=%d match=%d avail=%d controller_ms=%.4f\n",
+                ld.round, NcMtpPolicy::action_name(ld.source), ld.source, ld.requested_depth, ld_depth,
+                ld.predicted_tokens, ld.predicted_ms, ld.predicted_rate,
+                impl_->mtp_controller.off_ms_for(saved_pos, sp ? 1 : 0),
+                accepted, o.committed, round_ms, ld.cooldown_after, (int)ld.probe, (int)ld.fallback,
+                impl_->mtp_controller.fallback_reason()[0] ? impl_->mtp_controller.fallback_reason() : "none",
+                ld.regime, ld.mode, o.match, o.available_len, auto_controller_ms);
+        }
+    }
     if (round_timing) {
         std::fprintf(stderr,
                      "[nc-tp][mtp-time] vlen=%d accepted=%d lookup=%d depth=%d draft_ms=%.3f target_submit_ms=%.3f verify_wait_ms=%.3f rollback_refresh_ms=%.3f round_ms=%.3f\n",
                      Vlen, accepted, (int)used_lookup, (int)draft_ids.size(),
-                     ms(t_draft0, t_draft1), ms(t_verify0, t_submit1), ms(t_submit1, t_accept1),
-                     ms(t_accept1, t_round1), ms(t_round0, t_round1));
+                     elapsed_ms(t_draft0, t_draft1), elapsed_ms(t_verify0, t_submit1),
+                     elapsed_ms(t_submit1, t_accept1), elapsed_ms(t_accept1, t_round1),
+                     round_ms);
     }
     static const bool mtp_trace = [] {
         const char* e = std::getenv("STRATA_NC_MTP_TRACE");

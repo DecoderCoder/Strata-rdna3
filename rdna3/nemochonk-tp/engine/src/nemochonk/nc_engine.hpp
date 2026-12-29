@@ -42,7 +42,8 @@ struct NcEngineOpts {
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
     int cuda_graph = -1;                // --cuda-graph 0|1, -1 = read STRATA_NC_CUDA_GRAPH (default off): replay each GDP block's
                                         // decode / verify segment (T <= 6) as one CUDA graph instead of ~20 launches
-    bool mtp_adaptive = true;           // --mtp-adaptive 0|1: dynamically adapt draft depth to acceptance EMA
+    bool mtp_adaptive = true;           // --mtp-adaptive 0|1: legacy acceptance-EMA depth adaptation
+    std::string mtp_policy = "legacy";  // --mtp-policy auto|legacy: opt-in committed-tokens/ms controller (auto)
     bool mtp_sample = true;             // also draft for temperature > 0 (exact speculative sampling, step_mtp_sample)
     int lookup_min_match = 0;           // --lookup N: suffix-lookup min match (0 = off, 3 = recommended)
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
@@ -346,6 +347,12 @@ public:
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
+    // Optional decode controls for the opt-in --mtp-policy auto controller.
+    // remaining is the number of further tokens the caller may still emit/consume
+    // after the already-emitted anchor; <=0 means unknown/unbounded.
+    void set_decode_output_budget(int remaining_tokens);
+    void note_mtp_emitted(int emitted_tokens);
+    std::string mtp_policy_summary() const;
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }

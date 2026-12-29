@@ -8,6 +8,7 @@
 #include "nc_tp_allreduce.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
+#include "nc_mtp_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -1567,6 +1568,8 @@ struct NcEngine::Impl {
     double mtp_accept_ema = 0.70;
     int mtp_eff_depth = 3;
     int mtp_cooldown = 0;
+    NcMtpPolicy mtp_controller;
+    int mtp_output_budget = -1;
 
     void sync_suffix_and_append(const std::vector<int>& committed, int pending_token) {
         if (!suffix_drafter) return;
@@ -5185,6 +5188,8 @@ void NcEngine::reset_state() {
     impl_->mtp_accept_ema = 0.70;
     impl_->mtp_eff_depth = opts_.mtp_depth;
     impl_->mtp_cooldown = 0;
+    impl_->mtp_controller.reset();
+    impl_->mtp_output_budget = -1;
     if (impl_->tp_size > 1) {
         tp_reset_state();
         return;
@@ -5359,6 +5364,8 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     impl_->mtp_accept_ema = 0.70;
     impl_->mtp_eff_depth = opts_.mtp_depth;
     impl_->mtp_cooldown = 0;
+    impl_->mtp_controller.reset();
+    impl_->mtp_output_budget = -1;
     return best->pos;
 }
 
@@ -5820,6 +5827,19 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     return true;
 }
 
+void NcEngine::set_decode_output_budget(int remaining_tokens) {
+    if (impl_) impl_->mtp_output_budget = remaining_tokens;
+}
+
+void NcEngine::note_mtp_emitted(int emitted_tokens) {
+    if (impl_ && opts_.mtp_policy == "auto") impl_->mtp_controller.note_emitted(emitted_tokens);
+}
+
+std::string NcEngine::mtp_policy_summary() const {
+    if (!impl_ || opts_.mtp_policy != "auto") return {};
+    return impl_->mtp_controller.summary();
+}
+
 bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
     return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err);
 }
@@ -5835,6 +5855,13 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                              std::vector<int>& out_tokens, std::string& err) {
     if (impl_->tp_size > 1) {
         return tp_step_mtp_impl(last_token, depth, sp, rng, out_tokens, err);
+    }
+    if (opts_.mtp_policy == "auto") {
+        static bool auto_fallback_logged = false;
+        if (!auto_fallback_logged) {
+            auto_fallback_logged = true;
+            std::fprintf(stderr, "[nc][mtp-policy] fallback reason=tp_size_lt_2 path=legacy\n");
+        }
     }
     out_tokens.clear();
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions

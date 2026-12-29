@@ -214,12 +214,51 @@ static void test_filtered_speculative_exactness() {
     }
 }
 
+static void test_all_accepted_counts_0_to_5() {
+    // Deterministic point-mass proposals (neural argmax or suffix) for depths 1..5.
+    // Every accepted count 0..D is forced with exact target laws, and the
+    // replacement/bonus token is checked, including filtered distributions.
+    const int V = 7;
+    NcSamplingParams sp{};
+    sp.temp = 1.0f; sp.top_p = 0.95f; sp.min_p = 0.0f; sp.top_k = 0;
+    for (int D = 1; D <= 5; ++D) {
+        std::vector<int> drafts((size_t)D);
+        for (int i = 0; i < D; ++i) drafts[(size_t)i] = i;
+        for (int k = 0; k <= D; ++k) {
+            std::vector<std::array<float, 7>> lgv((size_t)(D + 1));
+            for (int r = 0; r <= D; ++r) {
+                for (int x = 0; x < V; ++x) lgv[(size_t)r][(size_t)x] = -30.0f;
+                // Draft r is accepted when r < k (strong peak on r), rejected at
+                // r == k with a strong peak on r + 2; after all accepted the last
+                // row's bonus is the deterministic peak at 6 (or draft 4? see below).
+                if (r < k) lgv[(size_t)r][(size_t)r] = 30.0f;
+                else if (r == k && k < D) lgv[(size_t)r][(size_t)((r + 2) % V)] = 30.0f;
+                else if (r == D) lgv[(size_t)r][6] = 30.0f;
+                else lgv[(size_t)r][(size_t)r] = 30.0f;
+            }
+            auto target_logits = [&](int row) -> const float* { return lgv[(size_t)row].data(); };
+            std::mt19937_64 rng((uint64_t)(D * 101 + k) * 0x9E3779B97F4A7C15ull);
+            std::vector<int> out;
+            int acc = nc_spec_verify_drafts(drafts, V, sp, target_logits, rng, out);
+            assert(acc == k);
+            assert((int)out.size() == k + 1);
+            for (int i = 0; i < k; ++i) assert(out[(size_t)i] == drafts[(size_t)i]);
+            if (k < D) {
+                assert(out[(size_t)k] == ((k + 2) % V));
+            } else {
+                assert(out[(size_t)D] == 6); // bonus token after full acceptance
+            }
+        }
+    }
+}
+
 int main() {
     test_distribution_filters();
     test_greedy_and_boundaries();
     test_single_draft_exactness();
     test_chain_joint_distribution();
     test_filtered_speculative_exactness();
+    test_all_accepted_counts_0_to_5();
     std::printf("nc_spec_sampling_test: PASS\n");
     return 0;
 }

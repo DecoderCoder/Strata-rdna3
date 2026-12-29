@@ -166,7 +166,8 @@ void print_usage() {
         "  --mtp-dir PATH         External Safetensors dir or GGUF file supplying MTP head\n"
         "  --mtp-gguf PATH        Alias for --mtp-dir when supplying an MTP GGUF file\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
-        "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
+        "  --mtp-adaptive 0|1     Legacy acceptance-EMA depth adaptation (default: 1; ignored when --mtp-policy is set)\n"
+        "  --mtp-policy P         Policy selector: legacy (default) | auto (opt-in committed-tokens/ms controller)\n"
         "  --cuda-graph 0|1       Decode / verify (T <= 6): replay each GDP block's segment as one CUDA graph instead of\n"
         "                         ~20 kernel launches (default 0, or STRATA_NC_CUDA_GRAPH=1); a segment that cannot be\n"
         "                         captured runs as before\n"
@@ -664,11 +665,17 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             int gen_cnt = 0;
             const char* finish = "length";
             bool decode_err = false;
+            bool pending_last_emit = false;
             auto tg0 = std::chrono::steady_clock::now();
             while (gen_cnt < max_new) {
                 if (is_stopped()) {
+                    pending_last_emit = false;
                     finish = "stopped";
                     break;
+                }
+                if (pending_last_emit) {
+                    pending_last_emit = false;
+                    if (next_id != TekkenTokenizer::ID_EOS) eng.note_mtp_emitted(1);
                 }
                 std::printf("T %d\n", next_id);
                 std::fflush(stdout);
@@ -686,6 +693,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     break;
                 }
                 if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+                    eng.set_decode_output_budget(std::max(1, max_new - gen_cnt));
                     std::vector<int> step_toks;
                     const bool step_ok = temp <= 0.0f
                         ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
@@ -696,7 +704,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         decode_err = true;
                         break;
                     }
+                    int emitted_round = 0;
                     if (is_stopped()) {
+                        eng.note_mtp_emitted(0);
                         finish = "stopped";
                         break;
                     }
@@ -711,6 +721,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             }
                             std::printf("T %d\n", tid);
                             std::fflush(stdout);
+                            if (tid != TekkenTokenizer::ID_EOS) emitted_round++;
                             gen_cnt++;
                             if (tid == TekkenTokenizer::ID_EOS) {
                                 finish = "stop";
@@ -724,8 +735,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             }
                         } else {
                             next_id = tid;
+                            pending_last_emit = true;
                         }
                     }
+                    eng.note_mtp_emitted(emitted_round);
                     if (stop_loop) break;
                 } else {
                     if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
@@ -859,6 +872,15 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--mtp-policy") {
+            std::string v = nx();
+            for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
+            if (v != "legacy" && v != "auto") {
+                std::fprintf(stderr, "Unknown --mtp-policy '%s' (expected legacy or auto)\n", v.c_str());
+                return 2;
+            }
+            opts.mtp_policy = v;
+        }
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mmproj") opts.mmproj_path = nx();
@@ -1400,6 +1422,7 @@ int main(int argc, char** argv) {
     std::vector<int> gen_ids;
     std::vector<double> step_ms, step_phase_ms;
     std::vector<char> step_had_phase;
+    std::vector<int> step_delivered;
     std::chrono::steady_clock::time_point t_first_delivery = t_ready;
     while (gen_cnt < gen_n) {
         gen_ids.push_back(next_id);
@@ -1412,6 +1435,10 @@ int main(int argc, char** argv) {
         if (gen_cnt >= gen_n) break;
 
         if ((opts.load_mtp || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+            const auto t_step0 = std::chrono::steady_clock::now();
+            const int phase_before = (int)eng.stats().tp_phase_transitions;
+            const double phase_ms_before = eng.stats().tp_phase_transition_ms;
+            eng.set_decode_output_budget(std::max(1, gen_n - gen_cnt));
             std::vector<int> step_toks;
             const bool step_ok = temp <= 0.0f
                 ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
@@ -1421,17 +1448,48 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "\nERROR in MTP decode: %s\n", err.c_str());
                 return 1;
             }
+            const auto t_step1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t_step1 - t_step0).count();
+            const int phase_in_step = (int)eng.stats().tp_phase_transitions - phase_before;
+            const double phase_ms_delta = eng.stats().tp_phase_transition_ms - phase_ms_before;
+            int emitted_round = 0;
             for (size_t si = 0; si + 1 < step_toks.size() && gen_cnt < gen_n; ++si) {
                 int tid = step_toks[si];
                 gen_ids.push_back(tid);
-                std::string sp = tok.decode_token(tid, false);
-                std::fwrite(sp.data(), 1, sp.size(), stdout);
+                std::string pc = tok.decode_token(tid, false);
+                std::fwrite(pc.data(), 1, pc.size(), stdout);
                 std::fflush(stdout);
+                if (tid != TekkenTokenizer::ID_EOS) emitted_round++;
                 gen_cnt++;
                 if (tid == TekkenTokenizer::ID_EOS) { next_id = tid; break; }
             }
-            if (next_id == TekkenTokenizer::ID_EOS || gen_cnt >= gen_n) break;
-            next_id = step_toks.back();
+            // Tokens produced by this round, excluding EOS/excess suppressed above.
+            // The final round token is printed on the next loop iteration; count it
+            // here for throughput/ITL accounting when it will actually be delivered.
+            int delivered_round = emitted_round;
+            bool round_ended_early = (next_id == TekkenTokenizer::ID_EOS || gen_cnt >= gen_n);
+            if (!round_ended_early) {
+                next_id = step_toks.back();
+                if (!step_toks.empty() && next_id != TekkenTokenizer::ID_EOS) {
+                    delivered_round++;
+                    emitted_round++;
+                }
+            }
+            if (delivered_round > 0) {
+                step_ms.push_back(ms);
+                step_had_phase.push_back(phase_in_step > 0 ? 1 : 0);
+                step_phase_ms.push_back(phase_ms_delta);
+                step_delivered.push_back(delivered_round);
+                if (timing_steps) {
+                    std::fprintf(stderr, "[nc][step] idx=%zu ms=%.3f tokens=%d phase=%d phase_ms=%.3f\n",
+                                 step_ms.size() - 1, ms, delivered_round, phase_in_step, phase_ms_delta);
+                }
+            }
+            if (round_ended_early) {
+                eng.note_mtp_emitted(emitted_round);
+                break;
+            }
+            eng.note_mtp_emitted(emitted_round);
         } else {
             const auto t_step0 = std::chrono::steady_clock::now();
             const int phase_before = (int)eng.stats().tp_phase_transitions;
@@ -1447,8 +1505,9 @@ int main(int argc, char** argv) {
             step_ms.push_back(ms);
             step_had_phase.push_back(phase_in_step > 0 ? 1 : 0);
             step_phase_ms.push_back(phase_ms_delta);
+            step_delivered.push_back(1);
             if (timing_steps) {
-                std::fprintf(stderr, "[nc][step] idx=%zu ms=%.3f phase=%d phase_ms=%.3f\n",
+                std::fprintf(stderr, "[nc][step] idx=%zu ms=%.3f tokens=1 phase=%d phase_ms=%.3f\n",
                              step_ms.size() - 1, ms, phase_in_step, phase_ms_delta);
             }
         }
@@ -1496,16 +1555,30 @@ int main(int argc, char** argv) {
     // gen_cnt-1 network forwards follow it.  A step that enters the prefill->
     // decode phase transition is reported separately and never included in
     // steady-state ITL/TPS.  Host timestamps add no GPU synchronization.
+    std::vector<double> steady_round_ms;
+    std::vector<int> steady_round_tokens;
     std::vector<double> steady_itl;
     double phase_in_decode_ms = 0.0;
     for (size_t i = 0; i < step_ms.size(); ++i) {
-        if (step_had_phase[i]) phase_in_decode_ms += step_phase_ms[i];
-        else steady_itl.push_back(step_ms[i]);
+        if (step_had_phase[i]) {
+            phase_in_decode_ms += step_phase_ms[i];
+        } else {
+            const int ntok = (i < step_delivered.size() && step_delivered[i] > 0) ? step_delivered[i] : 1;
+            steady_round_ms.push_back(step_ms[i]);
+            steady_round_tokens.push_back(ntok);
+            // Effective per-token ITL over a multi-token verification round: the
+            // round time is spread across all delivered tokens so the sum of ITLs
+            // and steady_tps stay consistent (no artificial zero-gap burst tokens).
+            const double per_tok = step_ms[i] / (double)ntok;
+            for (int k = 0; k < ntok; ++k) steady_itl.push_back(per_tok);
+        }
     }
     double steady_sum_ms = 0.0;
-    for (double v : steady_itl) steady_sum_ms += v;
+    for (double v : steady_round_ms) steady_sum_ms += v;
+    size_t steady_tokens = 0;
+    for (int v : steady_round_tokens) steady_tokens += (size_t)v;
     const double steady_tps = steady_sum_ms > 0.0
-        ? (double)steady_itl.size() * 1000.0 / steady_sum_ms : 0.0;
+        ? (double)steady_tokens * 1000.0 / steady_sum_ms : 0.0;
     const double first_step_ms = step_ms.empty() ? 0.0 : step_ms[0];
     const double first_step_excl_phase_ms = step_ms.empty() ? 0.0
         : std::max(0.0, step_ms[0] - step_phase_ms[0]);
@@ -1517,17 +1590,24 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
         "[nc][timing] internal_prefill_s=%.6f first_token_ready_ms=%.3f first_token_delivery_ms=%.3f "
         "phase_in_decode_ms=%.3f first_step_ms=%.3f first_step_excl_phase_ms=%.3f steady_steps=%zu "
+        "steady_rounds=%zu steady_tokens=%zu "
         "steady_s=%.6f steady_tps=%.2f itl_p50_ms=%.3f itl_p95_ms=%.3f itl_p99_ms=%.3f "
-        "itl_min_ms=%.3f itl_max_ms=%.3f gen_tokens=%d request_ms=%.3f load_observed_ms=%.3f "
+        "itl_min_ms=%.3f itl_max_ms=%.3f round_p50_ms=%.3f round_p95_ms=%.3f round_p99_ms=%.3f "
+        "gen_tokens=%d request_ms=%.3f load_observed_ms=%.3f "
         "tokenizer_load_ms=%.3f tokenization_ms=%.3f process_wall_ms=%.3f\n",
         pp_s, first_ready_ms, first_delivery_ms, phase_in_decode_ms, first_step_ms,
-        first_step_excl_phase_ms, steady_itl.size(), steady_sum_ms / 1000.0, steady_tps,
+        first_step_excl_phase_ms, steady_round_ms.size(), steady_round_ms.size(), steady_tokens,
+        steady_sum_ms / 1000.0, steady_tps,
         nc_percentile_ms(steady_itl, 0.50), nc_percentile_ms(steady_itl, 0.95),
         nc_percentile_ms(steady_itl, 0.99),
         steady_itl.empty() ? 0.0 : *std::min_element(steady_itl.begin(), steady_itl.end()),
         steady_itl.empty() ? 0.0 : *std::max_element(steady_itl.begin(), steady_itl.end()),
+        nc_percentile_ms(steady_round_ms, 0.50), nc_percentile_ms(steady_round_ms, 0.95),
+        nc_percentile_ms(steady_round_ms, 0.99),
         gen_cnt, total_request_ms, model_load_observed_ms, tokenizer_load_ms, tokenization_ms,
         process_wall_ms);
+    const std::string policy_summary = eng.mtp_policy_summary();
+    if (!policy_summary.empty()) std::fprintf(stderr, "[nc-tp][mtp-policy-summary] %s\n", policy_summary.c_str());
     nc_moe_zero_stats_dump();
     return 0;
 }
