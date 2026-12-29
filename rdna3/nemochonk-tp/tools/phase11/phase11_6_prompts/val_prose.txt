@@ -1,0 +1,1 @@
+Explain in plain, concrete terms why a small city library might choose to close one afternoon each week, and give three trade-offs a librarian should weigh before doing it. Write three short paragraphs, no lists.

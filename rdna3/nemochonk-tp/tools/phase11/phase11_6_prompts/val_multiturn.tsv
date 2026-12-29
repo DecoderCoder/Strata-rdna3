@@ -1,0 +1,4 @@
+system	You are a careful operations assistant. Keep answers concise and concrete.
+user	Our workshop has two identically sized shelves. Shelf A holds 18 identical boxes and Shelf B holds 12.
+assistant	Understood: 18 boxes on A and 12 on B, with equal shelf capacity.
+user	We move 3 boxes from A to B. How many boxes are on each shelf now, and why is the total unchanged?

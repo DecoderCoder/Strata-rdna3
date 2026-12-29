@@ -1,0 +1,1 @@
+Return only a JSON object describing a repair ticket with keys id (string), priority ("low", "normal", or "urgent"), tags (array of 3 short strings), and estimate_hours (number). Use id "T-2048", urgent priority, and describe a leaking kitchen tap. No markdown fences.

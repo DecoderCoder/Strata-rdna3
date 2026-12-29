@@ -1,0 +1,1 @@
+Write a Python function merge_intervals(intervals) that takes a list of [start, end] integer pairs and returns a list of merged, inclusive non-overlapping intervals sorted by start. Handle empty input and unsorted input. Return only the code in one fenced block.

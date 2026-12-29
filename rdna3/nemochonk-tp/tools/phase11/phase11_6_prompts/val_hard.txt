@@ -1,0 +1,1 @@
+A sealed jar starts with 7 green and 5 blue counters. Each turn you draw one counter without looking, replace it with the opposite color, and write down its color before returning it. After 9 turns, is the number of green counters more likely to be even or odd? Explain your reasoning briefly and state the exact answer.
