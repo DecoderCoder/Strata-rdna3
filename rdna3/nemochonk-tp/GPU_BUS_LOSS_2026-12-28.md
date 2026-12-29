@@ -120,7 +120,7 @@ enforcement were off at preparation time.
 | --- | --- |
 | vfct.patch | `db5ad8fb3e7ad6b18ac224026471f6b6b2731cd55fb2d7d2b0fa9adca07c59a5` |
 | amdgpu.ko.zst | `a5a31315d9c073c1e9df59658037080a856bb6bb4cd84c27969b0e09d3ec43df` |
-| trial.sh | `ab81b484b862a1e7b4c636f6be3b2296344142c2f80751a14bad4a28ea01253f` |
+| trial.sh | `8112e7194348f7c4ac44357e4c3c2f4e33a4d213b2aa1d1325d9c9982006c3e1` |
 
 A temporary unprivileged build passed all eight matcher cases. Version,
 vermagic, dependencies, all 1,197 imported symbol versions and exports
@@ -198,3 +198,26 @@ check seating and power feeds. Compare one board at a time in the same slot
 and track subsystem IDs. If the problem follows the slot, test a lower link
 generation independently. A short run is insufficient given this delay.
 Keep the VFCT change a separate experiment.
+
+## Dec 29 trial installation, 16:24 UTC
+
+After the power cycle, both cards returned at 16 GT/s x16. The boot at
+16:14 UTC still showed the VFCT mismatch. At 16:22 the trial installer
+completed on kernel 7.0.0-48-generic. A fresh extraction of its initramfs
+contained exactly one amdgpu module, byte-identical to the installed
+candidate. The original module and initramfs backup passed their checksum
+checks. Kernel 7.0.0-44-generic retained the original AMDGPU version.
+
+The installer used at 16:22 had SHA-256
+`ab81b484b862a1e7b4c636f6be3b2296344142c2f80751a14bad4a28ea01253f`.
+Its restrictive umask made the host depmod indexes readable only by root.
+Rebuilding these indexes with umask 022 restored unprivileged lookups.
+The bundle hash table and Windows launcher now refer to the corrected
+script, which sets that mask locally for depmod on both install and rollback.
+The backup directory remains private.
+
+The journal recorded `VFCT-STAGED-OK` and `VFCT-BACKUP-INDEX-OK`.
+At the last check, the running source version was still the original
+`E2D5B1AADC9CCDF8C90B651`. On the next boot verify the candidate
+`F7075501F3E1157C040AC50`, both boards' VBIOS images, and ROCm operation.
+Long-run stability remains untested.
