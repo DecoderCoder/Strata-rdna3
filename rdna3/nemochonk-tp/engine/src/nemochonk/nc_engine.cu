@@ -527,6 +527,9 @@ struct GpuCtx {
     void* quant_tmp = nullptr;
     size_t quant_tmp_bytes = 0;
     std::vector<void*> allocs;
+    std::unordered_map<void*, size_t> alloc_bytes;
+    size_t phase_freed_bytes = 0;
+    size_t phase_new_bytes = 0;
 
     // Reusable scratch for FP8/K-quant prefill dequant (sm_80+) OR Turing sm_75 FP16 TC prefill fallback
     uint8_t*       d_act_q8_aux = nullptr;  // activation scratch for aux-stream router GEMVs
@@ -802,13 +805,16 @@ struct GpuCtx {
     template <typename T>
     T* dev_alloc(size_t count, std::string& err) {
         void* p = nullptr;
-        cudaError_t e = cudaMalloc(&p, count * sizeof(T));
+        const size_t bytes = count * sizeof(T);
+        cudaError_t e = cudaMalloc(&p, bytes);
         if (e != cudaSuccess) {
-            err = std::string("cudaMalloc(") + std::to_string(count * sizeof(T) / (1024 * 1024)) +
+            err = std::string("cudaMalloc(") + std::to_string(bytes / (1024 * 1024)) +
                   " MiB) failed on GPU " + std::to_string(dev_id) + ": " + cudaGetErrorString(e);
             return nullptr;
         }
         allocs.push_back(p);
+        alloc_bytes[p] = bytes;
+        phase_new_bytes += bytes;
         return static_cast<T*>(p);
     }
 
@@ -820,6 +826,11 @@ struct GpuCtx {
         if (!ptr) return true;
         auto it = std::find(allocs.begin(), allocs.end(), static_cast<void*>(ptr));
         if (it != allocs.end()) allocs.erase(it);
+        auto bit = alloc_bytes.find(static_cast<void*>(ptr));
+        if (bit != alloc_bytes.end()) {
+            phase_freed_bytes += bit->second;
+            alloc_bytes.erase(bit);
+        }
         cudaError_t fe = cudaFree(static_cast<void*>(ptr));
         ptr = nullptr;
         if (fe != cudaSuccess) {
@@ -879,6 +890,7 @@ struct GpuCtx {
         cold_stage_slots = 0;
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
+        alloc_bytes.clear();
         elastic_exp_vmm.release();
         elastic_moes.clear();
         elastic_moe_off.clear();

@@ -272,7 +272,14 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
             for (int i = 0; i < cfg_.dsa_topk; ++i) iota[(size_t)i] = i;
             NC_CUDA_CHECK(cudaMemcpy(g.d_idx_iota, iota.data(), (size_t)cfg_.dsa_topk * sizeof(int32_t), cudaMemcpyHostToDevice));
         }
-        const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 256u);
+        // Split-attention scratch is used only by small-T decode/verify shapes
+        // (T*n_splits <= 256).  Dense prefill uses the WMMA/direct path without
+        // partials; host-backed paged prefill reuses this buffer as an FP32
+        // online-softmax accumulator over all T rows and keeps the Tmax size.
+        const bool compact_split = cfg_.head_dim == 256 &&
+            (l_dsa_h == 4 || l_dsa_h == 8 || (l_dsa_h >= 16 && (l_dsa_h % 16) == 0)) &&
+            !nc_kv_host_enabled();
+        const size_t max_split_slots = compact_split ? 256u : std::max<size_t>((size_t)Tmax, 256u);
         if (!(g.d_attn_split_o  = g.dev_alloc<float>(max_split_slots * l_dsa_h * cfg_.head_dim, err))) return false;
         if (!(g.d_attn_split_ml = g.dev_alloc<float>(max_split_slots * l_dsa_h * 2, err))) return false;
 
@@ -3430,6 +3437,8 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
         NC_CUDA_CHECK(cudaDeviceSynchronize());
         size_t pf0 = 0, pt0 = 0;
         cudaMemGetInfo(&pf0, &pt0);
+        g.phase_freed_bytes = 0;
+        g.phase_new_bytes = 0;
         // Two-pass resize: free every old scratch block first, then allocate all
         // replacement blocks. Interleaving free/alloc retained fragmented blocks
         // in the HIP allocator and made rank1 reclaim only 0.65 GiB.
@@ -3478,7 +3487,10 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
         if (!rp(g.d_idx_k, (size_t)target_T * idx_k_d)) return false;
         if (!rp(g.d_idx_kn, (size_t)target_T * idx_k_d)) return false;
         if (!rp(g.d_idx_w, (size_t)target_T * idx_w_d)) return false;
-        const size_t max_split_slots = std::max<size_t>((size_t)target_T, 256u);
+        const bool compact_split = cfg_.head_dim == 256 &&
+            (l_dsa_h == 4 || l_dsa_h == 8 || (l_dsa_h >= 16 && (l_dsa_h % 16) == 0)) &&
+            !nc_kv_host_enabled();
+        const size_t max_split_slots = compact_split ? 256u : std::max<size_t>((size_t)target_T, 256u);
         if (!rp(g.d_attn_split_o, max_split_slots * l_dsa_h * cfg_.head_dim)) return false;
         if (!rp(g.d_attn_split_ml, max_split_slots * l_dsa_h * 2)) return false;
         // FFN / MoE per-token buffers
@@ -3569,10 +3581,11 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
         }
         size_t pf1 = 0, pt1 = 0;
         cudaMemGetInfo(&pf1, &pt1);
-        std::fprintf(stderr, "[nc-tp][phase] resize rank=%d dev=%d target_T=%d free %.3f -> free_all %.3f -> new %.3f GiB (reclaimed %.3f, new %.3f)\n",
+        std::fprintf(stderr, "[nc-tp][phase] resize rank=%d dev=%d target_T=%d free %.3f -> free_all %.3f -> new %.3f GiB (reclaimed %.3f, new %.3f, net_expected %.3f)\n",
                      r, g.dev_id, target_T, pf0 / 1073741824.0, pf_mid / 1073741824.0, pf1 / 1073741824.0,
                      ((double)pf_mid - (double)pf0) / 1073741824.0,
-                     ((double)pf_mid - (double)pf1) / 1073741824.0);
+                     ((double)pf_mid - (double)pf1) / 1073741824.0,
+                     (double)((int64_t)g.phase_freed_bytes - (int64_t)g.phase_new_bytes) / 1073741824.0);
     }
     return true;
 }
@@ -3584,9 +3597,13 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
     const int TP = impl_->tp_size;
     size_t free_before = 0, total_vram = 0, free_after = 0;
-    {
-        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[0].dev_id));
-        cudaMemGetInfo(&free_before, &total_vram);
+    std::vector<size_t> free_before_rank((size_t)TP, 0);
+    for (int r = 0; r < TP; ++r) {
+        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
+        size_t fb = 0, tt = 0;
+        cudaMemGetInfo(&fb, &tt);
+        free_before_rank[(size_t)r] = fb;
+        if (r == 0) { free_before = fb; total_vram = tt; }
     }
     const size_t eb = [&]() -> size_t {
         for (int r = 0; r < TP; ++r)
@@ -3597,24 +3614,60 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
     const char* fast_env = std::getenv("STRATA_NC_TP_FAST_RELOAD");
     const bool fast_reload = fast_env && std::atoi(fast_env) != 0;
     if (!tp_phase_resize_scratch(1, err)) return false;
+    std::vector<size_t> expected_growth((size_t)TP, 0);
+    for (int r = 0; r < TP; ++r) {
+        const auto& g = impl_->gpus[(size_t)r];
+        expected_growth[(size_t)r] = g.phase_freed_bytes > g.phase_new_bytes
+            ? g.phase_freed_bytes - g.phase_new_bytes : 0;
+    }
     const auto t_shrink = std::chrono::steady_clock::now();
     for (int r = 0; r < TP; ++r) {
         NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
         NC_CUDA_CHECK(cudaDeviceSynchronize());
     }
     // ROCm can still report pre-shrink free memory on the second rank after
-    // device sync. Keep the same settle time for both reload paths so the
-    // extension budget is computed from the same amount of available VRAM.
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // device sync.  Phase 9 used a fixed 100 ms settle sleep, which dominated
+    // the short transition.  Phase 10 polls each rank only until its reported
+    // free memory reflects the reclaimed scratch (bounded by the old 100 ms
+    // ceiling), so the extension budget is still computed from fresh numbers.
+    const auto t_wait0 = std::chrono::steady_clock::now();
+    const auto wait_deadline = t_wait0 + std::chrono::milliseconds(100);
+    double fresh_wait_ms = 0.0;
     size_t free_min = static_cast<size_t>(-1);
+    for (;;) {
+        free_min = static_cast<size_t>(-1);
+        bool fresh = true;
+        for (int r = 0; r < TP; ++r) {
+            size_t fr = 0, tt = 0;
+            NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
+            NC_CUDA_CHECK(cudaMemGetInfo(&fr, &tt));
+            const size_t before = free_before_rank[(size_t)r];
+            // cudaMemGetInfo can expose only part of a large scratch release for
+            // several milliseconds after cudaFree.  Wait for the tracked net
+            // scratch bytes (within 16 MiB allocator rounding) rather than any
+            // tiny increase, so the extension sees the same free VRAM as the
+            // old fixed-100 ms settle path.
+            const size_t target = before + expected_growth[(size_t)r];
+            const bool can_grow = expected_growth[(size_t)r] > (16ull << 20);
+            const size_t tolerance = 16ull << 20;
+            if (can_grow && (fr + tolerance < target)) fresh = false;
+            if (r == 0) { free_after = fr; total_vram = tt; }
+            if (fr < free_min) free_min = fr;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (fresh || now >= wait_deadline) {
+            fresh_wait_ms = std::chrono::duration<double, std::milli>(now - t_wait0).count();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     for (int r = 0; r < TP; ++r) {
         size_t fr = 0, tt = 0;
         NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
         NC_CUDA_CHECK(cudaMemGetInfo(&fr, &tt));
-        std::fprintf(stderr, "[nc-tp][phase] post-shrink rank=%d dev=%d free=%.3f GiB total=%.3f GiB\n",
-                     r, impl_->gpus[(size_t)r].dev_id, fr / 1073741824.0, tt / 1073741824.0);
-        if (r == 0) { free_after = fr; total_vram = tt; }
-        if (fr < free_min) free_min = fr;
+        std::fprintf(stderr, "[nc-tp][phase] post-shrink rank=%d dev=%d free=%.3f GiB total=%.3f GiB wait_ms=%.3f expected_growth_MiB=%.1f\n",
+                     r, impl_->gpus[(size_t)r].dev_id, fr / 1073741824.0, tt / 1073741824.0, fresh_wait_ms,
+                     (double)expected_growth[(size_t)r] / 1048576.0);
     }
     int enabled_layers = 0, max_ext_slots = 0;
     for (const auto& bw : impl_->tp_blocks[0]) {
@@ -3941,6 +3994,8 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
     const double shrink_ms = std::chrono::duration<double, std::milli>(t_shrink - t0).count();
     impl_->tp_phase_reload_ms += reload_ms;
     impl_->tp_phase_shrink_ms += shrink_ms;
+    stats_.tp_phase_transitions++;
+    stats_.tp_phase_transition_ms += reload_ms;
     int resident_cold = 0, missing_cold = 0;
     for (const auto& bw : impl_->tp_blocks[0]) if (bw.moe.tp_phase_enabled) {
         resident_cold = bw.moe.tp_phase_resident_cold;

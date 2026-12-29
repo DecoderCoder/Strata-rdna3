@@ -3899,20 +3899,22 @@ __global__ void k_dsa_idx8_threshold(const float* __restrict__ scores,
     }
 }
 
-// Phase 9 exact H=4/D=128 scorer: 128 keys per CTA (16 groups x 8 keys),
-// shared Q loaded once, then each thread converts its 8 Q dims per head to
-// FP32 registers once and reuses them over all 8 keys.  The key dot products
-// keep the identical 16-lane x 8-dim accumulation order, shfl tree and
-// weighted fmaf sequence as the reference, so scores are bitwise unchanged.
+// Phase 9/10 exact H=4/D=128 scorer.  KPG keys are processed per 16-lane
+// group, so one 256-thread CTA covers KPG*16 keys.  Shared Q is loaded once
+// and each thread converts its 8 Q dims per head to FP32 registers once.  The
+// key dot products keep the identical 16-lane x 8-dim accumulation order,
+// shfl tree and weighted fmaf sequence as the reference, so scores are
+// bitwise unchanged for every KPG shape (32..512 keys per CTA).  Phase 10
+// dispatches a smaller CTA for T=1 long-context decode to fill 96 CUs.
+template <int KPG>
 __global__ void __launch_bounds__(256, 4)
-k_dsa_indexer_scores_vec_h4(const __nv_bfloat16* __restrict__ q_idx,
-                            const __nv_bfloat16* __restrict__ w_idx,
-                            const __nv_bfloat16* __restrict__ idx_k_cache,
-                            float* __restrict__ scores,
-                            int pos_start, int score_stride, int idx_heads, float w_scale,
-                            const int32_t* __restrict__ d_pos) {
+k_dsa_indexer_scores_vec_h4_t(const __nv_bfloat16* __restrict__ q_idx,
+                              const __nv_bfloat16* __restrict__ w_idx,
+                              const __nv_bfloat16* __restrict__ idx_k_cache,
+                              float* __restrict__ scores,
+                              int pos_start, int score_stride, int idx_heads, float w_scale,
+                              const int32_t* __restrict__ d_pos) {
     constexpr int H = 4;
-    constexpr int KPG = 32;       // keys per 16-lane group
     constexpr int GROUPS = 16;    // 256 threads / 16 lanes
     const int t = blockIdx.y;
     const int p0 = d_pos ? *d_pos : pos_start;
@@ -5152,10 +5154,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     (void)use_tc;
 #endif
     {
-        static const bool idx_q2 = [] {
-            const char* e = std::getenv("STRATA_NC_IDX_Q2");
-            return e && *e && std::atoi(e) != 0;
-        }();
+        const char* idx_q2_env = std::getenv("STRATA_NC_IDX_Q2");
+        const bool idx_q2 = idx_q2_env && *idx_q2_env && std::atoi(idx_q2_env) != 0;
         if (nc_idx_score_ref_enabled()) {
             dim3 grid((max_kv + 7) / 8, T);
             k_dsa_indexer_scores_vec_ref<<<grid, 128, 0, stream>>>(
@@ -5165,9 +5165,40 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             k_dsa_indexer_scores_vec_h4_q2<<<grid, 256, 0, stream>>>(
                 q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, T, w_scale, d_pos);
         } else if (idx_heads == 4 && idx_dim == 128) {
-            dim3 grid((max_kv + 511) / 512, T);
-            k_dsa_indexer_scores_vec_h4<<<grid, 256, 0, stream>>>(
-                q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, d_pos);
+            // Independent dispatch: long single-token decode needs many CTAs
+            // across 96 CUs, while batched prefill amortises Q load over 512
+            // keys/CTA.  Every shape executes the same per-key arithmetic.
+            const char* kpg_env = std::getenv("STRATA_NC_IDX_KPG");
+            const int v = (kpg_env && *kpg_env) ? std::atoi(kpg_env) : 0;
+            const int env_kpg = (v == 2 || v == 4 || v == 8 || v == 16 || v == 32) ? v : 0;
+            int kpg = 32;
+            if (env_kpg > 0) kpg = env_kpg;
+            else if (T == 1) kpg = 4;                    // sparse decode: 64 keys/CTA
+            else if (T <= 4 && max_kv > 16384) kpg = 8; // speculative verify: 128 keys/CTA
+            const int keys = kpg * 16;
+            dim3 grid((max_kv + keys - 1) / keys, T);
+            switch (kpg) {
+                case 2:
+                    k_dsa_indexer_scores_vec_h4_t<2><<<grid, 256, 0, stream>>>(
+                        q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, d_pos);
+                    break;
+                case 4:
+                    k_dsa_indexer_scores_vec_h4_t<4><<<grid, 256, 0, stream>>>(
+                        q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, d_pos);
+                    break;
+                case 8:
+                    k_dsa_indexer_scores_vec_h4_t<8><<<grid, 256, 0, stream>>>(
+                        q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, d_pos);
+                    break;
+                case 16:
+                    k_dsa_indexer_scores_vec_h4_t<16><<<grid, 256, 0, stream>>>(
+                        q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, d_pos);
+                    break;
+                default:
+                    k_dsa_indexer_scores_vec_h4_t<32><<<grid, 256, 0, stream>>>(
+                        q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, d_pos);
+                    break;
+            }
         } else {
             dim3 grid((max_kv + 63) / 64, T);
             k_dsa_indexer_scores_vec<<<grid, 256, 0, stream>>>(
@@ -6351,7 +6382,23 @@ __device__ __forceinline__ nc_aw_u32x4 nc_aw_ld16(const void* p) {
 }
 #endif
 
-template <int PAIRS, bool HILO = true>
+// Phase 10: dequantize eight Q8_0 values (one 8-byte slice) into eight BF16
+// values for the native gfx1100 WMMA attention path.  Q8_0 blocks are 32
+// values with an FP16 scale; the slice is 8-byte aligned relative to an
+// unaligned 34-byte block so use memcpy to avoid assuming pointer alignment.
+__device__ __forceinline__ uint4 nc_q8x8_to_bf16_u4(const uint8_t* p, float d) {
+    uint32_t w0 = 0, w1 = 0;
+    memcpy(&w0, p, 4);
+    memcpy(&w1, p + 4, 4);
+    auto pair = [&](uint32_t w, int sh) -> uint32_t {
+        const float a = d * static_cast<float>(static_cast<int8_t>((w >> sh) & 0xFFu));
+        const float b = d * static_cast<float>(static_cast<int8_t>((w >> (sh + 8)) & 0xFFu));
+        return nc_f32x2_to_bf162_bits(a, b);
+    };
+    return make_uint4(pair(w0, 0), pair(w0, 16), pair(w1, 0), pair(w1, 16));
+}
+
+template <int PAIRS, bool HILO = true, bool Q8 = false>
 __global__ void __launch_bounds__(PAIRS * 64)
 k_mqa_attn_wmma_bf16(const __nv_bfloat16* __restrict__ q,
                      const void* __restrict__ k_cache,
@@ -6431,18 +6478,52 @@ k_mqa_attn_wmma_bf16(const __nv_bfloat16* __restrict__ q,
         // A operand: each lane h (and its half duplicate) holds key h's 128 dims.
         nc_aw_u32x4 kc[16];
         const int mine = key[h];
-        const uint8_t* kr = reinterpret_cast<const uint8_t*>(k_cache) +
-                            (size_t)mine * 512u + (size_t)g * 256u;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) kc[j] = nc_aw_ld16(kr + j * 16);
+        if constexpr (!Q8) {
+            const uint8_t* kr = reinterpret_cast<const uint8_t*>(k_cache) +
+                                (size_t)mine * 512u + (size_t)g * 256u;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) kc[j] = nc_aw_ld16(kr + j * 16);
+        } else {
+            const uint8_t* kr = static_cast<const uint8_t*>(k_cache) +
+                                (size_t)mine * 272u + (size_t)g * 136u;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint8_t* bp = kr + b * 34;
+                const float d = __half2float(__ushort_as_half(
+                    *reinterpret_cast<const uint16_t*>(bp)));
+                const uint4 u0 = nc_q8x8_to_bf16_u4(bp + 2 + 0, d);
+                const uint4 u1 = nc_q8x8_to_bf16_u4(bp + 2 + 8, d);
+                const uint4 u2 = nc_q8x8_to_bf16_u4(bp + 2 + 16, d);
+                const uint4 u3 = nc_q8x8_to_bf16_u4(bp + 2 + 24, d);
+                memcpy(&kc[b * 4 + 0], &u0, sizeof(u0));
+                memcpy(&kc[b * 4 + 1], &u1, sizeof(u1));
+                memcpy(&kc[b * 4 + 2], &u2, sizeof(u2));
+                memcpy(&kc[b * 4 + 3], &u3, sizeof(u3));
+            }
+        }
 
         // V chunks for all 16 keys: lane h owns dims g*128 + 8h .. +7.
         nc_aw_u32x4 vc[16];
-        const size_t voff = (size_t)g * 256u + (size_t)h * 16u;
-        #pragma unroll
-        for (int i = 0; i < 16; ++i)
-            vc[i] = nc_aw_ld16(reinterpret_cast<const uint8_t*>(v_cache) +
-                               (size_t)key[i] * 512u + voff);
+        if constexpr (!Q8) {
+            const size_t voff = (size_t)g * 256u + (size_t)h * 16u;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i)
+                vc[i] = nc_aw_ld16(reinterpret_cast<const uint8_t*>(v_cache) +
+                                   (size_t)key[i] * 512u + voff);
+        } else {
+            const int vdim = g * 128 + h * 8;
+            const int vblk = vdim >> 5;
+            const int vsub = vdim & 31;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const uint8_t* bp = static_cast<const uint8_t*>(v_cache) +
+                                    (size_t)key[i] * 272u + (size_t)vblk * 34u;
+                const float d = __half2float(__ushort_as_half(
+                    *reinterpret_cast<const uint16_t*>(bp)));
+                const uint4 vv = nc_q8x8_to_bf16_u4(bp + 2 + vsub, d);
+                memcpy(&vc[i], &vv, sizeof(vv));
+            }
+        }
 
         nc_aw_f32x8 a = nc_aw_f32x8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         #pragma unroll
@@ -6617,6 +6698,11 @@ static bool nc_attn_hilo_enabled() {
     return !(e && *e) || std::atoi(e) != 0;
 }
 
+static bool nc_attn_wmma_q8_enabled() {
+    const char* e = std::getenv("STRATA_NC_ATTN_WMMA_Q8");
+    return e && *e && std::atoi(e) != 0;
+}
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
@@ -6635,16 +6721,30 @@ void nc_mqa_attention(const __nv_bfloat16* q,
     // Opt-in while parity/quality is measured; scalar k_mqa_attn_mqa_nh stays
     // the selectable reference.
     if (nc_attn_wmma_enabled() &&
-        kv_type == NcKvType::BF16 && head_dim == 256 && n_heads == 8 &&
+        (kv_type == NcKvType::BF16 ||
+         (kv_type == NcKvType::Q8_0 && nc_attn_wmma_q8_enabled())) &&
+        head_dim == 256 && n_heads == 8 &&
         T >= 16 && out_act_q8 == nullptr) {
-        if (nc_attn_hilo_enabled())
-            k_mqa_attn_wmma_bf16<2, true><<<T, 128, 0, stream>>>(
-                q, k_cache, v_cache, sparse_idx, topk, out,
-                pos_start, n_heads, T, d_pos);
-        else
-            k_mqa_attn_wmma_bf16<2, false><<<T, 128, 0, stream>>>(
-                q, k_cache, v_cache, sparse_idx, topk, out,
-                pos_start, n_heads, T, d_pos);
+        const bool hilo = nc_attn_hilo_enabled();
+        if (kv_type == NcKvType::BF16) {
+            if (hilo)
+                k_mqa_attn_wmma_bf16<2, true, false><<<T, 128, 0, stream>>>(
+                    q, k_cache, v_cache, sparse_idx, topk, out,
+                    pos_start, n_heads, T, d_pos);
+            else
+                k_mqa_attn_wmma_bf16<2, false, false><<<T, 128, 0, stream>>>(
+                    q, k_cache, v_cache, sparse_idx, topk, out,
+                    pos_start, n_heads, T, d_pos);
+        } else {
+            if (hilo)
+                k_mqa_attn_wmma_bf16<2, true, true><<<T, 128, 0, stream>>>(
+                    q, k_cache, v_cache, sparse_idx, topk, out,
+                    pos_start, n_heads, T, d_pos);
+            else
+                k_mqa_attn_wmma_bf16<2, false, true><<<T, 128, 0, stream>>>(
+                    q, k_cache, v_cache, sparse_idx, topk, out,
+                    pos_start, n_heads, T, d_pos);
+        }
         return;
     }
 #endif

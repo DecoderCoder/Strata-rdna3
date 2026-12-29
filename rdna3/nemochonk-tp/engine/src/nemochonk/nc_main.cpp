@@ -94,6 +94,27 @@ int sample_logits(const std::vector<float>& logits, float temp, float top_p, flo
     return nc_sample_logits(logits.data(), (int)logits.size(), NcSamplingParams{temp, top_p, min_p, top_k}, rng);
 }
 
+void nc_set_process_env(const char* name, const char* value) {
+    if (!name || !value) return;
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+double nc_percentile_ms(std::vector<double> vals, double p) {
+    if (vals.empty()) return 0.0;
+    std::sort(vals.begin(), vals.end());
+    if (p <= 0.0) return vals.front();
+    if (p >= 1.0) return vals.back();
+    const double pos = p * (double)(vals.size() - 1);
+    const size_t lo = (size_t)pos;
+    const size_t hi = std::min(vals.size() - 1, lo + 1);
+    const double frac = pos - (double)lo;
+    return vals[lo] * (1.0 - frac) + vals[hi] * frac;
+}
+
 void print_usage() {
     std::fprintf(stderr,
         "strata-nemochonk %s - Native Strata engine for Mistral 5 NemoChonk (Nano-95B & Flash-422B)\n\n"
@@ -128,6 +149,8 @@ void print_usage() {
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
+        "  --profile A|C          Phase 10 supported runtime profile: A=exact quality, C=performance\n"
+        "                         (sets attention/W2/activation env defaults; omit --profile for advanced overrides)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -734,7 +757,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    const auto cli_start = std::chrono::steady_clock::now();
     NcEngineOpts opts;
+    std::string runtime_profile;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, ids_file, image_path;
     std::string teacher_file, generate_file;
     int prefill_prefix = 0;
@@ -803,6 +828,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--profile") {
+            runtime_profile = nx();
+            for (char& ch : runtime_profile) ch = (char)std::toupper((unsigned char)ch);
+            if (runtime_profile != "A" && runtime_profile != "C") {
+                std::fprintf(stderr, "Unknown profile '%s' (expected A or C)\n", runtime_profile.c_str());
+                return 2;
+            }
+        }
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
@@ -838,6 +871,32 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (do_info) return run_info(opts.model_dir);
+
+    // Phase 10 supported runtime profiles.  Advanced STRATA_NC_* overrides
+    // remain available for experiments without --profile; --profile establishes
+    // the complete base flags (BF16 W1, BF16 KV baseline) for A or C.
+    if (!runtime_profile.empty()) {
+        nc_set_process_env("STRATA_NC_DENSE_Q8", "1");
+        nc_set_process_env("STRATA_NC_DENSE_Q4", "1");
+        nc_set_process_env("STRATA_NC_ATTN_HILO", "1");
+        nc_set_process_env("STRATA_NC_PREFILL_KERNEL", "bf16");
+        nc_set_process_env("STRATA_NC_Q4_WMMA_DECODE", "0");
+        nc_set_process_env("STRATA_NC_PROGRESS", "0");
+        if (runtime_profile == "A") {
+            nc_set_process_env("STRATA_NC_ATTN_WMMA", "0");
+            nc_set_process_env("STRATA_NC_W2_COL", "0");
+            nc_set_process_env("STRATA_NC_W2_COL_EXACT", "0");
+        } else {  // C
+            nc_set_process_env("STRATA_NC_ATTN_WMMA", "1");
+            nc_set_process_env("STRATA_NC_W2_COL", "1");
+            nc_set_process_env("STRATA_NC_W2_COL_EXACT", "0");
+        }
+        std::fprintf(stderr, "[nc][profile] name=%s attention=%s w2_layout=%s kv=%s\n",
+                     runtime_profile.c_str(), runtime_profile == "A" ? "scalar-bf16" : "wmma-bf16-hilo",
+                     runtime_profile == "A" ? "row-major" : "column-major",
+                     opts.kv_type == strata::nemochonk::NcKvType::BF16 ? "bf16" :
+                     (opts.kv_type == strata::nemochonk::NcKvType::Q8_0 ? "q8_0" : "q4_0"));
+    }
 
     if (opts.tp_size > 1 && num_gpus_flag < opts.tp_size && !explicit_gpu_ids) {
         num_gpus_flag = opts.tp_size;
@@ -887,6 +946,7 @@ int main(int argc, char** argv) {
     // Load tokenizer when needed
     TekkenTokenizer tok;
     std::string err;
+    double tokenizer_load_ms = 0.0;
     if (!do_serve && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
         auto tt0 = std::chrono::steady_clock::now();
         if (!tok.load_auto(opts.model_dir, err)) {
@@ -894,10 +954,23 @@ int main(int argc, char** argv) {
             return 1;
         }
         double ts = std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
+        tokenizer_load_ms = ts * 1000.0;
         std::fprintf(stderr, "[nc] Tekken v15 tokenizer loaded (%d vocab) in %.2fs\n", tok.vocab_size, ts);
+    }
+    // Developer/calibration helper: count plain-BPE tokens of a text file
+    // without loading model weights (tokenizer is already loaded).
+    if (const char* count_file = std::getenv("STRATA_NC_COUNT_TOKENS_FILE");
+        count_file && *count_file) {
+        std::ifstream cf(count_file);
+        if (!cf) { std::fprintf(stderr, "ERROR: cannot open token count file %s\n", count_file); return 2; }
+        std::string text((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+        auto enc = tok.encode_plain(text);
+        std::printf("TOKENS %zu\n", enc.size());
+        return 0;
     }
 
     NcEngine eng;
+    const auto t_load0 = std::chrono::steady_clock::now();
     bool eng_loaded = eng.load(opts, err);
     while (!eng_loaded &&
            (err.find("out of memory") != std::string::npos || err.find("cudaMalloc") != std::string::npos)) {
@@ -937,6 +1010,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
         return 1;
     }
+    const double model_load_observed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_load0).count();
 
     if (!teacher_file.empty()) {
         std::ifstream tf(teacher_file);
@@ -1172,7 +1247,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Build prompt token IDs
+    // Build prompt token IDs (timed separately from model prefill).
+    const auto t_tok0 = std::chrono::steady_clock::now();
     std::vector<int> prompt_ids;
     if (!ids_file.empty()) {
         std::ifstream f(ids_file);
@@ -1192,6 +1268,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR: provide --chat, --prompt, --ids, --bench, or --serve\n");
         return 2;
     }
+    const double tokenization_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_tok0).count();
 
     std::fprintf(stderr, "[nc] Prompt tokens (%zu):", prompt_ids.size());
     for (size_t i = 0; i < std::min<size_t>(24, prompt_ids.size()); ++i) std::fprintf(stderr, " %d", prompt_ids[i]);
@@ -1263,16 +1341,25 @@ int main(int argc, char** argv) {
     }
 
     if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+    const auto t_ready = std::chrono::steady_clock::now();
+    const bool timing_steps = [] {
+        const char* e = std::getenv("STRATA_NC_TIMING_STEPS");
+        return e && *e && std::atoi(e) != 0;
+    }();
 
     eng.reset_stats();
     auto t_tg0 = std::chrono::steady_clock::now();
     int gen_cnt = 0;
     std::vector<int> gen_ids;
+    std::vector<double> step_ms, step_phase_ms;
+    std::vector<char> step_had_phase;
+    std::chrono::steady_clock::time_point t_first_delivery = t_ready;
     while (gen_cnt < gen_n) {
         gen_ids.push_back(next_id);
         std::string piece = tok.decode_token(next_id, false);
         std::fwrite(piece.data(), 1, piece.size(), stdout);
         std::fflush(stdout);
+        if (gen_cnt == 0) t_first_delivery = std::chrono::steady_clock::now();
         gen_cnt++;
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
@@ -1299,9 +1386,23 @@ int main(int argc, char** argv) {
             if (next_id == TekkenTokenizer::ID_EOS || gen_cnt >= gen_n) break;
             next_id = step_toks.back();
         } else {
+            const auto t_step0 = std::chrono::steady_clock::now();
+            const int phase_before = (int)eng.stats().tp_phase_transitions;
+            const double phase_ms_before = eng.stats().tp_phase_transition_ms;
             if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 std::fprintf(stderr, "\nERROR in decode: %s\n", err.c_str());
                 return 1;
+            }
+            const auto t_step1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t_step1 - t_step0).count();
+            const int phase_in_step = (int)eng.stats().tp_phase_transitions - phase_before;
+            const double phase_ms_delta = eng.stats().tp_phase_transition_ms - phase_ms_before;
+            step_ms.push_back(ms);
+            step_had_phase.push_back(phase_in_step > 0 ? 1 : 0);
+            step_phase_ms.push_back(phase_ms_delta);
+            if (timing_steps) {
+                std::fprintf(stderr, "[nc][step] idx=%zu ms=%.3f phase=%d phase_ms=%.3f\n",
+                             step_ms.size() - 1, ms, phase_in_step, phase_ms_delta);
             }
         }
     }
@@ -1333,6 +1434,42 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
     }
+    // Independent Phase 10 timing: the first token is produced by prefill, so
+    // gen_cnt-1 network forwards follow it.  A step that enters the prefill->
+    // decode phase transition is reported separately and never included in
+    // steady-state ITL/TPS.  Host timestamps add no GPU synchronization.
+    std::vector<double> steady_itl;
+    double phase_in_decode_ms = 0.0;
+    for (size_t i = 0; i < step_ms.size(); ++i) {
+        if (step_had_phase[i]) phase_in_decode_ms += step_phase_ms[i];
+        else steady_itl.push_back(step_ms[i]);
+    }
+    double steady_sum_ms = 0.0;
+    for (double v : steady_itl) steady_sum_ms += v;
+    const double steady_tps = steady_sum_ms > 0.0
+        ? (double)steady_itl.size() * 1000.0 / steady_sum_ms : 0.0;
+    const double first_step_ms = step_ms.empty() ? 0.0 : step_ms[0];
+    const double first_step_excl_phase_ms = step_ms.empty() ? 0.0
+        : std::max(0.0, step_ms[0] - step_phase_ms[0]);
+    const auto t_end = std::chrono::steady_clock::now();
+    const double first_ready_ms = std::chrono::duration<double, std::milli>(t_ready - t_pp0).count();
+    const double first_delivery_ms = std::chrono::duration<double, std::milli>(t_first_delivery - t_pp0).count();
+    const double total_request_ms = std::chrono::duration<double, std::milli>(t_end - t_pp0).count();
+    const double process_wall_ms = std::chrono::duration<double, std::milli>(t_end - cli_start).count();
+    std::fprintf(stderr,
+        "[nc][timing] internal_prefill_s=%.6f first_token_ready_ms=%.3f first_token_delivery_ms=%.3f "
+        "phase_in_decode_ms=%.3f first_step_ms=%.3f first_step_excl_phase_ms=%.3f steady_steps=%zu "
+        "steady_s=%.6f steady_tps=%.2f itl_p50_ms=%.3f itl_p95_ms=%.3f itl_p99_ms=%.3f "
+        "itl_min_ms=%.3f itl_max_ms=%.3f gen_tokens=%d request_ms=%.3f load_observed_ms=%.3f "
+        "tokenizer_load_ms=%.3f tokenization_ms=%.3f process_wall_ms=%.3f\n",
+        pp_s, first_ready_ms, first_delivery_ms, phase_in_decode_ms, first_step_ms,
+        first_step_excl_phase_ms, steady_itl.size(), steady_sum_ms / 1000.0, steady_tps,
+        nc_percentile_ms(steady_itl, 0.50), nc_percentile_ms(steady_itl, 0.95),
+        nc_percentile_ms(steady_itl, 0.99),
+        steady_itl.empty() ? 0.0 : *std::min_element(steady_itl.begin(), steady_itl.end()),
+        steady_itl.empty() ? 0.0 : *std::max_element(steady_itl.begin(), steady_itl.end()),
+        gen_cnt, total_request_ms, model_load_observed_ms, tokenizer_load_ms, tokenization_ms,
+        process_wall_ms);
     nc_moe_zero_stats_dump();
     return 0;
 }

@@ -68,12 +68,16 @@ struct NcStats {
     uint64_t lookup_steps = 0;
     uint64_t elastic_borrows = 0;
     uint64_t elastic_returns = 0;
+    uint64_t tp_phase_transitions = 0;
+    double tp_phase_transition_ms = 0.0;
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
+        tp_phase_transitions = 0;
+        tp_phase_transition_ms = 0.0;
     }
 };
 
