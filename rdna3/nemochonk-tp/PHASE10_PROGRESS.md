@@ -229,7 +229,8 @@ are bitwise unchanged from frozen Phase9.
   longctx_teacher10, run_longctx_captures, run_phase10_numerics,
   run_phase10_final, collect_final_state.
 - Remaining after Phase10: only documented stretch limitations and Phase11
-  MTP/EAGLE-3 work. Commit and push next.
+  MTP/EAGLE-3 work. Commits `0509346a` (engine/tools) and `ce5d8c5b` (docs)
+  pushed to `fork/perf/nemochonk-phase`; local/server source synchronized.
 
 ## 8. Immediate next steps
 

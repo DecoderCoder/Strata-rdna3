@@ -19,7 +19,9 @@
   `70103cc003efddd835f1fff74fa84273d7bf98bd4b9c16dedd38be7f62d8f99e`.
 - Финальный бинарник Phase 10: `build-nemochonk-phase-compact/strata-nemochonk-pr`,
   SHA-256 `456c935ccdfbd662b5868f03a132ba711504e4ff4ddf9d50c0bb93a8e015f0cc`.
-  Коммиты фиксируются ниже после commit/push (см. `git log -3`).
+  Коммиты: `0509346a` (`perf(nemochonk-tp): cut phase transition and
+  instrument decode`) и `ce5d8c5b` (`docs(nemochonk-tp): record Phase 10
+  benchmarks and Phase 11 readiness`) поверх `65048b23`.
 - Сервер: 2x RX 7900 XTX, Threadripper 3970X, 125 GiB RAM, Ubuntu kernel
   7.0.0-48-generic, ROCm/HIP 10.2/7.17, gfx1100, TP2/EP2, Release.
 - Исходники и инструменты Phase10 синхронизированы между локальным
