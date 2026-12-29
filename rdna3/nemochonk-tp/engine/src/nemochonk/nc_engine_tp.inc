@@ -1376,6 +1376,10 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
     }
     reset_state();
     if (opts.mtp_policy == "auto") {
+        const char* direct = std::getenv("STRATA_NC_VERIFY_DIRECT");
+        const char* cost = std::getenv("STRATA_NC_VERIFY_COST");
+        impl_->mtp_controller.set_direct_verify_cost(
+            TP == 2 && direct && std::atoi(direct) != 0 && cost && std::atoi(cost) == 1);
         const char* force = std::getenv("STRATA_NC_MTP_POLICY_FORCE");
         if (force && *force) {
             std::string ferr;
@@ -4533,6 +4537,13 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                 }
             }
             const bool fused_ar_on = !t1_consistent && !det_validate && (chunk == 1) && use_fast_ar && direct_moe && impl_->tp_ar.producer_supported();
+            // Both producer epilogues can emit the same [T,K] signed bytes and
+            // trailing [T,K/128] scales as k_s8k_act_prep for direct verify.
+            // The producer and its Q4 consumer share g.stream and d_act_q8.
+            // Only T=1 uses the producer all-reduce.
+            const bool verify_prep = verify_direct_req;
+            const bool norm_prep = fused_ar_on ||
+                (verify_prep && R == 3 && H <= 6144 && (H & 127) == 0);
             static const bool wide_fuse_wr_on = [] {
                 const char* e = std::getenv("STRATA_NC_WIDE_FUSE_WR");
                 return !(e && *e) || std::atoi(e) != 0;
@@ -4648,13 +4659,26 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                             nc_wide_read_rmsnorm(g.d_streams, bw.moe.d_shortcut_read_logit,
                                                  bw.moe.shortcut_pre_norm, g.d_shortcut,
                                                  chunk, H, R, cfg_.norm_eps, g.stream, pb, nullptr);
-                            impl_->queue_moe_router_direct(g, bw.moe, cfg_, g.d_shortcut, chunk, nullptr);
-                            if (verify_direct_for(bw.moe)) {
+                            const bool direct = verify_direct_for(bw.moe);
+                            // Q4 gate/down use only the auxiliary activation image.
+                            // Record after the shortcut read so the mixer may update
+                            // streams without a second event or a shared scratch race.
+                            const bool aux = direct && bw.moe.gate.is_q4 && bw.moe.down_proj.is_q4;
+                            if (aux) {
+                                NC_CUDA_CHECK(cudaEventRecord(g.ev_router, g.stream));
+                                NC_CUDA_CHECK(cudaStreamWaitEvent(g.copy_stream, g.ev_router, 0));
+                            }
+                            impl_->queue_moe_router_direct(g, bw.moe, cfg_, g.d_shortcut, chunk,
+                                nullptr, aux ? g.copy_stream : nullptr,
+                                aux ? g.d_act_q8_aux : nullptr, direct);
+                            if (direct) {
                                 // Actual speculative verify window: route and run routed
                                 // experts on the aux stream with no router D2H copy.
                                 auto& m = bw.moe;
-                                NC_CUDA_CHECK(cudaEventRecord(g.ev_router, g.stream));
-                                NC_CUDA_CHECK(cudaStreamWaitEvent(g.copy_stream, g.ev_router, 0));
+                                if (!aux) {
+                                    NC_CUDA_CHECK(cudaEventRecord(g.ev_router, g.stream));
+                                    NC_CUDA_CHECK(cudaStreamWaitEvent(g.copy_stream, g.ev_router, 0));
+                                }
                                 const size_t eb_total = m.eb.total();
                                 const size_t off_s1 = m.eb.w1_packed;
                                 const size_t off_w2 = off_s1 + m.eb.w1_scale;
@@ -4662,6 +4686,10 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                                 const int d_e0 = impl_->tp_exp_start[(size_t)r];
                                 const int d_local_E = impl_->tp_exp_end[(size_t)r] - d_e0;
                                 const bool use_ring = !m.tp_phase_decode_resident;
+                                // The verify ring writes the same physical slots as prefill.
+                                // Invalidate the host tags even if no T=1 round follows.
+                                if (use_ring)
+                                    std::fill(m.tp_prefill_stage_expert.begin(), m.tp_prefill_stage_expert.end(), -1);
                                 nc_mxfp4_experts_gpu_verify_direct(
                                     g.d_latent_in, m.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                                     g.d_topk_ids, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
@@ -4691,7 +4719,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                         }
                     }
 
-                    const bool mix_act_prep = fused_ar_on &&
+                    const bool mix_act_prep = norm_prep &&
                         ((spec.mixer == MixerKind::GDP) ? bw.gdp.w_fused_in.is_q4 : bw.dsa.w_fused_in.is_q4);
                     nc_wide_read_rmsnorm(g.d_streams, bw.attn_conn.d_read_logit,
                                          bw.attn_norm, g.d_normed,
@@ -4769,7 +4797,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                     NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
                     if (fused_ar_on && spec.ffn == FfnKind::MOE && (bw.moe.tp_spill_count == 0 || spill_zc || spill_ring))
                         NC_CUDA_CHECK(cudaStreamWaitEvent(g.stream, g.ev_aux_read_done, 0));
-                    const bool wide_fuse_here = wide_fuse_wr_on && fused_ar_on && chunk == 1 &&
+                    const bool wide_fuse_here = wide_fuse_wr_on && (fused_ar_on || verify_prep) &&
                         R == 3 && (H & 3) == 0 && H <= 6144 &&
                         (spec.ffn == FfnKind::DENSE || spec.ffn == FfnKind::MOE);
                     if (!wide_fuse_here) {
@@ -4778,13 +4806,13 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                                       cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
                     }
                     if (spec.ffn == FfnKind::DENSE) {
-                        const bool dense_prep = fused_ar_on && bw.dense.w1.is_q4;
+                        const bool dense_prep = norm_prep && bw.dense.w1.is_q4;
                         if (wide_fuse_here) {
                             nc_wide_write_read_norm(g.d_streams, g.d_mixer_out,
                                 bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                                 cfg_.wide_max_forget, bw.ffn_conn.d_read_logit, bw.ffn_norm,
                                 g.d_ffn_in, H, cfg_.norm_eps, g.stream, pb,
-                                dense_prep ? g.d_act_q8 : nullptr);
+                                dense_prep ? g.d_act_q8 : nullptr, chunk);
                         } else {
                             nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
                                                  bw.ffn_norm, g.d_ffn_in,
@@ -4793,7 +4821,8 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                         }
                         nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, chunk, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems,
                                   nullptr, dense_prep);
-                        const bool dense_act_prep = fused_ar_on && bw.dense.w2.is_q4;
+                        const bool dense_act_prep = bw.dense.w2.is_q4 &&
+                            (fused_ar_on || (verify_prep && (l_dense_I & 255) == 0));
                         nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)chunk * l_dense_I, cfg_.clamp_scale, g.stream, nullptr, l_dense_I,
                                                  dense_act_prep ? g.d_act_q8 : nullptr);
                         NcTpProducerAr dense_ar{};
@@ -4803,13 +4832,13 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                         if (use_fast_ar && !fused_ar_on) impl_->tp_ar.launch_fast_bf16(r, g.d_ffn_out, (int64_t)chunk * H, g.stream);
                     } else if (spec.ffn == FfnKind::MOE) {
                         auto& m = bw.moe;
-                        const bool shared_prep = fused_ar_on && m.shared_w1.is_q4;
+                        const bool shared_prep = norm_prep && m.shared_w1.is_q4;
                         if (wide_fuse_here) {
                             nc_wide_write_read_norm(g.d_streams, g.d_mixer_out,
                                 bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                                 cfg_.wide_max_forget, bw.ffn_conn.d_read_logit, bw.ffn_norm,
                                 g.d_ffn_in, H, cfg_.norm_eps, g.stream, pb,
-                                shared_prep ? g.d_act_q8 : nullptr);
+                                shared_prep ? g.d_act_q8 : nullptr, chunk);
                         } else {
                             nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
                                                  bw.ffn_norm, g.d_ffn_in,
@@ -4818,14 +4847,16 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                         }
                         nc_linear(g.cublas, g.d_ffn_in, m.shared_w1, g.d_shared_inter, chunk, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems,
                                   nullptr, shared_prep);
-                        const bool shared_act_prep = fused_ar_on && m.shared_w2.is_q4;
+                        const bool shared_act_prep = m.shared_w2.is_q4 &&
+                            (fused_ar_on || (verify_prep && (l_sh_I & 255) == 0));
                         nc_clamped_relu2_inplace(g.d_shared_inter, (int64_t)chunk * l_sh_I, cfg_.clamp_scale, g.stream, nullptr, l_sh_I,
                                                  shared_act_prep ? g.d_act_q8 : nullptr);
                         // When the routed-output all-reduce is fused into shared_w2's producer
                         // epilogue, run shared_w2 after the routed expert accumulation so both
                         // local partials are ready before the last CTA exchanges them.
                         if (!fused_ar_on)
-                            nc_linear(g.cublas, g.d_shared_inter, m.shared_w2, g.d_shared_out, chunk, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+                            nc_linear(g.cublas, g.d_shared_inter, m.shared_w2, g.d_shared_out, chunk, g.d_fp8_deq, g.stream,
+                                      nullptr, g.d_act_q8, g.fp8_deq_elems, nullptr, shared_act_prep);
                         if (direct_moe) {
                             const bool aux_routed = fused_ar_on && (m.tp_spill_count == 0 || spill_zc || spill_ring);
                             const size_t eb_total = m.eb.total(), off_s1 = m.eb.w1_packed, off_w2 = off_s1 + m.eb.w1_scale, off_s2 = off_w2 + m.eb.w2_packed;

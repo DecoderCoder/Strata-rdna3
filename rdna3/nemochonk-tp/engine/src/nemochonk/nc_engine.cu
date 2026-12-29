@@ -3025,7 +3025,8 @@ struct NcEngine::Impl {
                                  const __nv_bfloat16* shortcut_in, int T,
                                  const uint8_t* shortcut_q8 = nullptr,
                                  cudaStream_t stream_override = nullptr,
-                                 uint8_t* act_scratch_override = nullptr) {
+                                 uint8_t* act_scratch_override = nullptr,
+                                 bool direct_verify = false) {
         const int L = cfg.expert_latent_dim;
         const int E = cfg.num_experts;
         const int K = cfg.num_experts_per_tok;
@@ -3034,8 +3035,15 @@ struct NcEngine::Impl {
         nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, st, shortcut_q8, act, g.fp8_deq_elems);
         nc_moe_router_topk(g.d_router_logits, m.router_biases, g.d_topk_ids, g.d_topk_wts,
                            T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, st);
-        nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, st, shortcut_q8, act, g.fp8_deq_elems);
-        cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), st);
+        // The F32 gate consumes the same packed activation as down_proj.
+        // The router in between does not use this scratch. Verify's final
+        // ordered reduction writes every latent element, including empty rows.
+        const bool reuse = direct_verify && m.gate.is_q4 && m.down_proj.is_q4 &&
+                           m.gate.K == m.down_proj.K && (m.gate.K & 255) == 0;
+        nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, st,
+                  shortcut_q8, act, g.fp8_deq_elems, nullptr, reuse);
+        if (!direct_verify)
+            cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), st);
     }
 
     void finish_moe_routed_direct(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,

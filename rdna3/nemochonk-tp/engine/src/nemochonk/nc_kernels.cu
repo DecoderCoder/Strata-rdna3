@@ -7,6 +7,7 @@
 #include <mma.h>
 #endif
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -381,7 +382,7 @@ __global__ void k_wide_read_rmsnorm(const float* __restrict__ streams,
     }
 }
 
-// T=1 fused mixer wide_write + subsequent FFN wide_read_rmsnorm. One 256-thread
+// Fused mixer wide_write + subsequent FFN wide_read_rmsnorm. One 256-thread
 // CTA updates all three FP32 streams exactly like k_wide_write_v4 (R=3), writes
 // them back, then computes the FFN norm + optional S8K image in registers with
 // the same arithmetic and reduction order as k_wide_read_rmsnorm_v4.
@@ -396,7 +397,15 @@ __global__ void k_wide_write_read_norm_v4(float* __restrict__ streams,
                                           int H, float eps, bool prebaked,
                                           int8_t* __restrict__ out_s8k,
                                           float* __restrict__ out_s8k_sc) {
-    const int tid = threadIdx.x; // 0..255, one CTA for T=1
+    const int tid = threadIdx.x;
+    const int t = blockIdx.x;
+    streams += (size_t)t * 3 * H;
+    update += (size_t)t * H;
+    out += (size_t)t * H;
+    if (out_s8k) {
+        out_s8k += (size_t)t * H;
+        out_s8k_sc += (size_t)t * (H >> 7);
+    }
     const int H4 = H >> 2;
     __shared__ float s_warp[8];
     const float w0 = prebaked ? write_param[0] : (2.0f * d_sigmoid(write_param[0]));
@@ -491,10 +500,10 @@ void nc_wide_write_read_norm(float* streams, const __nv_bfloat16* update,
                              float max_forget, const float* d_read_param,
                              const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                              int H, float eps, cudaStream_t stream, bool prebaked,
-                             uint8_t* out_s8k_act) {
+                             uint8_t* out_s8k_act, int T) {
     int8_t* s8k_q = out_s8k_act ? reinterpret_cast<int8_t*>(out_s8k_act) : nullptr;
-    float* s8k_sc = out_s8k_act ? reinterpret_cast<float*>(out_s8k_act + (size_t)H) : nullptr;
-    ncpdl::launch(k_wide_write_read_norm_v4, dim3(1), dim3(256), 0, stream,
+    float* s8k_sc = out_s8k_act ? reinterpret_cast<float*>(out_s8k_act + (size_t)T * H) : nullptr;
+    ncpdl::launch(k_wide_write_read_norm_v4, dim3(T), dim3(256), 0, stream,
         streams, update, d_write_param, d_ret_param, max_forget,
         d_read_param, norm_w, out, H, eps, prebaked, s8k_q, s8k_sc);
 }
@@ -10020,7 +10029,7 @@ __global__ void __launch_bounds__(32) k_mxfp4_w2_col_quant(
 }
 
 #if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
-template <int SPLITS>
+template <int SPLITS, bool SWIZZLE = false>
 __device__ __forceinline__ void w2col_entries(const uint8_t* w, const uint8_t* hq,
                                               int wave, int split, int lane, float* part) {
     constexpr int kRows = 768, kCells = 128, kWaves = 32, kCell = 2176, kStripe = 128;
@@ -10084,7 +10093,8 @@ __device__ __forceinline__ void w2col_entries(const uint8_t* w, const uint8_t* h
     }
     const int half = (lane >> 4) * 64;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) part[(half + d4 + j) * kWaves + wave] = acc[j];
+    for (int j = 0; j < 4; ++j)
+        part[(half + d4 + j) * kWaves + (SWIZZLE ? wave ^ lane : wave)] = acc[j];
 }
 #endif
 
@@ -10747,177 +10757,175 @@ __global__ void k_verify_moe_plan(
     int32_t* __restrict__ task_tok, float* __restrict__ task_wt,
     int32_t* __restrict__ task_slot, int32_t* __restrict__ copy_hs,
     int32_t* __restrict__ meta, uint64_t* __restrict__ policy_counts, int w2_col) {
-    if (threadIdx.x != 0) return;
-    __shared__ int32_t s_grp_phys[NC_VERIFY_MAX_TASKS];
-    __shared__ int32_t s_ring_exp[NC_VERIFY_MAX_STAGE];
+    // One lane per potential assignment. Keep first-occurrence order for
+    // resident groups, cold groups and their respective task lists. A group
+    // key is the physical slot for residents, ~logical_id for cold experts.
+    __shared__ int s_key[NC_VERIFY_MAX_TASKS], s_count[NC_VERIFY_MAX_TASKS];
+    __shared__ int s_ring_exp[NC_VERIFY_MAX_STAGE];
     __shared__ uint64_t s_ring_last[NC_VERIFY_MAX_STAGE];
     __shared__ uint8_t s_pin[NC_VERIFY_MAX_STAGE];
-    __shared__ int32_t s_cold_local[NC_VERIFY_MAX_TASKS];
-    __shared__ int32_t s_cold_hs[NC_VERIFY_MAX_TASKS];
-    __shared__ int32_t s_cold_phys[NC_VERIFY_MAX_TASKS];
-    __shared__ uint8_t s_cold_state[NC_VERIFY_MAX_TASKS]; // 0 miss, 1 ring hit, 2 phase host
-    __shared__ int32_t s_a_tok[NC_VERIFY_MAX_TASKS];
-    __shared__ int32_t s_a_slot[NC_VERIFY_MAX_TASKS];
-    __shared__ int32_t s_a_wt[NC_VERIFY_MAX_TASKS];
-    __shared__ int32_t s_a_grp[NC_VERIFY_MAX_TASKS];
-    __shared__ float s_a_weight[NC_VERIFY_MAX_TASKS];
+    __shared__ int s_cold_local[NC_VERIFY_MAX_TASKS], s_cold_hs[NC_VERIFY_MAX_TASKS];
+    __shared__ int s_cold_phys[NC_VERIFY_MAX_TASKS];
+    __shared__ uint8_t s_cold_state[NC_VERIFY_MAX_TASKS];
 
-    const int N = T * K;
-    for (int s = 0; s < stage && s < NC_VERIFY_MAX_STAGE; ++s) {
-        s_ring_exp[s] = use_ring ? ring_expert[s] : -1;
-        s_ring_last[s] = use_ring ? ring_last_use[s] : 0;
-        s_pin[s] = 0;
-        copy_hs[s] = -1;
+    const int i = threadIdx.x, N = T * K;
+    const int e = i < N ? topk_ids[i] : -1;
+    const bool valid = e >= e0 && e < e0 + local_E;
+    const int local = valid ? e - e0 : -1;
+    const int enc = valid ? slot_map[local] : 0;
+    const int key = enc >= 0 ? enc : ~local;
+    s_key[i] = valid ? key : INT_MIN;
+    if (i < stage) {
+        s_ring_exp[i] = use_ring ? ring_expert[i] : -1;
+        s_ring_last[i] = use_ring ? ring_last_use[i] : 0;
+        s_pin[i] = 0;
+        copy_hs[i] = -1;
     }
-    uint64_t seq = use_ring ? ring_seq[0] : 0;
-    int ng = 0, nc = 0, na = 0;
-    int ring_hits = 0, ring_misses = 0, copies = 0, host_route = 0;
-    int resident_assign = 0;
+    __syncthreads();
 
-    for (int i = 0; i < N; ++i) {
-        const int e = topk_ids[i];
-        if (e < e0 || e >= e0 + local_E) continue;
-        const int local = e - e0;
-        if (policy_counts) policy_counts[(size_t)local] += 1;
-        const int tok = i / K;
-        const float wt = topk_wts[i];
-        const int enc = slot_map[local];
-        if (enc >= 0) {
-            int g = -1;
-            for (int u = 0; u < ng; ++u) if (s_grp_phys[u] == enc) { g = u; break; }
-            if (g < 0) { g = ng++; s_grp_phys[g] = enc; }
-            s_a_tok[na] = tok; s_a_slot[na] = i; s_a_grp[na] = g; s_a_weight[na] = wt;
-            ++na; ++resident_assign;
-        } else {
-            const int hs = -enc - 1;
-            int c = -1;
-            for (int u = 0; u < nc; ++u) if (s_cold_local[u] == local) { c = u; break; }
-            if (c < 0) {
-                c = nc++;
-                s_cold_local[c] = local;
-                s_cold_hs[c] = hs;
-            }
-            s_a_tok[na] = tok; s_a_slot[na] = i; s_a_grp[na] = -(c + 1); s_a_weight[na] = wt;
-            ++na;
-        }
-    }
-
-    // Pin every existing ring hit first so a later cold miss can never evict a
-    // live hit referenced elsewhere in this same verify window.
-    for (int c = 0; c < nc; ++c) {
-        const int local = s_cold_local[c];
-        const int hs = s_cold_hs[c];
-        s_cold_phys[c] = -(hs + 1);
-        s_cold_state[c] = 2; // phase-host / mapped-host default
-        if (use_ring) {
-            s_cold_state[c] = 0; // cold miss unless it hits an already-cached slot
-            for (int s = 0; s < stage; ++s) {
-                if (s_ring_exp[s] == local) {
-                    s_cold_state[c] = 1;
-                    s_pin[s] = 1;
-                    s_ring_last[s] = ++seq;
-                    s_cold_phys[c] = keep + s;
-                    ++ring_hits;
-                    break;
-                }
-            }
-        } else {
-            ++host_route;
-        }
-    }
-    for (int c = 0; c < nc; ++c) {
-        if (s_cold_state[c] != 0) continue;
-        const int local = s_cold_local[c];
-        const int hs = s_cold_hs[c];
-        ++ring_misses;
-        int victim = -1;
-        for (int s = 0; s < stage; ++s) {
-            if (!s_pin[s] && s_ring_exp[s] < 0) { victim = s; break; }
-        }
-        if (victim < 0) {
-            uint64_t best = ~0ULL;
-            for (int s = 0; s < stage; ++s) {
-                if (!s_pin[s] && s_ring_last[s] < best) {
-                    best = s_ring_last[s]; victim = s;
-                }
+    int first = i, rank = 0, count = 0;
+    if (valid) {
+        for (int j = 0; j < N; ++j) {
+            if (s_key[j] == key) {
+                first = min(first, j);
+                rank += j < i;
+                ++count;
             }
         }
-        if (victim >= 0) {
-            s_pin[victim] = 1;
-            s_ring_exp[victim] = local;
-            s_ring_last[victim] = ++seq;
-            copy_hs[victim] = hs;
-            ++copies;
-            s_cold_phys[c] = keep + victim;
-        } else {
-            ++host_route;
+    }
+    const bool leader = valid && rank == 0;
+    s_count[i] = leader ? count : 0;
+    __syncthreads();
+
+    // All lanes scan the same small LDS arrays. Each computes its own
+    // destination, eliminating the serial groups x assignments scatter.
+    int ng = 0, na = 0, nc = 0, nsub = 0, resident_assign = 0;
+    int group = 0, off = 0, sub = 0, cold_index = 0;
+    for (int j = 0; j < N; ++j) {
+        const int n = s_count[j];
+        const bool cold = s_key[j] < 0;
+        const int pairs = (n + 1) >> 1;
+        const bool before = (cold == (enc < 0)) ? (j < first) : !cold;
+        ng += n != 0;
+        nc += cold && n != 0;
+        na += n;
+        nsub += pairs;
+        resident_assign += cold ? 0 : n;
+        if (before) {
+            group += n != 0;
+            off += n;
+            sub += pairs;
+            cold_index += cold && n != 0;
+        }
+    }
+    if (valid) {
+        task_tok[off + rank] = i / K;
+        task_slot[off + rank] = i;
+        task_wt[off + rank] = topk_wts[i];
+        if (leader && enc < 0) {
+            s_cold_local[cold_index] = local;
+            s_cold_hs[cold_index] = -enc - 1;
+        }
+    }
+    __syncthreads();
+
+    // Victim selection and hit pinning stay ordered, including equal LRU ages.
+    if (i == 0) {
+        if (policy_counts) {
+            for (int j = 0; j < N; ++j) {
+                const int id = topk_ids[j];
+                if (id >= e0 && id < e0 + local_E) ++policy_counts[id - e0];
+            }
+        }
+        uint64_t seq = use_ring ? ring_seq[0] : 0;
+        int ring_hits = 0, ring_misses = 0, copies = 0, host_route = 0;
+        for (int c = 0; c < nc; ++c) {
+            const int local = s_cold_local[c];
+            const int hs = s_cold_hs[c];
             s_cold_phys[c] = -(hs + 1);
-        }
-    }
-    for (int c = 0; c < nc; ++c) {
-        const int g = ng++;
-        s_grp_phys[g] = s_cold_phys[c];
-        for (int a = 0; a < na; ++a) {
-            if (s_a_grp[a] == -(c + 1)) s_a_grp[a] = g;
-        }
-    }
-
-    if (use_ring) {
-        for (int s = 0; s < stage; ++s) {
-            ring_expert[s] = s_ring_exp[s];
-            ring_last_use[s] = s_ring_last[s];
-        }
-        ring_seq[0] = seq;
-        if (ring_stats) {
-            ring_stats[0] += (uint64_t)ring_hits;
-            ring_stats[1] += (uint64_t)ring_misses;
-            ring_stats[2] += (uint64_t)copies;
-            ring_stats[3] += (uint64_t)copies * (uint64_t)eb_total;
-        }
-    }
-
-    int out = 0, nsub = 0;
-    for (int g = 0; g < ng; ++g) {
-        const int off = out;
-        int cnt = 0;
-        for (int a = 0; a < na; ++a) {
-            if (s_a_grp[a] != g) continue;
-            task_tok[out] = s_a_tok[a];
-            task_slot[out] = s_a_slot[a];
-            task_wt[out] = s_a_weight[a];
-            ++out; ++cnt;
-        }
-        const int phys = s_grp_phys[g];
-        const uint8_t* base = (phys >= 0)
-            ? expert_pool + (size_t)phys * eb_total
-            : host_spill + (size_t)(-phys - 1) * eb_total;
-        GpuExpertGroup grp;
-        grp.w1_packed = base;
-        grp.w1_scale  = base + off_s1;
-        grp.w2_packed = base + off_w2;
-        grp.w2_scale  = base + off_s2;
-        grp.tok_offset = off;
-        grp.count = cnt;
-        groups[g] = grp;
-        if (w2_col) {
-            for (int j = 0; j < cnt; j += 2) {
-                GpuExpertGroup sg = grp;
-                sg.tok_offset = off + j;
-                sg.count = (cnt - j >= 2) ? 2 : 1;
-                subgroups[nsub++] = sg;
+            s_cold_state[c] = 2; // phase-host / mapped-host default
+            if (use_ring) {
+                s_cold_state[c] = 0; // cold miss unless it hits an already-cached slot
+                for (int s = 0; s < stage; ++s) {
+                    if (s_ring_exp[s] == local) {
+                        s_cold_state[c] = 1;
+                        s_pin[s] = 1;
+                        s_ring_last[s] = ++seq;
+                        s_cold_phys[c] = keep + s;
+                        ++ring_hits;
+                        break;
+                    }
+                }
+            } else {
+                ++host_route;
             }
         }
+        for (int c = 0; c < nc; ++c) {
+            if (s_cold_state[c] != 0) continue;
+            const int local = s_cold_local[c];
+            const int hs = s_cold_hs[c];
+            ++ring_misses;
+            int victim = -1;
+            for (int s = 0; s < stage; ++s) {
+                if (!s_pin[s] && s_ring_exp[s] < 0) { victim = s; break; }
+            }
+            if (victim < 0) {
+                uint64_t best = ~0ULL;
+                for (int s = 0; s < stage; ++s) {
+                    if (!s_pin[s] && s_ring_last[s] < best) {
+                        best = s_ring_last[s]; victim = s;
+                    }
+                }
+            }
+            if (victim >= 0) {
+                s_pin[victim] = 1;
+                s_ring_exp[victim] = local;
+                s_ring_last[victim] = ++seq;
+                copy_hs[victim] = hs;
+                ++copies;
+                s_cold_phys[c] = keep + victim;
+            } else {
+                ++host_route;
+                s_cold_phys[c] = -(hs + 1);
+            }
+        }
+        if (use_ring) {
+            ring_seq[0] = seq;
+            if (ring_stats) {
+                ring_stats[0] += (uint64_t)ring_hits;
+                ring_stats[1] += (uint64_t)ring_misses;
+                ring_stats[2] += (uint64_t)copies;
+                ring_stats[3] += (uint64_t)copies * (uint64_t)eb_total;
+            }
+        }
+        meta[0] = ng;
+        meta[1] = na;
+        meta[2] = w2_col ? nsub : 0;
+        meta[3] = nc;
+        meta[4] = ring_misses;
+        meta[5] = host_route;
+        meta[6] = ring_hits;
+        meta[7] = copies;
+        meta[8] = resident_assign;
     }
-
-    meta[0] = ng;
-    meta[1] = out;
-    meta[2] = nsub;
-    meta[3] = nc;
-    meta[4] = ring_misses;
-    meta[5] = host_route;
-    meta[6] = ring_hits;
-    meta[7] = copies;
-    meta[8] = resident_assign;
+    __syncthreads();
+    if (use_ring && i < stage) {
+        ring_expert[i] = s_ring_exp[i];
+        ring_last_use[i] = s_ring_last[i];
+    }
+    if (!leader) return;
+    const int phys = enc < 0 ? s_cold_phys[cold_index] : enc;
+    const uint8_t* base = phys >= 0 ? expert_pool + (size_t)phys * eb_total
+                                    : host_spill + (size_t)(-phys - 1) * eb_total;
+    GpuExpertGroup grp{base, base + off_s1, base + off_w2, base + off_s2, off, count};
+    groups[group] = grp;
+    if (w2_col) {
+        for (int j = 0; j < count; j += 2) {
+            grp.tok_offset = off + j;
+            grp.count = min(2, count - j);
+            subgroups[sub++] = grp;
+        }
+    }
 }
 
 void nc_verify_moe_plan_probe(
@@ -10931,7 +10939,7 @@ void nc_verify_moe_plan_probe(
     int32_t* task_tok, float* task_wt, int32_t* task_slot,
     int32_t* copy_hs, int32_t* meta, uint64_t* policy_counts,
     int w2_col, cudaStream_t stream) {
-    k_verify_moe_plan<<<1, 32, 0, stream>>>(
+    k_verify_moe_plan<<<1, NC_VERIFY_MAX_TASKS, 0, stream>>>(
         topk_ids, topk_wts, slot_map, local_E, e0, T, K,
         expert_pool, host_spill, eb_total, off_s1, off_w2, off_s2,
         use_ring, keep, stage, ring_expert, ring_last_use, ring_seq, ring_stats,
@@ -10965,7 +10973,13 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_verify_batch(
     const GpuExpertGroup* __restrict__ groups, const int32_t* __restrict__ meta,
     const int32_t* __restrict__ task_tok, const int32_t* __restrict__ task_slot,
     const float* __restrict__ task_wt, __nv_bfloat16* __restrict__ inter_out,
-    int inter_dim, int latent_dim, float clamp_scale, float inv_clamp) {
+    int inter_dim, int latent_dim, float clamp_scale, float inv_clamp,
+    float* __restrict__ partials, int tasks) {
+    // This first grid row has 256 * 128 threads for the fixed 4096 x 768
+    // shape. Clear every partial, including remote slots, before W2 starts.
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (blockIdx.y == 0 && i < tasks * (latent_dim / 4))
+        reinterpret_cast<float4*>(partials)[i] = make_float4(0.f, 0.f, 0.f, 0.f);
     const int ng = meta[0];
     if (ng <= 0) return;
     const int sub_wid = threadIdx.x >> 3;
@@ -11048,120 +11062,31 @@ __global__ void __launch_bounds__(1024) k_mxfp4_w2_accum_col_verify2(
     const float* __restrict__ task_wt, float* __restrict__ partials,
     int latent_dim, int inter_dim) {
 #if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
-    constexpr int kCells = 128, kCell = 2176, kStripe = 128;
+    // Each assignment can have a different sparsity mask. Split the pair
+    // across CTAs so the hot loop uses the scalar T1 implementation, with
+    // no per-column branching on the other token's activation.
+    const int gi = blockIdx.y;
+    if (gi >= meta[2]) return;
+    const GpuExpertGroup grp = subgroups[gi];
+    const int member = blockIdx.z;
+    if (member >= grp.count) return;
+    const int off = grp.tok_offset + member;
+    const int task = task_slot[off];
+    const int stripe = blockIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const uint8_t* w = grp.w2_packed + (size_t)stripe * 128u * 2176u;
     __shared__ float part[128 * 32];
-    const int nsg = meta[2];
-    if (nsg <= 0) return;
-    const int stripe = (int)blockIdx.x;
-    const int tid = (int)threadIdx.x;
-    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int lane = tid & 31;
-    const bool top = lane >= 16;
-    const int d4 = 4 * (lane & 15);
-    const int half = (lane >> 4) * 64;
-    for (int gi = (int)blockIdx.y; gi < nsg; gi += (int)gridDim.y) {
-        const GpuExpertGroup grp = subgroups[gi];
-        const int cnt = grp.count;
-        if (cnt <= 0) continue;
-        const int off = grp.tok_offset;
-        const uint8_t* w = grp.w2_packed + (size_t)stripe * kCells * kCell;
-        const uint32_t* const base = reinterpret_cast<const uint32_t*>(w + d4);
-        int task[2];
-        float wt[2];
-        const uint8_t* hqrow[2];
-        for (int m = 0; m < cnt; ++m) {
-            task[m] = task_slot[off + m];
-            wt[m] = task_wt[off + m];
-            hqrow[m] = hq + (size_t)task[m] * 128u * 36u;
-        }
-        float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-        for (int i = 0; i < 4; ++i) {
-            const int b = wave * 4 + i;
-            const uint32_t* q4[2];
-            float sa[2];
-            uint32_t rmask[2];
-            uint32_t union_mask = 0;
-            for (int m = 0; m < cnt; ++m) {
-                const uint8_t* h = hqrow[m] + (size_t)b * 36u;
-                const uint16_t hb = *reinterpret_cast<const uint16_t*>(h);
-                sa[m] = __half2float(__ushort_as_half(hb));
-                q4[m] = reinterpret_cast<const uint32_t*>(h + 4);
-                uint32_t mk = 0;
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) mk |= w2col_nz_bytes(q4[m][k]) << (4 * k);
-                rmask[m] = mk;
-                union_mask |= mk;
-            }
-            if (union_mask == 0) continue;
-            const uint32_t* const cell = base + (size_t)b * (kCell / 4);
-            const uint32_t s0 = cell[0], s1 = cell[16];
-            int sum[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
-            uint32_t mleft = union_mask;
-            while (mleft != 0) {
-                const int first = __builtin_ctz(mleft);
-                uint32_t x[2][4];
-                uint32_t code[2][2] = {{0u, 0u}, {0u, 0u}};
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const bool on = mleft != 0;
-                    const int c = on ? __builtin_ctz(mleft) : first;
-                    if (on) mleft &= mleft - 1u;
-                    x[k >> 2][k & 3] = cell[32 + 16 * c];
-                    if (on) {
-                        for (int m = 0; m < cnt; ++m) {
-                            if ((rmask[m] >> c) & 1u) {
-                                const uint32_t qb = (q4[m][c >> 2] >> (8 * (c & 3))) & 255u;
-                                code[m][k >> 2] |= qb << (8 * (k & 3));
-                            }
-                        }
-                    }
-                }
-                for (int p = 0; p < 2; ++p) {
-                    const uint32_t a0 = __builtin_amdgcn_perm(x[p][1], x[p][0], 0x05010400u);
-                    const uint32_t a1 = __builtin_amdgcn_perm(x[p][1], x[p][0], 0x07030602u);
-                    const uint32_t b0_ = __builtin_amdgcn_perm(x[p][3], x[p][2], 0x05010400u);
-                    const uint32_t b1_ = __builtin_amdgcn_perm(x[p][3], x[p][2], 0x07030602u);
-                    const uint32_t r[4] = {__builtin_amdgcn_perm(b0_, a0, 0x05040100u),
-                                           __builtin_amdgcn_perm(b0_, a0, 0x07060302u),
-                                           __builtin_amdgcn_perm(b1_, a1, 0x05040100u),
-                                           __builtin_amdgcn_perm(b1_, a1, 0x07060302u)};
-                    uint32_t four[4];
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) four[j] = w2col_twice(r[j] >> (top ? 4 : 0));
-                    for (int m = 0; m < cnt; ++m) {
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            sum[m][j] = __builtin_amdgcn_sudot4(true, four[j], true, code[m][p], sum[m][j], false);
-                        }
-                    }
-                }
-            }
-            for (int m = 0; m < cnt; ++m) {
-                if (rmask[m] == 0) continue;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int ex = (int)(((top ? s1 : s0) >> (8 * (j & 3))) & 255u) - 128;
-                    acc[m][j] = fmaf(__builtin_amdgcn_ldexpf((float)sum[m][j], ex), sa[m], acc[m][j]);
-                }
-            }
-        }
-        for (int m = 0; m < cnt; ++m) {
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) part[(half + d4 + j) * 32 + wave] = acc[m][j];
-            __syncthreads();
-            if (tid < 128) {
-                float s[32];
-                #pragma unroll
-                for (int k = 0; k < 32; ++k) s[k] = part[tid * 32 + k];
-                #pragma unroll
-                for (int k = 16; k > 0; k >>= 1)
-                    #pragma unroll
-                    for (int j = 0; j < k; ++j) s[j] += s[j + k];
-                const int row = stripe * 128 + tid;
-                partials[(size_t)task[m] * (size_t)latent_dim + row] = s[0] * wt[m];
-            }
-            __syncthreads();
-        }
+    w2col_entries<1, true>(w, hq + (size_t)task * 128u * 36u, wave, 0, lane, part);
+    __syncthreads();
+    // Distribute four rows per wave. Lane 0 follows exactly the original
+    // 16,8,4,2,1 FP32 reduction tree. Undo the LDS bank swizzle on read.
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int row = wave + 32 * j;
+        const float s = warp_reduce_sum(part[row * 32 + (lane ^ (row >> 2))]);
+        if (lane == 0)
+            partials[(size_t)task * latent_dim + stripe * 128 + row] = s * task_wt[off];
     }
 #else
     (void)hq; (void)subgroups; (void)meta; (void)task_slot; (void)task_wt; (void)partials;
@@ -11245,7 +11170,7 @@ void nc_mxfp4_experts_gpu_verify_direct(
     if (T <= 0 || K <= 0 || T * K > NC_VERIFY_MAX_TASKS || stage <= 0 || stage > NC_VERIFY_MAX_STAGE ||
         latent_dim != 768 || inter_dim != 4096) return;
     const int N = T * K;
-    k_verify_moe_plan<<<1, 32, 0, stream>>>(
+    k_verify_moe_plan<<<1, NC_VERIFY_MAX_TASKS, 0, stream>>>(
         d_topk_ids, d_topk_wts, d_slot_map, local_E, exp_start, T, K,
         d_expert_pool, host_spill, eb_total, off_s1, off_w2, off_s2,
         use_ring, keep, stage,
@@ -11261,13 +11186,12 @@ void nc_mxfp4_experts_gpu_verify_direct(
     dim3 g1((unsigned)((inter_dim + 15) / 16), (unsigned)gy);
     k_mxfp4_w1_act_verify_batch<<<g1, 128, 0, stream>>>(
         latent_in, d_groups, d_meta, d_task_tok, d_task_slot, d_task_wt,
-        inter_scratch, inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
-    cudaMemsetAsync(d_partials, 0, (size_t)N * (size_t)latent_dim * sizeof(float), stream);
+        inter_scratch, inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale, d_partials, N);
     if (w2_col) {
         dim3 gq(128u, (unsigned)gy);
         k_mxfp4_w2_col_quant_verify<<<gq, 32, 0, stream>>>(
             inter_scratch, d_hq, d_meta, d_task_slot);
-        dim3 gc((unsigned)(latent_dim / 128), (unsigned)gy);
+        dim3 gc((unsigned)(latent_dim / 128), (unsigned)N, 2u);
         k_mxfp4_w2_accum_col_verify2<<<gc, 1024, 0, stream>>>(
             d_hq, d_subgroups, d_meta, d_task_slot, d_task_wt, d_partials,
             latent_dim, inter_dim);

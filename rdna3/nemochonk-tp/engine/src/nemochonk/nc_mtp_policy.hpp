@@ -85,6 +85,9 @@ public:
 
     NcMtpPolicy() { reset(); }
 
+    // Load-time configuration. Keep it across independent request resets.
+    void set_direct_verify_cost(bool enabled) { direct_verify_cost_ = enabled; }
+
     void reset() {
         for (auto& a : cost_) for (auto& b : a) for (auto& c : b) for (auto& d : c) d = CostCell{};
         for (auto& a : neural_surv_) for (auto& b : a) for (auto& c : b) c = SurvCell{};
@@ -628,6 +631,7 @@ private:
     SurvCell neural_surv_[kRegimes][kModes][kMaxDepth];
     SurvCell suffix_surv_[kRegimes][kModes][kMatchBuckets][kAvailBuckets][kMaxDepth];
     double off_scale_[kModes] = {};
+    bool direct_verify_cost_ = false;
     std::vector<Forced> forced_;
 
     int incumbent_action_ = 0;
@@ -671,7 +675,12 @@ private:
     double estimate_ms(int source, int depth, int regime, int mode) const {
         depth = std::clamp(depth, 0, kMaxDepth);
         const double base = off_scale_[mode] > 0.0 ? off_scale_[mode] : kDefaultOffMs;
-        const double prior = base * prior_ratio(source, depth);
+        // Short-context greedy rounds on TP2: the second and later draft
+        // tokens amortize target dispatch. Measured costs replace this prior
+        // after kMinEvidence visits. Don't extrapolate to sampling or long KV.
+        const bool direct = direct_verify_cost_ && source == 1 && depth > 0 &&
+                            regime == 0 && mode == 0;
+        const double prior = base * (direct ? 1.10 + 0.20 * depth : prior_ratio(source, depth));
         const CostCell& c = cost_[regime][mode][source][depth];
         if (c.trials == 0 || !(c.ema_ms > 0.0)) return std::max(1e-4, prior);
         const double w = std::min(1.0, (double)c.trials / (double)kMinEvidence);

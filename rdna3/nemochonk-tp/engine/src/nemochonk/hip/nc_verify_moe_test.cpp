@@ -653,6 +653,10 @@ static void run_math_case(const char* name, bool w2_col, const MathFixture& fix,
     pc.ids = ids; pc.wt = wts; pc.slot_map = fix.slot_map;
     pc.ring_exp = re_init; pc.ring_last = rl_init; pc.ring_seq = init_seq;
     RefPlan ref = cpu_plan(pc, w2_col ? 1 : 0);
+    // Poison the whole workspace. W1 must clear even the remote slots and
+    // the final reduction must overwrite the complete window without a memset.
+    ck(cudaMemset(d_part, 0xff, (size_t)N * L * 4), "poison partials");
+    ck(cudaMemset(d_lat, 0xff, (size_t)T * L * 4), "poison latent");
     nc_mxfp4_experts_gpu_verify_direct(
         d_x, d_pool, EB, OFF_S1, OFF_W2, OFF_S2,
         d_ids, d_wt, d_inter, d_lat, d_smap, e0, fix.local_E,
@@ -702,7 +706,7 @@ static void run_math_case(const char* name, bool w2_col, const MathFixture& fix,
         size_t first = 0, bad = 0;
         for (size_t i = 0; i < a.size(); ++i) {
             const double d = std::fabs((double)a[i] - (double)b[i]);
-            if (d > 1e-4) {
+            if (!std::isfinite(d) || std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
                 if (!bad) first = i;
                 ++bad;
                 maxabs = std::max(maxabs, d);
@@ -713,11 +717,6 @@ static void run_math_case(const char* name, bool w2_col, const MathFixture& fix,
                          name, what, bad, a.size(), first, (double)a[first], (double)b[first], maxabs);
             std::exit(1);
         }
-        // Report bitwise identity when it happens; otherwise tiny FP tolerance.
-        size_t diffbits = 0;
-        for (size_t i = 0; i < a.size(); ++i)
-            if (std::memcmp(&a[i], &b[i], 4) != 0) ++diffbits;
-        (void)diffbits;
     };
     compare("partials", got_part, ref_part);
     compare("latent_accum", got_lat, ref_lat);
@@ -734,6 +733,68 @@ static uint32_t hash_name(const char* s) {
     uint32_t h = 2166136261u;
     for (; *s; ++s) h = (h ^ (uint8_t)*s) * 16777619u;
     return h;
+}
+
+// Compare the wide epilogue plus prepared Q4 path with the three individual
+// kernels, including row offsets, scales, and the final partial output tile.
+static void test_verify_prep() {
+    constexpr int H = 3072, N = 259, M = 6;
+    std::mt19937 rng(117);
+    std::vector<float> streams(M * 3 * H);
+    std::vector<uint16_t> bf(N * H);
+    for (float& x : streams) x = 0.001f * (int(rng() % 2001) - 1000);
+    for (auto& x : bf) x = f2bf16(0.001f * (int(rng() % 2001) - 1000));
+    const float params[9] = {0.25f, 0.7f, 1.3f, 0.9f, 0.97f, 1.f, 0.2f, 0.8f, 0.5f};
+    float *a, *b, *p;
+    __nv_bfloat16 *w, *u, *v, *y, *z;
+    uint8_t *q, *ref;
+    NcLinearWeight weight{};
+    weight.K = H;
+    weight.N = N;
+    weight.is_q4 = true;
+    ck(cudaMalloc(&a, streams.size()*4), "streams");
+    ck(cudaMalloc(&b, streams.size()*4), "streams ref");
+    ck(cudaMalloc(&p, sizeof(params)), "params");
+    ck(cudaMalloc(&w, bf.size()*2), "weights");
+    ck(cudaMalloc(&u, M*H*2), "norm");
+    ck(cudaMalloc(&v, M*H*2), "norm ref");
+    ck(cudaMalloc(&y, M*N*2), "output");
+    ck(cudaMalloc(&z, M*N*2), "output ref");
+    ck(cudaMalloc(&q, M*H*2), "prepared");
+    ck(cudaMalloc(&ref, M*H*2), "prepared ref");
+    ck(cudaMalloc(&weight.q4_q, N*H/2), "q4");
+    ck(cudaMalloc(&weight.q4_sc, N*H/128*2), "scales");
+    ck(cudaMemcpy(w, bf.data(), bf.size()*2, cudaMemcpyHostToDevice), "copy weights");
+    ck(cudaMemcpy(p, params, sizeof(params), cudaMemcpyHostToDevice), "copy params");
+    nc_quant_bf16_to_q4(w, weight.q4_q, weight.q4_sc, N, H, 0);
+    for (int t = 2; t <= M; ++t) {
+        const auto bytes = (size_t)t * 3 * H * sizeof(float);
+        ck(cudaMemcpy(a, streams.data(), bytes, cudaMemcpyHostToDevice), "init");
+        ck(cudaMemcpy(b, streams.data(), bytes, cudaMemcpyHostToDevice), "init ref");
+        ck(cudaMemset(q, 0xff, M*H*2), "poison prepared");
+        nc_wide_write_read_norm(a, w, p, p+3, .1f, p+6, w+M*H, u, H, 1e-5f, 0, true, q, t);
+        nc_q4_linear(u, weight, y, t, q, 0, nullptr, true);
+        nc_wide_write(b, w, nullptr, p, p+3, .1f, t, H, 3, 0, true);
+        nc_wide_read_rmsnorm(b, p+6, w+M*H, v, t, H, 3, 1e-5f, 0, true);
+        nc_q4_linear(v, weight, z, t, ref, 0);
+        auto equal = [t](const void* got, const void* want, size_t n, const char* name) {
+            std::vector<uint8_t> x(n), y(n);
+            ck(cudaMemcpy(x.data(), got, n, cudaMemcpyDeviceToHost), name);
+            ck(cudaMemcpy(y.data(), want, n, cudaMemcpyDeviceToHost), name);
+            if (x != y) {
+                std::fprintf(stderr, "T=%d %s mismatch\n", t, name);
+                std::exit(1);
+            }
+        };
+        equal(a, b, bytes, "streams");
+        equal(u, v, t*H*2, "norm");
+        equal(q, ref, t*(H+H/128*4), "prepared");
+        equal(y, z, t*N*2, "q4 output");
+    }
+    cudaFree(a); cudaFree(b); cudaFree(p); cudaFree(w); cudaFree(u); cudaFree(v);
+    cudaFree(y); cudaFree(z); cudaFree(q); cudaFree(ref);
+    cudaFree(weight.q4_q); cudaFree(weight.q4_sc);
+    std::printf("verify wide RMSNorm + prepared Q4 T=2..6 bitwise PASS\n");
 }
 
 static void test_math() {
@@ -941,6 +1002,20 @@ int main() {
         run_plan_probe("resident_row_layout_no_subgroups_T4", c, 0);
     }
     test_lru_and_phase_sequence();
+    {
+        // Distinct cold leaders straddle the two waves. Include all 60
+        // assignments and exercise ring metadata in the second wave.
+        PlanCase c = base_case(6, 10, 0, 64, 4, 64, 1);
+        c.slot_map.resize(64);
+        for (int i = 0; i < 64; ++i) c.slot_map[i] = i < 4 ? i : 3 - i;
+        c.ids.resize(60);
+        for (int i = 0; i < 60; ++i) c.ids[i] = (i * 13) % 64;
+        c.ring_exp[61] = 13;
+        c.ring_exp[63] = 26;
+        fill_wt(c.wt, 60, 117);
+        run_plan_probe("two_waves_cold_T6K10_stage64", c, 1);
+    }
+    test_verify_prep();
     test_math();
     std::printf("nc_verify_moe_test: ALL PASS\n");
     return 0;

@@ -329,6 +329,11 @@ __global__ void __launch_bounds__(NW * 32, (NW <= 4) ? 4 : ((NW == 32) ? 1 : 2))
     const uint8_t* __restrict__ q, const __nv_bfloat16* __restrict__ sc,
     const int8_t* __restrict__ xh, const float* __restrict__ xsc,
     int M, int N, int K, OutT* __restrict__ y, NcTpProducerAr ar) {
+    // The launcher dispatches the exact row count, including remainders
+    // in the prefill fallback. Let the compiler remove per-row bounds tests.
+    if constexpr (MT > 1) {
+        if (M != MT) return;
+    }
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row  = blockIdx.x * NW + warp;
@@ -1741,7 +1746,9 @@ inline void launch_q4_decode_impl(
         s8k::k_q4_gemv_256<1, OutT, 32, false><<<dim3((N + 31) / 32), 1024, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, NcTpProducerAr{});
         return;
     }
-    if (K <= 1024 && N > 2048) {
+    // A prepared multi-row activation is shared with the verify epilogue.
+    // Use 16 waves for these tiles, retaining the T=1 launch policy above.
+    if (act_prepared || (K <= 1024 && N > 2048)) {
         const dim3 g((N + 15) / 16);
         switch (M) {
             case 1: s8k::k_q4_gemv_256<1, OutT, 16, false><<<g, 512, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, NcTpProducerAr{}); break;

@@ -376,7 +376,25 @@ static void test_real_trace_replay(const char* path) {
           "trace survival bounded");
 }
 
+static void test_direct_verify_cost() {
+    NcMtpPolicy ref, fast;
+    fast.set_direct_verify_cost(true);
+    fast.reset();
+    for (int d = 1; d <= 5; ++d) {
+        check(fast.cost_ms_for(1, d, 100, 0) < ref.cost_ms_for(1, d, 100, 0), "direct greedy prior");
+        check(fast.cost_ms_for(1, d, 100, 1) == ref.cost_ms_for(1, d, 100, 1), "sampled prior unchanged");
+        check(fast.cost_ms_for(1, d, 4096, 0) == ref.cost_ms_for(1, d, 4096, 0), "long prior unchanged");
+        check(fast.cost_ms_for(2, d, 100, 0) == ref.cost_ms_for(2, d, 100, 0), "suffix prior unchanged");
+    }
+    std::string err;
+    check(fast.set_forced_schedule("d3", err), "fixed action overrides prior");
+    for (int i = 0; i < NcMtpPolicy::kMinEvidence; ++i)
+        observe_round(fast, 100, 8192, 128, 0, 5, {}, 2, 17.0);
+    check(fast.cost_ms_for(1, 3, 100, 0) == 17.0, "observed time replaces prior");
+}
+
 int main(int argc, char** argv) {
+    test_direct_verify_cost();
     test_observations_and_caps();
     test_forced_schedule_and_reset();
     test_profitable_unprofitable_and_backoff();
