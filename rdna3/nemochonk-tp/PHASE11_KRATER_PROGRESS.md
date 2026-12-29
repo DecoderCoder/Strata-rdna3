@@ -125,13 +125,92 @@ is dramatically faster than EAGLE-only spec4 suffix0 on these fixtures: suffix l
 beyond MTP's 4-token limit to 8 and raises accepted tokens/window. It is fixture-dependent
 (struct/prose repeat); natural six write tasks in `bench.py` are the official comparison.
 
-## Still to run/establish
+## K0 and K1 at context 131072 (original Krater, one GPU)
 
-- Official 128K-context original Krater benchmarks: K0 MTP off; K1 pack built-in MTP;
-  K2 EAGLE-3 v9 blended sidecar; K3 EAGLE-3 + suffix drafting; K4 published default; windows
-  2..8; six write tasks + read (~25K Hamburg) through original `krater/bench.py` and strict answer
-  check; repeated runs for client TTFT/decode/ITL.
-- Original Krater `basalt-bench` detailed acceptance, verify ms by window T, draft-log analysis,
-  GPU utilization/temperature/memory.
-- Strata oracle O0/O1/O2/O3 clean reruns, T=2..6 cost, break-even and implementation optimizations.
-- Stock Basalt vs Uncensored controlled comparison; detailed Russian report `PHASE11_KRATER_REPORT.md`.
+K0: `--spec 0 --suffix-draft 0`, JSON `results/k0_off_128k.json`, runtime info spec=0 lookup=0,
+expert_slots=5572, same 50.3 GiB load ≈125–133 s. Per fixture: conv 100.066 tok/s (1200 tok,
+11992.1 ms, 9.994 ms/win, verify T1 9.944 ms); struct 106.569 tok/s (8192 tok, 76870.6 ms,
+9.384 ms/win, verify9.432); prose 99.5421 tok/s (1200 tok,12055.2 ms,10.046 ms/win, verify10.011).
+Weighted all3: 10592 tokens /100917.9 ms = **104.957 tok/s**. This is the real original
+MTP-off reference on this machine (not llama.cpp 34 tok/s from published table).
+
+K1: env `BASALT_KRATER_MTP=0`, `--spec 4 --suffix-draft 0`, so the pack's own built-in MTP
+weights draft instead of the external `.mtp` sidecar. JSON `results/k1_builtin_mtp_spec4.json`.
+Info spec=4 lookup=0 expert_slots=5452. Per fixture: conv 125.245 tok/s (drafted699 accepted395
+=56.51%, mean T1.868, 1.491 tok/win, 11.902 ms/win); struct 95.4098 tok/s (drafted only14,
+accepted0, mean T1.0017, 99.853% windows T1; adaptive policy mostly stopped drafting built-in
+MTP because it did not match this fixture), 85.861 s; prose 299.82 tok/s (drafted917 accepted887
+=96.73%, mean T3.93, 3.834 tok/win,12.787 ms/win). Weighted all3: 10592 tokens /99444.8 ms =
+**106.511 tok/s** (+1.48% over K0 overall: conv +25.2%, struct −10.5%, prose +201%; struct's
+8192 tokens dominate the weighted mean). Verify medians ms: conv T1 9.9,T2 10.799,T3 11.834,T4
+12.84; struct T1 9.353,T2 10.104,T3 18.684; prose T1 10.334,T2 11.285,T3 20.745,T4 11.275.
+
+## Strata round timing and oracle (native diagnostics, env-gated)
+
+`STRATA_NC_MTP_ROUND_TIMING=1` on strict-parity English d3 (61 rounds, vlen4, mean accepted
+1.082): draft 1.916 ms, target_submit 18.302 ms, verify_wait 1.100 ms, rollback_refresh 0.306 ms,
+round 21.624 ms. Target verification is ~90% of round; draft/refresh are cheap. Oracle file
+`results-opt/phase11/oracle/english_parity_320.ids` (strict parity MTP-off English gen320;
+232 generated tokens before EOS). All oracle outputs below are byte-identical to off SHA
+`fa168e7455eee4a55925a59064381c08e4c7f651a0b22db1d07db913dbc5bc78` (673 B).
+
+Final clean O1 target_only (skip draft/refresh; cost floor): T2 d1 120.02 tok/s (64 rounds,
+submit15.60/wait.92/round16.52 ms), T3 d2 162.43 (43,17.13/1.03/18.16), T4 d3 203.30 (32,
+18.38/1.12/19.50), T5 d4 233.95 (26,19.61/1.25/20.86), T6 d5 258.17 (22,20.95/1.39/22.34).
+Final clean O2 full (real draft chain + refresh, oracle proposals, 100% accepted): T2 113.19
+tok/s (round17.52: draft.61/submit15.60/wait.93/rollback.39), T3 148.21 (19.90:1.25/17.16/
+1.04/.45), T4 180.79 (21.93:1.88/18.46/1.11/.48), T5 203.74 (23.95:2.53/19.66/1.24/.53),
+T6 221.09 (26.08:3.15/20.99/1.38/.56). Earliest preliminary O1/O2 numbers were contaminated
+by background SHA/build/CTest activity (e.g. anomalous T5 O2 97.82); questionable points were
+rerun clean (`*_r2`), final values above are monotonic and use only clean runs. T4/T5/T6 exceed
+fastest default MTP-off (~150 tok/s); T2/T3 do not even at 100%. Diagnostic upper bounds only,
+not actual model throughput; no claim of achieved production speedup.
+
+O3 controlled acceptance, target_only, T4 d3 gen128, seed4242 (`oracle_O3_q*_d3`):
+q=0 → observed 0/381=0%, 127 rounds,54.51 tok/s; q45 →55/222=24.8%,74 rounds,90.63 tok/s,
+1.74 tok/round; q69 →73/162=45.1%,54 rounds,122.69 tok/s,2.35; q86 →87/123=70.7%,41
+rounds,160.17 tok/s,3.12; q95 →95/99=96.0%,33 rounds,197.66 tok/s,3.88; q100(O1 d3)
+→96/96=100%,32 rounds,203.30 tok/s,4.00. All outputs identical to baseline. Round timing
+target_only: submit17.17–18.32, wait1.08–1.12, rollback/refresh0.009–0.075 (refresh skipped),
+round18.325(q0)→19.451(q95) ms. Controlled q is per-position correctness probability; observed
+accepted/offered follows (q+q²+q³)/3 approximately. Synthetic diagnostic, not real inference.
+
+`ctest` after instrumentation: 13/13 passed (`results-opt/phase11/ctest_after_oracle.log`).
+
+## Original Krater pure-MTP window sweep 2..8 (EAGLE v9, suffix0)
+
+Fresh process per N, `-t conv,prose`, context131072, no `--seed` passed so each sampled fixture
+run has a different trajectory. JSON `results/k2_eagle_spec{2,3,5,6,7,8}_suffix0.json`.
+N=2: conv 88.71 tok/s accept0.00% meanT1.639; prose153.64 accept85.93 meanT1.887.
+N=3: conv189.60 acc68.19 meanT2.971; prose91.34 acc3.90 meanT1.064.
+N=4 (earlier K2 full run): conv126.626 acc64.82 meanT1.7646; prose148.596 acc65.41 meanT2.3036.
+N=5: conv191.42 acc63.40 meanT3.342; prose90.12 acc0.00 meanT1.157.
+N=6: conv126.83 acc68.33 meanT1.723; prose265.73 acc92.13 meanT3.671.
+N=7: conv162.35 acc38.17 meanT3.852; prose271.72 acc90.54 meanT3.915.
+N=8: conv120.34 acc41.30 meanT2.184; prose199.06 acc88.27 meanT2.667.
+Sampling variance/adaptive policy dominate width trend; these are actual original-engine runs,
+not a controlled same-text sweep. Controlled width/cost evidence is O2/O3.
+
+## Original bench.py (six tasks400 tokens + read Hamburg, K4/K2/K0)
+
+Original `krater/bench.py` against localhost `basalt serve`, one visible GPU, max-context
+131072, temp1 top_p0.95; files `results/benchpy_*_benchpy.txt`, server logs
+`results/server_*_benchpy.log`; servers killed after each run.
+K4 default (spec4 lookup3): reasoning1/2/new code/edit file/json/prose =124.9/140.6/146.4/
+166.2/163.7/120.2 tok/s, AVERAGE **141.5** (2394 tokens), read prefill4927 tok/s, TTFT4.93 s,
+prompt24287 tokens, Hamburg number **found**.
+K2 EAGLE-only spec4 suffix0: 128.9/143.8/146.5/155.9/152.5/125.5, AVERAGE **141.3**, read
+prefill4910 tok/s, TTFT4.95 s, prompt24287 found.
+K0 MTP off spec0 suffix0:97.6/98.3/97.6/97.4/97.0/97.1, AVERAGE **97.5**, read prefill5000
+tok/s, TTFT4.86 s, prompt24287 found. Natural write +44.9% (K2)/+45.1% (K4) over off; suffix
+gain on natural tasks within run variance; published160 vs our141.5 is different machine.
+
+## Final state / remaining limits
+
+All planned original Krater measurements (K0/K1/K2/K3≡K4 runtime, windows2..8, fixture
+acceptance/verify timing, original write/read) and clean O1/O2/O3 runs are complete. Detailed
+Russian report: `PHASE11_KRATER_REPORT.md`; final CTest 13/13. Still not done: loading the
+Uncensored GGUF into original Krater or stock Basalt into Strata (no production-conversion
+attempted), so stock-vs-Uncensored is an evidence-based diagnosis rather than one-engine A/B;
+production multi-token GPU ring/direct_small port was not attempted after measuring its
+break-even would still require much higher real acceptance; no custom EAGLE training was run.
