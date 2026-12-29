@@ -20,13 +20,14 @@ def main():
     parser.add_argument("--profile", choices=("A", "C"), default="C")
     parser.add_argument("--trajectory", type=Path, help="Space-separated prompt and continuation IDs for oracle modes")
     parser.add_argument("--compare", type=Path, help="Check real greedy output against a previous run directory")
+    parser.add_argument("--holdout", action="store_true", help="Use separate short chat prompts instead of Phase 11.6")
     parser.add_argument("--variant", choices=("auto5", "d2", "d3"), default="auto5")
     parser.add_argument("--env", action="append", default=[])
     args = parser.parse_args()
     oracle = args.mode in ("target_only", "full")
     if args.repeats < 1:
         parser.error("Use positive repetitions")
-    if oracle and (args.profile != "C" or args.variant != "auto5" or args.compare):
+    if oracle and (args.profile != "C" or args.variant != "auto5" or args.compare or args.holdout):
         parser.error("Use profile C auto5 for the mixed-depth oracle")
     expected = {}
     if args.compare:
@@ -63,6 +64,20 @@ def main():
     if not oracle:
         cases = [c["request"] for c in p.build_finalist_manifest()["cases"]
                  if c["id"].startswith("final_unc_v9_auto5_val_")]
+        if args.holdout:
+            prompts = {
+                "ru": "Почему стекло в автобусе запотевает изнутри зимой? Объясни школьнику в четырёх предложениях.",
+                "python": "Write Python code for a lazy iterator that merges two ascending integer streams, removing duplicates. Include two asserts.",
+                "table": "Output only CSV with header n,square,cube and one row for each integer 4 through 17.",
+                "planning": "An archive has 24 folders. Scanning each takes 5 minutes. Three scanners work simultaneously. One breaks after 15 minutes. When can scanning finish? Explain your reasoning.",
+                "fiction": "In 100 words, describe a lighthouse seen from a train at dawn. Avoid dialogue and include a surprising detail.",
+                "repair": "Briefly explain the bug in this JavaScript and give two different fixes with examples. const cells = Array(3).fill([]); cells[0].push(7);",
+            }
+            cases = []
+            for label, prompt in prompts.items():
+                path = out / (label + ".txt")
+                path.write_text(prompt, encoding="utf-8")
+                cases.append(dict(prompt_label=label, prompt_kind="chat", prompt_path=str(path), gen=160))
         cache = {"prompts": {}, "trusted": p.load_trusted_models()}
         inputs = [(req["prompt_label"], p.render_request_ids(req, cfg, cache), req["gen"]) for req in cases]
     else:
