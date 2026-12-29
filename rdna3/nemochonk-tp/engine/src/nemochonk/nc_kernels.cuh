@@ -481,6 +481,42 @@ void nc_mxfp4_experts_gpu_direct_small(
     cudaStream_t stream, int exp_start = 0, int exp_end = -1,
     bool w2_col = false);
 
+// Phase 11.3 opt-in multi-token verification MoE path. Resolves logical expert IDs
+// through the real per-rank slot map (or ring planner) entirely on device, builds
+// compact per-expert groups, copies only unique ring misses, and executes W1/W2
+// with weight reuse and fixed-order per-token partial reduction. Scratch pointers
+// are caller-owned, bounded for T<=6/K<=16/stage<=64 and sized per rank.
+void nc_mxfp4_experts_gpu_verify_direct(
+    const __nv_bfloat16* latent_in,
+    const uint8_t* d_expert_pool,
+    size_t eb_total, size_t off_s1, size_t off_w2, size_t off_s2,
+    const int32_t* d_topk_ids, const float* d_topk_wts,
+    __nv_bfloat16* inter_scratch, float* latent_accum,
+    const int32_t* d_slot_map, int exp_start, int local_E,
+    int T, int K, int latent_dim, int inter_dim, float clamp_scale,
+    int use_ring, int keep, int stage,
+    int32_t* d_ring_expert, uint64_t* d_ring_last_use, uint64_t* d_ring_seq,
+    uint64_t* d_ring_stats, const uint8_t* host_spill,
+    GpuExpertGroup* d_groups, GpuExpertGroup* d_subgroups,
+    int32_t* d_task_tok, float* d_task_wt, int32_t* d_task_slot,
+    int32_t* d_copy_hs, int32_t* d_meta,
+    float* d_partials, uint8_t* d_hq,
+    uint64_t* policy_counts, bool w2_col, cudaStream_t stream);
+
+// Standalone planner probe used by nc_verify_moe_test to compare the GPU
+// planning state machine against an independent CPU mapping for edge cases.
+void nc_verify_moe_plan_probe(
+    const int32_t* topk_ids, const float* topk_wts, const int32_t* slot_map,
+    int local_E, int e0, int T, int K,
+    const uint8_t* expert_pool, const uint8_t* host_spill,
+    size_t eb_total, size_t off_s1, size_t off_w2, size_t off_s2,
+    int use_ring, int keep, int stage,
+    int32_t* ring_expert, uint64_t* ring_last_use, uint64_t* ring_seq,
+    uint64_t* ring_stats, GpuExpertGroup* groups, GpuExpertGroup* subgroups,
+    int32_t* task_tok, float* task_wt, int32_t* task_slot,
+    int32_t* copy_hs, int32_t* meta, uint64_t* policy_counts,
+    int w2_col, cudaStream_t stream);
+
 // Fast planar Q4/Q8 draft LM head for MTP speculative drafting (verify pass remains exact BF16)
 void nc_quantize_draft_head_q4(const __nv_bfloat16* W_bf16, uint8_t* W_q4, __half* W_scale,
                                int N, int K, cudaStream_t stream);

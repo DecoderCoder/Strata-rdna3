@@ -621,6 +621,16 @@ struct GpuCtx {
     float*         d_latent_in_f32 = nullptr;
     float*         d_latent_accum = nullptr;
     float*         d_expert_partials = nullptr; // diagnostic deterministic T=1 W2 accumulation
+    // Phase 11.3 bounded verify MoE scratch (fixed capacity T<=6, K<=16, stage<=64).
+    GpuExpertGroup* d_verify_groups = nullptr;
+    GpuExpertGroup* d_verify_subgroups = nullptr;
+    int32_t*       d_verify_task_tok = nullptr;
+    float*         d_verify_task_wt = nullptr;
+    int32_t*       d_verify_task_slot = nullptr;
+    int32_t*       d_verify_copy_hs = nullptr;
+    int32_t*       d_verify_meta = nullptr;
+    float*         d_verify_partials = nullptr;
+    uint8_t*       d_verify_hq = nullptr;
     // Slots 0/1 are the double-buffered spill batches; slot 2 is reserved for
     // the resident batch so spill planning can never overwrite its token map.
     int32_t*       d_token_task_ids[3] = {};    // per-token routed task slots for private prefill W2 partials

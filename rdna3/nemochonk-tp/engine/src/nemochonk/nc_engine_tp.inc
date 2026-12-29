@@ -291,6 +291,21 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         if (!(g.d_latent_in     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
         if (!(g.d_latent_accum  = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
         if (!(g.d_expert_partials = g.dev_alloc<float>((size_t)K * (size_t)L, err))) return false;
+        // Phase 11.3 bounded verify MoE scratch: 6 positions, K<=10, stage<=64.
+        // Fixed-size (not Tmax-scaled), one independent set per rank (~470 KiB).
+        {
+            const int verify_n = 6 * K;
+            const size_t verify_hq_bytes = (size_t)verify_n * 128u * 36u;
+            if (!(g.d_verify_groups = g.dev_alloc<GpuExpertGroup>((size_t)verify_n, err))) return false;
+            if (!(g.d_verify_subgroups = g.dev_alloc<GpuExpertGroup>((size_t)verify_n, err))) return false;
+            if (!(g.d_verify_task_tok = g.dev_alloc<int32_t>((size_t)verify_n, err))) return false;
+            if (!(g.d_verify_task_wt = g.dev_alloc<float>((size_t)verify_n, err))) return false;
+            if (!(g.d_verify_task_slot = g.dev_alloc<int32_t>((size_t)verify_n, err))) return false;
+            if (!(g.d_verify_copy_hs = g.dev_alloc<int32_t>(64, err))) return false;
+            if (!(g.d_verify_meta = g.dev_alloc<int32_t>(16, err))) return false;
+            if (!(g.d_verify_partials = g.dev_alloc<float>((size_t)verify_n * (size_t)L, err))) return false;
+            if (!(g.d_verify_hq = g.dev_alloc<uint8_t>(verify_hq_bytes, err))) return false;
+        }
         if (!(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
         if (!(g.d_moe_inter     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * K * I, err))) return false;
         g.moe_inter_bytes = (size_t)Tmax * (size_t)K * (size_t)I * sizeof(__nv_bfloat16);
@@ -4418,9 +4433,24 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                 const char* e = std::getenv("STRATA_NC_T1_CONSISTENT");
                 return e && *e && std::atoi(e) != 0;
             }();
+            static const bool verify_direct_env = [] {
+                const char* e = std::getenv("STRATA_NC_VERIFY_DIRECT");
+                return e && *e && std::atoi(e) != 0;
+            }();
+            const bool verify_direct_req = verify_direct_env && verify_lm_mode >= 2 &&
+                                           chunk >= 2 && chunk <= 6 && !det_validate &&
+                                           !t1_consistent && nc_direct_w2_deterministic() &&
+                                           spill_on && spill_ring && spill_stage_cfg <= 64 &&
+                                           K <= 10 && L == 768 && I == 4096 &&
+                                           (!impl_->tp_phase_requested || impl_->tp_phase_decode_active);
             const bool direct_moe  = !det_validate && (chunk <= 6) &&
                                      !(t1_consistent && chunk == 1) &&
-                                     (!spill_on || (chunk == 1 && K <= spill_stage_cfg));
+                                     (!spill_on || (chunk == 1 && K <= spill_stage_cfg) ||
+                                      verify_direct_req);
+            auto verify_direct_for = [&](const MoeLayerWeights& m) -> bool {
+                return verify_direct_req && m.tp_spill_count > 0 && m.tp_spill_stage <= 64 &&
+                       (m.tp_phase_decode_resident || !impl_->tp_phase_requested);
+            };
             const bool fused_ar_on = !t1_consistent && !det_validate && (chunk == 1) && use_fast_ar && direct_moe && impl_->tp_ar.producer_supported();
             static const bool wide_fuse_wr_on = [] {
                 const char* e = std::getenv("STRATA_NC_WIDE_FUSE_WR");
@@ -4538,7 +4568,36 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                                                  bw.moe.shortcut_pre_norm, g.d_shortcut,
                                                  chunk, H, R, cfg_.norm_eps, g.stream, pb, nullptr);
                             impl_->queue_moe_router_direct(g, bw.moe, cfg_, g.d_shortcut, chunk, nullptr);
-                            if (nc_moe_gpu_plan_enabled(chunk, L, I)) {
+                            if (verify_direct_for(bw.moe)) {
+                                // Actual speculative verify window: route and run routed
+                                // experts on the aux stream with no router D2H copy.
+                                auto& m = bw.moe;
+                                NC_CUDA_CHECK(cudaEventRecord(g.ev_router, g.stream));
+                                NC_CUDA_CHECK(cudaStreamWaitEvent(g.copy_stream, g.ev_router, 0));
+                                const size_t eb_total = m.eb.total();
+                                const size_t off_s1 = m.eb.w1_packed;
+                                const size_t off_w2 = off_s1 + m.eb.w1_scale;
+                                const size_t off_s2 = off_w2 + m.eb.w2_packed;
+                                const int d_e0 = impl_->tp_exp_start[(size_t)r];
+                                const int d_local_E = impl_->tp_exp_end[(size_t)r] - d_e0;
+                                const bool use_ring = !m.tp_phase_decode_resident;
+                                nc_mxfp4_experts_gpu_verify_direct(
+                                    g.d_latent_in, m.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
+                                    g.d_topk_ids, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
+                                    m.d_tp_slot_map, d_e0, d_local_E, chunk, K, L, I, cfg_.clamp_scale,
+                                    use_ring ? 1 : 0, m.tp_spill_keep, m.tp_spill_stage,
+                                    m.d_tp_ring_expert, m.d_tp_ring_last_use, m.d_tp_ring_seq,
+                                    m.d_tp_ring_stats, m.tp_host_spill,
+                                    g.d_verify_groups, g.d_verify_subgroups,
+                                    g.d_verify_task_tok, g.d_verify_task_wt, g.d_verify_task_slot,
+                                    g.d_verify_copy_hs, g.d_verify_meta,
+                                    g.d_verify_partials, g.d_verify_hq,
+                                    (m.tp_phase_decode_resident && m.tp_phase_policy_enabled)
+                                        ? m.d_policy_counts : nullptr,
+                                    m.w2_layout == ExpertW2Layout::ColumnCell128x32,
+                                    g.copy_stream);
+                                NC_CUDA_CHECK(cudaEventRecord(g.ev_routed_done, g.copy_stream));
+                            } else if (nc_moe_gpu_plan_enabled(chunk, L, I)) {
                                 cudaEventRecord(g.ev_plan_start, g.stream);
                             } else {
                                 if (spill_on) cudaEventRecord(g.ev_router, g.stream);
@@ -4787,7 +4846,11 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                                 e1_rank = e0_rank + m.tp_spill_keep + m.tp_spill_stage;
                             }
                             if (!aux_routed) {
-                                if (chunk == 1) {
+                                if (verify_direct_for(m)) {
+                                    // Routed verify experts were launched on copy_stream in
+                                    // the mixer stage and overlap attention + shared FFN.
+                                    NC_CUDA_CHECK(cudaStreamWaitEvent(g.stream, g.ev_routed_done, 0));
+                                } else if (chunk == 1) {
                                     nc_mxfp4_experts_gpu_direct_t1(g.d_latent_in, m.d_expert_pool, eb_total, off_s1, off_w2, off_s2,
                                                                    g.d_topk_ids, g.d_topk_wts, g.d_moe_inter, g.d_latent_accum,
                                                                    E, K, L, I, cfg_.clamp_scale, g.stream,

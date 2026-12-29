@@ -10724,7 +10724,564 @@ void nc_mxfp4_experts_gpu_direct_small(
     }
 }
 
-// ---- Fast Planar Q4 / Q8 Draft LM Head for MTP Speculative Drafting (128-bit streaming + DP4A) ----
+// ---- Phase 11.3: GPU-only bounded planner + batched verification MoE kernels ----
+// Up to 6 verification positions * 10 top-k = 60 assignments per rank/layer.
+// Planner keeps logical IDs untouched in d_topk_ids; every assignment records
+// token, top-k slot (partial slot), weight and resolved physical/ring/host slot.
+// Resident hits and ring hits/misses are pinned for the duration of one layer.
+// Unique ring misses copy once; overflow beyond unpinned ring capacity uses the
+// existing mapped pinned-host route instead of evicting a live slot.
+static constexpr int NC_VERIFY_MAX_TASKS = 64;
+static constexpr int NC_VERIFY_MAX_STAGE = 64;
+static constexpr int NC_VERIFY_MAX_T = 6;
+
+__global__ void k_verify_moe_plan(
+    const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_wts,
+    const int32_t* __restrict__ slot_map, int local_E, int e0, int T, int K,
+    const uint8_t* __restrict__ expert_pool, const uint8_t* __restrict__ host_spill,
+    size_t eb_total, size_t off_s1, size_t off_w2, size_t off_s2,
+    int use_ring, int keep, int stage,
+    int32_t* __restrict__ ring_expert, uint64_t* __restrict__ ring_last_use,
+    uint64_t* __restrict__ ring_seq, uint64_t* __restrict__ ring_stats,
+    GpuExpertGroup* __restrict__ groups, GpuExpertGroup* __restrict__ subgroups,
+    int32_t* __restrict__ task_tok, float* __restrict__ task_wt,
+    int32_t* __restrict__ task_slot, int32_t* __restrict__ copy_hs,
+    int32_t* __restrict__ meta, uint64_t* __restrict__ policy_counts, int w2_col) {
+    if (threadIdx.x != 0) return;
+    __shared__ int32_t s_grp_phys[NC_VERIFY_MAX_TASKS];
+    __shared__ int32_t s_ring_exp[NC_VERIFY_MAX_STAGE];
+    __shared__ uint64_t s_ring_last[NC_VERIFY_MAX_STAGE];
+    __shared__ uint8_t s_pin[NC_VERIFY_MAX_STAGE];
+    __shared__ int32_t s_cold_local[NC_VERIFY_MAX_TASKS];
+    __shared__ int32_t s_cold_hs[NC_VERIFY_MAX_TASKS];
+    __shared__ int32_t s_cold_phys[NC_VERIFY_MAX_TASKS];
+    __shared__ uint8_t s_cold_state[NC_VERIFY_MAX_TASKS]; // 0 miss, 1 ring hit, 2 phase host
+    __shared__ int32_t s_a_tok[NC_VERIFY_MAX_TASKS];
+    __shared__ int32_t s_a_slot[NC_VERIFY_MAX_TASKS];
+    __shared__ int32_t s_a_wt[NC_VERIFY_MAX_TASKS];
+    __shared__ int32_t s_a_grp[NC_VERIFY_MAX_TASKS];
+    __shared__ float s_a_weight[NC_VERIFY_MAX_TASKS];
+
+    const int N = T * K;
+    for (int s = 0; s < stage && s < NC_VERIFY_MAX_STAGE; ++s) {
+        s_ring_exp[s] = use_ring ? ring_expert[s] : -1;
+        s_ring_last[s] = use_ring ? ring_last_use[s] : 0;
+        s_pin[s] = 0;
+        copy_hs[s] = -1;
+    }
+    uint64_t seq = use_ring ? ring_seq[0] : 0;
+    int ng = 0, nc = 0, na = 0;
+    int ring_hits = 0, ring_misses = 0, copies = 0, host_route = 0;
+    int resident_assign = 0;
+
+    for (int i = 0; i < N; ++i) {
+        const int e = topk_ids[i];
+        if (e < e0 || e >= e0 + local_E) continue;
+        const int local = e - e0;
+        if (policy_counts) policy_counts[(size_t)local] += 1;
+        const int tok = i / K;
+        const float wt = topk_wts[i];
+        const int enc = slot_map[local];
+        if (enc >= 0) {
+            int g = -1;
+            for (int u = 0; u < ng; ++u) if (s_grp_phys[u] == enc) { g = u; break; }
+            if (g < 0) { g = ng++; s_grp_phys[g] = enc; }
+            s_a_tok[na] = tok; s_a_slot[na] = i; s_a_grp[na] = g; s_a_weight[na] = wt;
+            ++na; ++resident_assign;
+        } else {
+            const int hs = -enc - 1;
+            int c = -1;
+            for (int u = 0; u < nc; ++u) if (s_cold_local[u] == local) { c = u; break; }
+            if (c < 0) {
+                c = nc++;
+                s_cold_local[c] = local;
+                s_cold_hs[c] = hs;
+            }
+            s_a_tok[na] = tok; s_a_slot[na] = i; s_a_grp[na] = -(c + 1); s_a_weight[na] = wt;
+            ++na;
+        }
+    }
+
+    // Pin every existing ring hit first so a later cold miss can never evict a
+    // live hit referenced elsewhere in this same verify window.
+    for (int c = 0; c < nc; ++c) {
+        const int local = s_cold_local[c];
+        const int hs = s_cold_hs[c];
+        s_cold_phys[c] = -(hs + 1);
+        s_cold_state[c] = 2; // phase-host / mapped-host default
+        if (use_ring) {
+            s_cold_state[c] = 0; // cold miss unless it hits an already-cached slot
+            for (int s = 0; s < stage; ++s) {
+                if (s_ring_exp[s] == local) {
+                    s_cold_state[c] = 1;
+                    s_pin[s] = 1;
+                    s_ring_last[s] = ++seq;
+                    s_cold_phys[c] = keep + s;
+                    ++ring_hits;
+                    break;
+                }
+            }
+        } else {
+            ++host_route;
+        }
+    }
+    for (int c = 0; c < nc; ++c) {
+        if (s_cold_state[c] != 0) continue;
+        const int local = s_cold_local[c];
+        const int hs = s_cold_hs[c];
+        ++ring_misses;
+        int victim = -1;
+        for (int s = 0; s < stage; ++s) {
+            if (!s_pin[s] && s_ring_exp[s] < 0) { victim = s; break; }
+        }
+        if (victim < 0) {
+            uint64_t best = ~0ULL;
+            for (int s = 0; s < stage; ++s) {
+                if (!s_pin[s] && s_ring_last[s] < best) {
+                    best = s_ring_last[s]; victim = s;
+                }
+            }
+        }
+        if (victim >= 0) {
+            s_pin[victim] = 1;
+            s_ring_exp[victim] = local;
+            s_ring_last[victim] = ++seq;
+            copy_hs[victim] = hs;
+            ++copies;
+            s_cold_phys[c] = keep + victim;
+        } else {
+            ++host_route;
+            s_cold_phys[c] = -(hs + 1);
+        }
+    }
+    for (int c = 0; c < nc; ++c) {
+        const int g = ng++;
+        s_grp_phys[g] = s_cold_phys[c];
+        for (int a = 0; a < na; ++a) {
+            if (s_a_grp[a] == -(c + 1)) s_a_grp[a] = g;
+        }
+    }
+
+    if (use_ring) {
+        for (int s = 0; s < stage; ++s) {
+            ring_expert[s] = s_ring_exp[s];
+            ring_last_use[s] = s_ring_last[s];
+        }
+        ring_seq[0] = seq;
+        if (ring_stats) {
+            ring_stats[0] += (uint64_t)ring_hits;
+            ring_stats[1] += (uint64_t)ring_misses;
+            ring_stats[2] += (uint64_t)copies;
+            ring_stats[3] += (uint64_t)copies * (uint64_t)eb_total;
+        }
+    }
+
+    int out = 0, nsub = 0;
+    for (int g = 0; g < ng; ++g) {
+        const int off = out;
+        int cnt = 0;
+        for (int a = 0; a < na; ++a) {
+            if (s_a_grp[a] != g) continue;
+            task_tok[out] = s_a_tok[a];
+            task_slot[out] = s_a_slot[a];
+            task_wt[out] = s_a_weight[a];
+            ++out; ++cnt;
+        }
+        const int phys = s_grp_phys[g];
+        const uint8_t* base = (phys >= 0)
+            ? expert_pool + (size_t)phys * eb_total
+            : host_spill + (size_t)(-phys - 1) * eb_total;
+        GpuExpertGroup grp;
+        grp.w1_packed = base;
+        grp.w1_scale  = base + off_s1;
+        grp.w2_packed = base + off_w2;
+        grp.w2_scale  = base + off_s2;
+        grp.tok_offset = off;
+        grp.count = cnt;
+        groups[g] = grp;
+        if (w2_col) {
+            for (int j = 0; j < cnt; j += 2) {
+                GpuExpertGroup sg = grp;
+                sg.tok_offset = off + j;
+                sg.count = (cnt - j >= 2) ? 2 : 1;
+                subgroups[nsub++] = sg;
+            }
+        }
+    }
+
+    meta[0] = ng;
+    meta[1] = out;
+    meta[2] = nsub;
+    meta[3] = nc;
+    meta[4] = ring_misses;
+    meta[5] = host_route;
+    meta[6] = ring_hits;
+    meta[7] = copies;
+    meta[8] = resident_assign;
+}
+
+void nc_verify_moe_plan_probe(
+    const int32_t* topk_ids, const float* topk_wts, const int32_t* slot_map,
+    int local_E, int e0, int T, int K,
+    const uint8_t* expert_pool, const uint8_t* host_spill,
+    size_t eb_total, size_t off_s1, size_t off_w2, size_t off_s2,
+    int use_ring, int keep, int stage,
+    int32_t* ring_expert, uint64_t* ring_last_use, uint64_t* ring_seq,
+    uint64_t* ring_stats, GpuExpertGroup* groups, GpuExpertGroup* subgroups,
+    int32_t* task_tok, float* task_wt, int32_t* task_slot,
+    int32_t* copy_hs, int32_t* meta, uint64_t* policy_counts,
+    int w2_col, cudaStream_t stream) {
+    k_verify_moe_plan<<<1, 32, 0, stream>>>(
+        topk_ids, topk_wts, slot_map, local_E, e0, T, K,
+        expert_pool, host_spill, eb_total, off_s1, off_w2, off_s2,
+        use_ring, keep, stage, ring_expert, ring_last_use, ring_seq, ring_stats,
+        groups, subgroups, task_tok, task_wt, task_slot, copy_hs, meta,
+        policy_counts, w2_col);
+}
+
+__global__ void __launch_bounds__(256, 2) k_verify_moe_copy(
+    const int32_t* __restrict__ copy_hs, const uint8_t* __restrict__ host_spill,
+    uint8_t* __restrict__ expert_pool, size_t eb_total, int keep, int stage, int blocks) {
+    const int s = (int)blockIdx.y;
+    if (s < 0 || s >= stage) return;
+    const int hs = copy_hs[s];
+    if (hs < 0) return;
+    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t nthreads = (size_t)blocks * blockDim.x;
+    const uint8_t* src = host_spill + (size_t)hs * eb_total;
+    uint8_t* dst = expert_pool + (size_t)(keep + s) * eb_total;
+    if ((eb_total & 15u) == 0) {
+        const size_t n16 = eb_total >> 4;
+        const uint4* s16 = reinterpret_cast<const uint4*>(src);
+        uint4* d16 = reinterpret_cast<uint4*>(dst);
+        for (size_t i = tid; i < n16; i += nthreads) d16[i] = s16[i];
+    } else {
+        for (size_t i = tid; i < eb_total; i += nthreads) dst[i] = src[i];
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_verify_batch(
+    const __nv_bfloat16* __restrict__ latent_in,
+    const GpuExpertGroup* __restrict__ groups, const int32_t* __restrict__ meta,
+    const int32_t* __restrict__ task_tok, const int32_t* __restrict__ task_slot,
+    const float* __restrict__ task_wt, __nv_bfloat16* __restrict__ inter_out,
+    int inter_dim, int latent_dim, float clamp_scale, float inv_clamp) {
+    const int ng = meta[0];
+    if (ng <= 0) return;
+    const int sub_wid = threadIdx.x >> 3;
+    const int sub_lane = threadIdx.x & 7;
+    const int row = (int)blockIdx.x * 16 + sub_wid;
+    if (row >= inter_dim) return;
+    const int n_blocks = latent_dim >> 5;
+    for (int gi = (int)blockIdx.y; gi < ng; gi += (int)gridDim.y) {
+        const GpuExpertGroup grp = groups[gi];
+        const int cnt = grp.count;
+        if (cnt <= 0) continue;
+        const int off = grp.tok_offset;
+        const uint4* wp = reinterpret_cast<const uint4*>(grp.w1_packed + (int64_t)row * (latent_dim >> 1));
+        const uint8_t* sp = grp.w1_scale + (int64_t)row * n_blocks;
+        float acc[NC_VERIFY_MAX_T];
+        #pragma unroll
+        for (int m = 0; m < NC_VERIFY_MAX_T; ++m) acc[m] = 0.0f;
+        for (int blk = sub_lane; blk < n_blocks; blk += 8) {
+            const uint4 wv = nc_ld_cs_u4(wp + blk);
+            const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
+            #pragma unroll
+            for (int m = 0; m < NC_VERIFY_MAX_T; ++m) {
+                if (m >= cnt) break;
+                const int tok = task_tok[off + m];
+                const uint4* xp = reinterpret_cast<const uint4*>(latent_in + (int64_t)tok * latent_dim);
+                acc[m] += dot32_mxfp4_bf16(wv, sc_half, xp + (blk << 2));
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NC_VERIFY_MAX_T; ++m) {
+            if (m >= cnt) break;
+            float s = acc[m];
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
+            if (sub_lane == 0) {
+                const int ts = task_slot[off + m];
+                inter_out[(int64_t)ts * inter_dim + row] =
+                    nc_f32_to_bf16_dev(d_clamped_relu2(s, clamp_scale, inv_clamp));
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32) k_mxfp4_w2_col_quant_verify(
+    const __nv_bfloat16* __restrict__ inter_in, uint8_t* __restrict__ hq,
+    const int32_t* __restrict__ meta, const int32_t* __restrict__ task_slot) {
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+    const int b = (int)blockIdx.x;
+    if (b >= 128) return;
+    const int na = meta[1];
+    const int lane = threadIdx.x & 31;
+    for (int a = (int)blockIdx.y; a < na; a += (int)gridDim.y) {
+        const int task = task_slot[a];
+        const float v = fmaxf(nc_bf16_to_f32_dev(__ldg(inter_in + (size_t)task * 4096u + (size_t)b * 32u + lane)), 0.0f);
+        float amax = v;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+        int q = 0;
+        if (scale > 0.0f) q = max(0, min(127, __float2int_rn(v / scale)));
+        uint8_t* h = hq + ((size_t)task * 128u + (size_t)b) * 36u;
+        if (lane == 0) {
+            const __half hs = __float2half_rn(scale);
+            uint16_t hb = 0;
+            __builtin_memcpy(&hb, &hs, 2);
+            *reinterpret_cast<uint16_t*>(h) = hb;
+            *reinterpret_cast<uint16_t*>(h + 2) = 0;
+        }
+        h[4 + lane] = (uint8_t)q;
+    }
+#else
+    (void)inter_in; (void)hq; (void)meta; (void)task_slot;
+#endif
+}
+
+__global__ void __launch_bounds__(1024) k_mxfp4_w2_accum_col_verify2(
+    const uint8_t* __restrict__ hq, const GpuExpertGroup* __restrict__ subgroups,
+    const int32_t* __restrict__ meta, const int32_t* __restrict__ task_slot,
+    const float* __restrict__ task_wt, float* __restrict__ partials,
+    int latent_dim, int inter_dim) {
+#if defined(STRATA_USE_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__))
+    constexpr int kCells = 128, kCell = 2176, kStripe = 128;
+    __shared__ float part[128 * 32];
+    const int nsg = meta[2];
+    if (nsg <= 0) return;
+    const int stripe = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int lane = tid & 31;
+    const bool top = lane >= 16;
+    const int d4 = 4 * (lane & 15);
+    const int half = (lane >> 4) * 64;
+    for (int gi = (int)blockIdx.y; gi < nsg; gi += (int)gridDim.y) {
+        const GpuExpertGroup grp = subgroups[gi];
+        const int cnt = grp.count;
+        if (cnt <= 0) continue;
+        const int off = grp.tok_offset;
+        const uint8_t* w = grp.w2_packed + (size_t)stripe * kCells * kCell;
+        const uint32_t* const base = reinterpret_cast<const uint32_t*>(w + d4);
+        int task[2];
+        float wt[2];
+        const uint8_t* hqrow[2];
+        for (int m = 0; m < cnt; ++m) {
+            task[m] = task_slot[off + m];
+            wt[m] = task_wt[off + m];
+            hqrow[m] = hq + (size_t)task[m] * 128u * 36u;
+        }
+        float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+        for (int i = 0; i < 4; ++i) {
+            const int b = wave * 4 + i;
+            const uint32_t* q4[2];
+            float sa[2];
+            uint32_t rmask[2];
+            uint32_t union_mask = 0;
+            for (int m = 0; m < cnt; ++m) {
+                const uint8_t* h = hqrow[m] + (size_t)b * 36u;
+                const uint16_t hb = *reinterpret_cast<const uint16_t*>(h);
+                sa[m] = __half2float(__ushort_as_half(hb));
+                q4[m] = reinterpret_cast<const uint32_t*>(h + 4);
+                uint32_t mk = 0;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) mk |= w2col_nz_bytes(q4[m][k]) << (4 * k);
+                rmask[m] = mk;
+                union_mask |= mk;
+            }
+            if (union_mask == 0) continue;
+            const uint32_t* const cell = base + (size_t)b * (kCell / 4);
+            const uint32_t s0 = cell[0], s1 = cell[16];
+            int sum[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
+            uint32_t mleft = union_mask;
+            while (mleft != 0) {
+                const int first = __builtin_ctz(mleft);
+                uint32_t x[2][4];
+                uint32_t code[2][2] = {{0u, 0u}, {0u, 0u}};
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const bool on = mleft != 0;
+                    const int c = on ? __builtin_ctz(mleft) : first;
+                    if (on) mleft &= mleft - 1u;
+                    x[k >> 2][k & 3] = cell[32 + 16 * c];
+                    if (on) {
+                        for (int m = 0; m < cnt; ++m) {
+                            if ((rmask[m] >> c) & 1u) {
+                                const uint32_t qb = (q4[m][c >> 2] >> (8 * (c & 3))) & 255u;
+                                code[m][k >> 2] |= qb << (8 * (k & 3));
+                            }
+                        }
+                    }
+                }
+                for (int p = 0; p < 2; ++p) {
+                    const uint32_t a0 = __builtin_amdgcn_perm(x[p][1], x[p][0], 0x05010400u);
+                    const uint32_t a1 = __builtin_amdgcn_perm(x[p][1], x[p][0], 0x07030602u);
+                    const uint32_t b0_ = __builtin_amdgcn_perm(x[p][3], x[p][2], 0x05010400u);
+                    const uint32_t b1_ = __builtin_amdgcn_perm(x[p][3], x[p][2], 0x07030602u);
+                    const uint32_t r[4] = {__builtin_amdgcn_perm(b0_, a0, 0x05040100u),
+                                           __builtin_amdgcn_perm(b0_, a0, 0x07060302u),
+                                           __builtin_amdgcn_perm(b1_, a1, 0x05040100u),
+                                           __builtin_amdgcn_perm(b1_, a1, 0x07060302u)};
+                    uint32_t four[4];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) four[j] = w2col_twice(r[j] >> (top ? 4 : 0));
+                    for (int m = 0; m < cnt; ++m) {
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            sum[m][j] = __builtin_amdgcn_sudot4(true, four[j], true, code[m][p], sum[m][j], false);
+                        }
+                    }
+                }
+            }
+            for (int m = 0; m < cnt; ++m) {
+                if (rmask[m] == 0) continue;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int ex = (int)(((top ? s1 : s0) >> (8 * (j & 3))) & 255u) - 128;
+                    acc[m][j] = fmaf(__builtin_amdgcn_ldexpf((float)sum[m][j], ex), sa[m], acc[m][j]);
+                }
+            }
+        }
+        for (int m = 0; m < cnt; ++m) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) part[(half + d4 + j) * 32 + wave] = acc[m][j];
+            __syncthreads();
+            if (tid < 128) {
+                float s[32];
+                #pragma unroll
+                for (int k = 0; k < 32; ++k) s[k] = part[tid * 32 + k];
+                #pragma unroll
+                for (int k = 16; k > 0; k >>= 1)
+                    #pragma unroll
+                    for (int j = 0; j < k; ++j) s[j] += s[j + k];
+                const int row = stripe * 128 + tid;
+                partials[(size_t)task[m] * (size_t)latent_dim + row] = s[0] * wt[m];
+            }
+            __syncthreads();
+        }
+    }
+#else
+    (void)hq; (void)subgroups; (void)meta; (void)task_slot; (void)task_wt; (void)partials;
+    (void)latent_dim; (void)inter_dim;
+#endif
+}
+
+__global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_row_verify(
+    const __nv_bfloat16* __restrict__ inter_in,
+    const GpuExpertGroup* __restrict__ groups, const int32_t* __restrict__ meta,
+    const int32_t* __restrict__ task_slot, const float* __restrict__ task_wt,
+    float* __restrict__ partials, int latent_dim, int inter_dim) {
+    const int ng = meta[0];
+    if (ng <= 0) return;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 4 + wid;
+    if (row >= latent_dim) return;
+    const int n_blocks = inter_dim >> 5;
+    for (int gi = (int)blockIdx.y; gi < ng; gi += (int)gridDim.y) {
+        const GpuExpertGroup grp = groups[gi];
+        const int cnt = grp.count;
+        if (cnt <= 0) continue;
+        const int off = grp.tok_offset;
+        const uint4* wp = reinterpret_cast<const uint4*>(grp.w2_packed + (int64_t)row * (inter_dim >> 1));
+        const uint8_t* sp = grp.w2_scale + (int64_t)row * n_blocks;
+        float acc[NC_VERIFY_MAX_T];
+        #pragma unroll
+        for (int m = 0; m < NC_VERIFY_MAX_T; ++m) acc[m] = 0.0f;
+        for (int blk = lane; blk < n_blocks; blk += 32) {
+            const uint4 wv = nc_ld_cs_u4(wp + blk);
+            const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
+            #pragma unroll
+            for (int m = 0; m < NC_VERIFY_MAX_T; ++m) {
+                if (m >= cnt) break;
+                const int ts = task_slot[off + m];
+                const uint4* xp = reinterpret_cast<const uint4*>(inter_in + (int64_t)ts * inter_dim);
+                acc[m] += dot32_mxfp4_bf16(wv, sc_half, xp + (blk << 2));
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NC_VERIFY_MAX_T; ++m) {
+            if (m >= cnt) break;
+            const float s = warp_reduce_sum(acc[m]);
+            if (lane == 0) {
+                const int ts = task_slot[off + m];
+                partials[(size_t)ts * (size_t)latent_dim + row] = s * task_wt[off + m];
+            }
+        }
+    }
+}
+
+__global__ void k_verify_reduce_partials(
+    const float* __restrict__ partials, int K, int latent_dim,
+    float* __restrict__ latent_accum, int T) {
+    const int row = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = (int)blockIdx.y;
+    if (row >= latent_dim || t >= T) return;
+    float s = 0.0f;
+    const float* p = partials + (size_t)t * (size_t)K * (size_t)latent_dim + row;
+    for (int k = 0; k < K; ++k) s += p[(size_t)k * (size_t)latent_dim];
+    latent_accum[(size_t)t * (size_t)latent_dim + row] = s;
+}
+
+void nc_mxfp4_experts_gpu_verify_direct(
+    const __nv_bfloat16* latent_in,
+    const uint8_t* d_expert_pool,
+    size_t eb_total, size_t off_s1, size_t off_w2, size_t off_s2,
+    const int32_t* d_topk_ids, const float* d_topk_wts,
+    __nv_bfloat16* inter_scratch, float* latent_accum,
+    const int32_t* d_slot_map, int exp_start, int local_E,
+    int T, int K, int latent_dim, int inter_dim, float clamp_scale,
+    int use_ring, int keep, int stage,
+    int32_t* d_ring_expert, uint64_t* d_ring_last_use, uint64_t* d_ring_seq,
+    uint64_t* d_ring_stats, const uint8_t* host_spill,
+    GpuExpertGroup* d_groups, GpuExpertGroup* d_subgroups,
+    int32_t* d_task_tok, float* d_task_wt, int32_t* d_task_slot,
+    int32_t* d_copy_hs, int32_t* d_meta,
+    float* d_partials, uint8_t* d_hq,
+    uint64_t* policy_counts, bool w2_col, cudaStream_t stream) {
+    if (T <= 0 || K <= 0 || T * K > NC_VERIFY_MAX_TASKS || stage <= 0 || stage > NC_VERIFY_MAX_STAGE ||
+        latent_dim != 768 || inter_dim != 4096) return;
+    const int N = T * K;
+    k_verify_moe_plan<<<1, 32, 0, stream>>>(
+        d_topk_ids, d_topk_wts, d_slot_map, local_E, exp_start, T, K,
+        d_expert_pool, host_spill, eb_total, off_s1, off_w2, off_s2,
+        use_ring, keep, stage,
+        d_ring_expert, d_ring_last_use, d_ring_seq, d_ring_stats,
+        d_groups, d_subgroups, d_task_tok, d_task_wt, d_task_slot,
+        d_copy_hs, d_meta, policy_counts, w2_col ? 1 : 0);
+    if (use_ring) {
+        const int blocks = 32;
+        k_verify_moe_copy<<<dim3(blocks, stage), 256, 0, stream>>>(
+            d_copy_hs, host_spill, const_cast<uint8_t*>(d_expert_pool), eb_total, keep, stage, blocks);
+    }
+    const int gy = std::max(1, std::min(N, 24));
+    dim3 g1((unsigned)((inter_dim + 15) / 16), (unsigned)gy);
+    k_mxfp4_w1_act_verify_batch<<<g1, 128, 0, stream>>>(
+        latent_in, d_groups, d_meta, d_task_tok, d_task_slot, d_task_wt,
+        inter_scratch, inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
+    cudaMemsetAsync(d_partials, 0, (size_t)N * (size_t)latent_dim * sizeof(float), stream);
+    if (w2_col) {
+        dim3 gq(128u, (unsigned)gy);
+        k_mxfp4_w2_col_quant_verify<<<gq, 32, 0, stream>>>(
+            inter_scratch, d_hq, d_meta, d_task_slot);
+        dim3 gc((unsigned)(latent_dim / 128), (unsigned)gy);
+        k_mxfp4_w2_accum_col_verify2<<<gc, 1024, 0, stream>>>(
+            d_hq, d_subgroups, d_meta, d_task_slot, d_task_wt, d_partials,
+            latent_dim, inter_dim);
+    } else {
+        dim3 gr((unsigned)((latent_dim + 3) / 4), (unsigned)gy);
+        k_mxfp4_w2_accum_row_verify<<<gr, 128, 0, stream>>>(
+            inter_scratch, d_groups, d_meta, d_task_slot, d_task_wt, d_partials,
+            latent_dim, inter_dim);
+    }
+    dim3 grd((unsigned)((latent_dim + 255) / 256), (unsigned)T);
+    k_verify_reduce_partials<<<grd, 256, 0, stream>>>(
+        d_partials, K, latent_dim, latent_accum, T);
+}
+
 __global__ void __launch_bounds__(128, 4) k_quant_bf16_to_draft_q4(
     const __nv_bfloat16* __restrict__ W,
     uint8_t* __restrict__ W_q4,
