@@ -1,0 +1,18 @@
+Hello, world!
+  leading and trailing  
+def f(x):`treturn x  # comment
+Привет, мир! Это тест токенизатора.
+你好，世界
+مرحبا بالعالم
+😀🚀🇺🇸
+é́ combining
+1234567890
+MixedCASE_and-dashes
+[THINK]internal reasoning[/THINK]34236
+Use [THINK] tokens and [INST] markers.
+The quick brown fox jumps over the lazy dog.
+{"key": [1, 2, 3], "nested": {"x": true, "y": null}}
+    indented    spaces    and`ttabs`t
+Version 11.5: 59,214,119,810 bytes; 0xDEADBEEF; 3.14159265
+naïve café résumé — math: 2+2=4, a²+b²=c²
+a  b   c    d

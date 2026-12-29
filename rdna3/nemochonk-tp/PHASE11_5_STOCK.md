@@ -1,9 +1,9 @@
 # Phase 11.5 — original stock Mistral 5 Nano Basalt pack on native Strata
 
-Status: implementation, first real-stack correctness gate, MTP plain/v9 load checks,
-Uncensored A/C regression, CTest (16/16), stock benchmark matrix (prose/JSON/
-multi-turn/sustained 256/six write tasks/Hamburg 32K) and manifest/hash/health checks
-completed on the original
+Status: implementation, real-stack correctness gate including per-step logits/KL vs
+Krater, MTP plain/v9 load checks, Uncensored A/C regression, CTest (16/16), stock
+benchmark matrix (prose/JSON/multi-turn/sustained 256/six write tasks/Hamburg 32K)
+and manifest/hash/health checks completed on the original
 `D:\LLM\Strata\Strata-rdna3` checkout (branch `perf/nemochonk-phase`, implementation
 commit `3effc7a8`, base `c0b1314c`).  Production services were not started; the existing
 Uncensored deployment files were only read.  Measurements are kept on the server under
@@ -155,11 +155,47 @@ Strata stock C  off:     identical token IDs to A (same SHA-256 of ids file: 05e
 The first eight greedy IDs agree exactly with Krater; Strata continues coherently.
 All mapped tensor values were checked against the existing Uncensored GGUF (same base
 geometry): norms/convolution/normalization F32 values exact, experts byte-identical,
-dense MXFP8 vs Q8 correlations 0.9993–0.99999, router exact.  Logit/KL tables against
-Krater were not produced in this pass (Krater's Mistral adapter accepted but did not
-emit residual/logit files for these flags); this is a remaining validation gap, not a
-claimed pass.  The real-stack gate here is exact greedy-token agreement plus tensor
-value inspection.
+dense MXFP8 vs Q8 correlations 0.9993–0.99999, router exact.
+
+### 3.1 Per-step logit / KL parity against Krater
+
+Krater `--diag-logits PATH` (Mistral5 already had this diagnostic; no Krater code was
+modified) wrote 8 × 262,144 F32 rows for the same prompt/gen (`--max-new 8 --spec 0
+--suffix-draft 0 --kv fp8`, one GPU).  Strata `STRATA_NC_ENABLE_LOGIT_CAPTURE=1
+STRATA_NC_LOGIT_CAPTURE_PATH=...` wrote `NCLOGIT1` records (rank-major halves
+reassembled to full vocab); both runs emitted identical eight token IDs.  Metrics are
+in `results-opt/phase11_5_stock/logits/compare_{A,C}_vs_krater.json`; script
+`tools/phase11/phase11_5_compare_logits.py`.
+
+| run (8 rows: prompt pos 5, then decoded pos 6–12) | top-1 match | mean KL(Krater→Strata) nats | mean KL(Strata→Krater) nats | mean logit RMSE | mean logit correlation | top-5 / top-10 / top-32 / top-100 overlap |
+|---|---:|---:|---:|---:|---:|---|
+| Strata profile A (Dense Q4, BF16 KV) | 8/8 | 0.04183 | 0.04470 | 0.5294 | 0.96805 | 36/40, 70/80, 220/256, 690/800 |
+| Strata profile C (Dense Q4, col W2, BF16 KV) | 8/8 | 0.04303 | 0.04759 | 0.5366 | 0.96809 | 36/40, 70/80, 220/256, 690/800 |
+
+Per-row top-1 is the same token at every position; the residual distribution shift
+(≈0.04 nats, logit RMSE ≈0.5) is consistent with profile A/C's documented Dense Q4
+weight quantization (and Krater's FP8 KV) rather than a wrong tensor mapping.  A
+diagnostic-only BF16-dense prefill run (not one of the supported A/C profiles) gave
+row 0 KL(Krater→Strata)=0.0004 nats, RMSE=0.0409, corr=0.99981, top-32 30/32,
+top-100 100/100, confirming the mapped weights/prefill math are very close to Krater.
+That out-of-profile run then decoded incoherently after the first token (the direct
+BF16 dense decode path is not validated here and is not used by profiles A/C); this is
+recorded as an observation, not a claimed supported mode.
+
+### 3.2 Tokenizer parity (plain encoder, type-4 and Unicode/code cases)
+
+`tools/phase11/phase11_5_tok_dump.cpp` compiles CPU-only against `nc_tekken.hpp` and
+loads `TekkenTokenizer::load_auto` directly from the Basalt pack (no GPU/engine load);
+`tools/phase11/phase11_5_tok_krater.py` runs Krater's reference
+`tools/tokenizer.py:Tokenizer.from_metadata` on the same pack metadata.  Corpus
+`phase11_5_tok_corpus.txt` (18 lines) covers plain English, leading/trailing/multiple
+spaces and tabs, code with punctuation/comments, Russian, Chinese, Arabic, emoji,
+combining marks, digit runs, mixed case, large/decimal/hex numbers, JSON, accented
+text, and literal type-4 `[THINK]` / `[/THINK]` tokens.  **All 18 lines produced
+byte-identical ID sequences** (`logits/tok_strata_ids.txt` vs
+`logits/tok_krater_ids.txt`; `diff` empty, exit 0).  CLI prompts add BOS once in
+Strata exactly as the six-ID Krater parity prompt demonstrates.  Chat-template
+rendering/system/reasoning prompts were not separately diffed in this pass.
 
 ## 4. Existing Uncensored regression and MTP
 
@@ -305,9 +341,49 @@ Both Hamburg runs emitted EOS after 68 generated tokens; output SHA-256 prefix
 tags present; final numeric answer exact).  Auto5s acceptance on this easy extraction
 is 100% (9/9), +25.8% decode and −17.0% request time vs off; the second run's faster
 prefill is also affected by page cache/order, so treat prefill delta as warm-cache.
-Hamburg at 64K was not attempted in this pass (32K fit and passed first).
 
-### 5.7 CTest and build checks
+#### Hamburg 24,287 at ctx 65536 (BF16 KV, chunk 8192)
+
+Two spill settings were tried.  With the 32K settings (`spill=64 stage=16`) the off
+run fit and passed (load 61.45 s, prefill 5.217 s = 4655.37 tok/s, decode 92.61 tok/s,
+request 5940.48 ms, wall 70.70 s, output SHA `64f7d88094…`, final `34236`), but
+**auto5s hit `cudaMalloc(816 MiB) failed ... out of memory` during load**; the engine
+auto-retried with chunk 128 (dense 1.39 GiB, kv+scratch 0.78, EP 18.93 GiB/rank) and
+the degraded run took prefill 29.908 s / request 30463.9 ms / wall 167.86 s (decode
+120.56 tok/s, accept 10/11, final still `34236`, output SHA `ef6388de2f…`, different
+greedy wording).  That is a fallback result, not a clean 64K auto5s comparison.
+
+Re-run with `spill=80 stage=16` at the same ctx/chunk (clean 64K fit, no OOM/retry):
+
+| config (64K, spill80) | load_s | internal prefill s (tok/s) | decode tok/s (gen 68) | accept (n/draft) | request ms | wall_s | allocations per rank | output |
+|---|---:|---|---:|---:|---:|---:|---|---|
+| off | 62.91 | 5.340 (4548.04) | 96.48 | — | 6158.94 | 73.12 | dense 1.23 GiB, kv+scratch 2.97 GiB, EP=[0..256)/[256..512) 16.73 GiB | SHA `17241de60d…`, final `34236` |
+| auto5s | 63.38 | 5.561 (4367.46) | 113.25 | 8/9 (88.9%) | 6258.46 | 73.72 | dense 1.76 GiB, kv+scratch 3.08 GiB, EP=[0..256)/[256..512) 17.53 GiB | same SHA/answer as off |
+
+At 64K clean fit, both runs emit EOS at 68 generated tokens, produce token-identical
+greedy output and the strict final number `34236`.  Auto5s improves decode throughput
+by +17.4% (113.25 vs 96.48) but its longer prefill/overhead makes request time +1.6%
+(6258 vs 6159 ms) in this single pair; wall is effectively tied (+0.8%).  Note the
+64K greedy reasoning wording differs from the 32K runs (different context/spill
+allocation changes near-tie picks); each off/auto5s pair inside a fixed setting is
+token-identical.
+
+### 5.7 Host peak RSS (representative finalists)
+
+`/usr/bin/time -v` captured the whole engine process (both ranks share one host
+process) on the profile-C english128 workload with the same settings as §5.1
+(`results-opt/phase11_5_stock/rss/`):
+
+| config | wall clock (s) | max RSS (KiB) | ≈ GiB | delta vs off | decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| off | 61.94 | 11,165,400 | 10.648 | — | 149.51 |
+| plain MTP d3 | 63.47 | 11,184,248 | 10.666 | +0.018 GiB | 160.79 |
+| v9 auto5s | 63.68 | 11,286,224 | 10.763 | +0.115 GiB | 151.22 |
+
+All exit 0; MTP acceptance matches §5.1 (plain 67/180, auto5s 41/99).  This is the
+full process peak RSS for one pair of GPUs; it is not a per-rank figure.
+
+### 5.8 CTest and build checks
 
 `ctest --output-on-failure -j1` in the server build: **16/16 passed**, 0 failed,
 5.19 s test time; includes new `nc_basalt_test` and the existing GPU tests
@@ -332,9 +408,11 @@ Strata A/B tables.  Prior Krater server/v9 published results remain in
 
 ## 6. Limitations and next steps
 
-- No Krater logits/KL table in this pass (greedy-token and tensor-value gates only).
-  The first 8 greedy tokens match exactly for one deterministic prompt; broader prompt
-  parity and numeric logit tolerance remain untested.
+- Krater logits/KL parity is now measured on one deterministic prompt (8 rows per
+  profile, §3.1: top-1 8/8, mean KL ≈0.042–0.048 nats, RMSE ≈0.53).  Broader prompt
+  parity is still untested.  A diagnostic BF16-dense direct run matched Krater on
+  prefill row 0 but decoded incoherently; supported profile A/C runs use Dense Q4 and
+  pass; no claim is made for a non-quantized dense profile.
 - Three alternating fresh-process rounds were run for the profile-C english128
   finalists (off, plain MTP d3, v9 auto5s; §5.1).  All other configs/workloads were a
   single fresh-process pair (`--pairs 1`); decode differences of a few percent there
@@ -342,21 +420,30 @@ Strata A/B tables.  Prior Krater server/v9 published results remain in
   larger effects (JSON v9 +24–29%, writes edit +20%, Hamburg +26%) as directional
   evidence and repeat those finalists with alternating rounds before claiming precise
   gains.  No warm/cold-prefix matrix beyond Hamburg's warm second run was measured.
-  Total: 12 result files, 42 completed fresh-process runs in
-  `results-opt/phase11_5_stock/`.
-- Uncensored was not run with the exact same v9 draft weights: its existing v10 GGUF
-  is a separate reference and the stock v9 sidecar overlays the stock Basalt pack's
-  own draft experts/router/indexer; this is an explicit draft-weight confound.  Its
-  off/A/C regression was checked, but no new Uncensored draft A/B was run in this pass.
+  Total: 14 result files, 46 completed fresh-process runs in
+  `results-opt/phase11_5_stock/` (plus the RSS, logits and tokenizer artifacts).
+- Uncensored was not run with the exact same v9 draft weights.  This was verified,
+  not assumed: the existing `NemoChonk-MTP-EAGLE3-rawbf16.gguf` export differs from
+  the stock v9 sidecar on every 16 dense tensors (correlations 0.998–0.9996, but
+  maxdiff up to 0.02–0.19; `mtp.fuse` corr 0.99964 vs v10's 0.8546) and its
+  router-bias/indexer/expert tensors differ from the stock pack's missing entries
+  resolved from bank 28 (first expert raw bytes not equal; indexer/router maxdiff up
+  to 0.4–1.2).  Building the exact stock v9 draft over Uncensored would therefore
+  require target-specific missing router/indexer/experts, which are not available
+  without export/training; the v10 reference remains a draft-weight confound.  Its
+  off/A/C regression was checked, but no new Uncensored draft A/B was run.
 - All measured runs use 2× RX 7900 XTX TP2/EP2, BF16 KV; Krater reference is one GPU
   with fp8/int8 KV, so absolute tokens/s are different hardware/configuration and only
   matched Strata targets are compared as A/B.
-- Host RSS was not instrumented in this pass; only engine allocation logs (dense,
-  kv+scratch, EP) are reported.  Sampled six-write outputs differ in hash from off and
-  were not semantically graded or compared token-by-token to Krater.
-- 64K context was not attempted; only 32K Hamburg fit/passed.  HTTP/OpenAI-compatible
-  localhost endpoint, prompt tokenizer cross-check against Krater beyond the shared
-  six IDs, and MTP per-tap/draft-recursion numeric tests were not completed.
+- Host peak RSS was measured for the three profile-C english128 finalists (§5.7:
+  10.65–10.76 GiB whole process); other workloads/spill settings, including 64K, were
+  not RSS-instrumented.  Sampled six-write outputs differ in hash from off and were
+  not semantically graded or compared token-by-token to Krater.
+- 64K context was tested: clean fit/pass with spill80 (table in §5.5); spill64 OOMs
+  auto5s and falls back to chunk128, documented above.  HTTP/OpenAI-compatible
+  localhost endpoint, full chat-template/render cross-check against Krater (only
+  plain encoder parity is reported below), and MTP per-tap/draft-recursion numeric
+  tests were not completed.
 - Implementation source is clean: temporary Basalt debug instrumentation in
   `nc_engine.cu`/`nc_engine_tp.inc` was removed before the final build; only the new
   adapter/tests/inspection tool and the documented small edits remain.
@@ -392,3 +479,23 @@ STRATA_NC_EAGLE3=1 STRATA_NC_VERIFY_DIRECT=1 ... ./strata-nemochonk-pr <same arg
 Benchmark harness: `tools/phase11/phase11_5_stock_bench.py` (adapted from the Phase
 11.4 runner; variants `off`, `plain`, `d2/d3`, `auto5`, `auto5s`; one fresh process per
 measurement).  Reproducible manifest: `tools/phase11/phase11_5_stock_manifest.sh`.
+
+```bash
+# Numeric logits vs Krater (Krater already supports --diag-logits)
+# Krater: ... --tokens 1,2599,9056,1398,10188,1460 --max-new 8 --spec 0 --suffix-draft 0 \
+#          --kv fp8 --diag-logits krater_stock_logits.bin
+STRATA_NC_ENABLE_LOGIT_CAPTURE=1 STRATA_NC_LOGIT_CAPTURE_PATH=strata_A_8rows.bin \
+  .../strata-nemochonk-pr <profile A off args> --gen 8
+python3 tools/phase11/phase11_5_compare_logits.py \
+  --krater krater_stock_logits.bin --strata strata_A_8rows.bin
+
+# CPU tokenizer parity (no GPU)
+g++ -O2 -std=c++17 -Iengine/src/nemochonk tools/phase11/phase11_5_tok_dump.cpp -o nc_tok_dump
+./nc_tok_dump PACK tools/phase11/phase11_5_tok_corpus.txt > tok_strata_ids.txt
+/home/decode/AI/.venv-strata/bin/python tools/phase11/phase11_5_tok_krater.py \
+  --pack PACK --corpus tools/phase11/phase11_5_tok_corpus.txt > tok_krater_ids.txt
+diff -u tok_krater_ids.txt tok_strata_ids.txt
+
+# 64K Hamburg clean fit: add --ctx 65536 --spill 80 --stage 16 with phase-resident config
+# (spill64 fits off but auto5s falls back to chunk128 after the documented OOM retry).
+```
