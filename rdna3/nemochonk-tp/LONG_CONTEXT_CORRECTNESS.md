@@ -158,3 +158,34 @@ Final binary `aab05988…` (`commit 2474965b` + later doc commit):
   teacher-forced checkpoint sweep were **not completed** in this session;
   those are explicit Phase 10 work items. Existing 890-position suite includes
   long-context_amber (259 positions), plus staged retrieval up to 24,287.
+
+## 7. Phase 10 long-context checkpoint sweep (completed)
+
+Four deterministic prompts were tokenized with the real Tekken tokenizer via
+the count-only helper and captured in one teacher-forced process per binary
+(chunk4096, ctx32768, phase-resident spill40/stage12, GPU plan, same env for
+reference/candidate). Prefixes/forced positions: 8176/16 (8K), 16368/16
+(16K), 24272/26 (24K crossing 24,287), 32720/31 (32K), total 89 positions
+near each prefix boundary; prompt token totals [8193,16385,24299,32752].
+
+Results (`results-opt/phase10/longctx_num2/`):
+- Phase10 A BF16 vs frozen Phase9 A: top-1/5/10 100%, KL both directions and
+  max abs/CE/perplexity deltas all **exactly 0.0** (bitwise identical).
+- Phase10 C BF16 vs frozen Phase9 C: top-1/5/10 100%, all deltas **0.0**.
+- Phase10 C vs A: top-1 100% (89/89), top5 mean0.8809/top10 0.9056, KL A->C
+  mean0.002468/p95 0.004691/p99 0.050656/max0.084435, C->A mean0.002530/
+  max0.093449, sym mean0.004998/p95 0.010829/p99 0.123705/max0.177884, abs
+  mean0.2817/max9.221, CE delta -0.008594, perplexity 2.235968->2.216835.
+- Q8_0 C vs BF16 C: top-1 100%, top5 0.8989/top10 0.8955, KL BF16->Q8
+  mean0.002842/p95 0.005910/p99 0.072455/max0.130713, Q8->BF16 mean0.002548/
+  max0.089550, sym mean0.005390/p95 0.010231/p99 0.144424/max0.220264, abs
+  mean0.3047/max7.745, CE +0.001604, perplexity 2.216835->2.220394.
+- Q8 WMMA unit parity vs scalar Q8 (T32 sparse): maxabs0.0004883, meanabs
+  1.857e-5, nondeterminism0. Exact indexer dispatch tests: 0 bit mismatches
+  for KPG 2/4/8/16/32.
+
+Teacher-forced runs did not yet capture greedy/sampled generation on those
+long synthetic prompts; strict Hamburg H=34236 under both BF16/Q8 and staged
+retrieval results are reported in PHASE10_BENCHMARKS.md. Layer-level
+localization of the first tiny KL divergence is not implemented; first
+top-1 divergence none occurred at these 89 positions.

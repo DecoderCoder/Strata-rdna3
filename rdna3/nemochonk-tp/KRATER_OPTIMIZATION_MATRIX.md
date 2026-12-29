@@ -415,3 +415,22 @@ Spend the next engineering effort where the measured 1K chunk-256 prefill time i
   99.4382%, mean KL0.003145, ppl +0.00606; CTest12/12. Full 8k–32k
   checkpoints, matched client TTFT, Krater six-task final rerun, decode
   ≥185 tok/s and phase<200 ms remain open Phase 10 work.
+
+## Phase 10 status (final base-engine optimization)
+
+- **Kept / added**: profiles A/C selection, per-step instrumentation, tracked
+  scratch-release polling (transition ~111 ms, below 200 and 150 stretch),
+  exact T=1 indexer CTA dispatch (64 keys/CTA; isolated 2.69x faster scores),
+  compact split-attention scratch (-62.5 MiB/GPU), Q8 KV evaluation and
+  opt-in Q8 WMMA prototype (tested, slower; not default).
+- **Validated**: long-context 8K/16K/24K/32K teacher-forced checkpoints
+  (89 positions): Phase10 A == Phase9 A and C == Phase9 C bitwise; Q8 top-1
+  100% with small KL/perplexity delta. CTest 12/12. Full matrices/retrieval/
+  client TTFT recorded in PHASE10_BENCHMARKS.md.
+- **Krater comparison**: still different hardware/config (our TP2, MTP off,
+  BF16 KV baseline vs Krater single-GPU MTP-on). No direct claim from
+  published figures; matched local Krater-compatible probe results are in
+  KRATER_COMPARISON.md and PHASE10_BENCHMARKS.md.
+- **Stretch items not reached**: raw decode 190/200, 24K steady 160-175,
+  prefill 5500. Kept documented, not additional prerequisite phases; Phase11
+  (MTP/EAGLE-3) is next.

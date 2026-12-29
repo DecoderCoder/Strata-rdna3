@@ -239,3 +239,49 @@ were ported after that validation; the standalone CMake build was re-run success
 from the fork branch after the port. Production remains on BF16 KV, chunk 128, MTP off.
 The earlier pinned-host KV probe slowed prefill by about 16%. This fork now includes
 optional paged host KV and a compact indexer. Both stay off in the resident example.
+
+### Phase 10 native base-engine results (2026-12-29)
+
+Final dedicated base-engine optimization phase; MTP/EAGLE-3 stayed off and
+Phase 11 is the next development phase. Hardware/ROCm same as Phase 9. Two
+supported profiles: `--profile A` (exact scalar BF16 attention, row-major W2,
+BF16 W1/intermediate/KV, Dense Q4 WMMA v2) and `--profile C` (WMMA BF16
+attention hi+lo, column-major W2, Q8 column decode, BF16 W1/KV, Dense Q4 v2).
+B/F remain diagnostic env recipes only; see RUNTIME_PROFILES.md.
+
+3 alternating pairs, Hamburg 24,287 high reasoning gen256, chunk8192/spill46/
+stage16, strict final `34236` on all 12 runs:
+
+| Phase10 config | Prefill tok/s | Prefill s | Transition ms | Steady decode tok/s | ITL p50 ms |
+|---|---:|---:|---:|---:|---:|
+| A BF16 | 4336.90 | 5.600 | **110.20** | 132.89 | 7.278 |
+| A Q8_0 | 3670.71 | 6.616 | 114.13 | 132.98 | 7.272 |
+| C BF16 | **4793.13** | **5.067** | **111.12** | 136.24 | 6.915 |
+| C Q8_0 | 3759.81 | 6.460 | 113.29 | 138.77 | 6.988 |
+
+Phase 9 frozen A/C prefill 4338.90/4794.59 (output hashes preserved); phase
+transition improved ~213 -> ~111 ms by tracked scratch-release polling with
+byte-identical reload/residency and 256 MiB safety. Raw decode C BF16 median
+raw64 **179.19**, raw256 **180.07**, raw1024 **178.93** tok/s (target190 not
+reached; A169.87/168.55, C Q8 179.0/179.56/178.70). 24K steady C BF16 ITL p50
+6.915 ms (~145 tok/s instantaneous) / mean136.24; no ~4.5% Phase9 long decode
+regression in matched tests (~0.3%, within noise). Exact T=1 indexer CTA
+dispatch 64 keys/CTA is 2.69x faster isolated score kernel (zero bit mismatch)
+and +0.55% full-model steady on 24K; prefill remains512 keys/CTA.
+
+Memory: compact split-attention scratch recovers62.5 MiB/GPU prefill
+(`kv+scratch`2.68->2.62GiB BF16); Q8_0 KV2.52GiB, saving120MiB at32K
+(240MiB at64K, 480MiB at128K per GPU). Q8 prefill is slower (scalar attention;
+opt-in Q8 WMMA prototype numerically close but measured slower) and decode is
+~equal; BF16 preferred when memory fits. Q8_0 at ctx131072 completed a real
+125,667-token retrieval with strict exact answer `83093`; BF16 at ctx65536
+completed64,886 tokens exact (64K preferred practical config chunk4096/
+spill40/stage12). Long-context teacher-forced 8K/16K/24K/32K checkpoints (89
+positions): Phase10 A/C **bitwise identical** to frozen Phase9 A/C. Client
+HTTP/SSE TTFT cold Hamburg: A BF16 5.678s, C BF16 5.146s (none) /5.290s low,
+C Q8 6.535s; persistent retrieval matrix106/106 valid HTTP200 strict exact
+(3 approximate-length prompts rejected by ctx32768), all10 families lengths
+512–32K placements5–95%. Q8 quality vs BF16 C: top1 100% at89 long positions,
+KL mean0.00284, ppl +0.00356. Full details: PHASE10.md,
+PHASE10_BENCHMARKS.md, KV_CACHE_COMPARISON.md, MEMORY_ALLOCATION_AUDIT.md,
+LONG_CONTEXT_DECODE.md, PHASE11_MTP_EAGLE3_READINESS.md.

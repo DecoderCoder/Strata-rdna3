@@ -76,3 +76,32 @@ B. Krater-compatible user-facing group: original prompt/sampling/reasoning
 
 Only group A numbers are claimed in Phase 9 as directly measured; group B
 remains to be reproduced end to end.
+
+## 6. Phase 10: matched local Krater-compatible six-write probe
+
+Run on final Phase10 binary, profile C flags (`ATTN_WMMA=1 W2_COL=1
+ATTN_HILO=1`), native prompt fixtures/template from `tools/fixtures/krater`,
+original-compatible sampling `temperature=1.0, top_p=0.95, seed=42`, MTP off,
+resident chunk192/spill0/stage20, ctx8192, each request in a fresh CLI
+process. Artifacts `results-opt/phase10/krater_probe/results_write.json`.
+Note the local probe uses `reasoning low` (project probe setting), unlike
+Krater's Mistral template default high; it is not a semantic correctness
+suite (creative write/edit outputs have no strict expected string), so only
+rc0/timing/coherence scope is claimed.
+
+| Task | Prompt tokens | Prefill tok/s | Generated tokens | Decode tok/s | Wall incl load s | Load s | VRAM peak GiB | RSS GiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| reasoning 1 | 60 | 979.89 | 400 | 167.63 | 31.534 | 28.60 | 23.928 | 6.044 |
+| reasoning 2 | 55 | 947.73 | 400 | 167.60 | 31.583 | 28.62 | 23.928 | 6.044 |
+| new code | 46 | 849.36 | 11 (EOS) | 168.37 | 29.280 | 28.63 | 23.957 | 6.044 |
+| edit a file | 1273 | 2456.28 | 400 | 165.81 | 31.834 | 28.35 | 23.957 | 6.046 |
+| json | 60 | 1013.37 | 400 | 167.70 | 31.283 | 28.32 | 23.956 | 6.046 |
+| prose | 38 | 765.69 | 400 | 167.26 | 31.326 | 28.38 | 23.956 | 6.045 |
+
+All six requests rc0. Mean decode ~167.4 tok/s (median167.6, range165.81–168.37) for this
+short-prompt sampled writing workload, with max RSS ~6.045 GiB and GPU peak
+~23.957 GiB. These local numbers are now directly measured for group B
+(six-write), while the published Krater 160 tok/s /4610 prefill remains a
+different hardware/runtime/MTP-on/client-TTFT claim. Hamburg client TTFT and
+retrieval/client matrix are reported in PHASE10_BENCHMARKS.md; read-side
+six-task original timings are not re-run in this session beyond Hamburg read.

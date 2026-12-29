@@ -97,3 +97,39 @@ CLI `tg` includes first-token transition and startup. Phase 9 reports:
   Phase 10 instrumentation item.
 Profile of final binary: `results-opt/phase9/profiles/phase9_opt_c_c8192/`
 and final long-context run in `results-opt/phase9/longctx_decode_final/`.
+
+## 6. Phase 10 result: <150 ms transition by tracked scratch-release polling
+
+Root cause of the fixed ~100 ms settle time in `tp_phase_enter_decode`:
+ROCm's `cudaMemGetInfo` can report pre-shrink free VRAM for several ms after
+`cudaFree`, especially on rank 1. Phase 9 used a fixed 100 ms sleep before
+reading free memory. Phase 10 tracks allocation bytes in `GpuCtx`
+(`dev_alloc`/`phase_free`), records net bytes expected to be released by
+`tp_phase_resize_scratch`, and polls both ranks at 1 ms intervals (100 ms
+ceiling, 16 MiB tolerance) until reported free VRAM reflects that release.
+The extension budget calculation and 256 MiB safety margin are unchanged.
+
+A first attempt polling only for +4 MiB exited after 0.002 ms, before the
+large release was visible on rank 1 (free=0.664 GiB), reducing resident cold
+experts from 38/46 to 19/46 and slowing steady decode from ~143 to ~134 tok/s.
+That version was rejected and replaced by tracked-net-bytes polling.
+
+Fixed candidate measurement (Hamburg 24,287, low reasoning gen96, chunk8192,
+spill46 stage16, profile C flags, same cold policy):
+
+| Metric | Frozen Phase 9 C | Phase 10 C |
+|---|---:|---:|
+| Transition total | 213.242 ms | **111.647 ms** |
+| Shrink span | 7.982 ms | 7.914 ms |
+| Tracked poll wait | fixed 100 ms | **3.172 ms** |
+| Rank0 post-shrink free | 2.357 GiB | 2.357 GiB |
+| Rank1 post-shrink free | 2.344 GiB | 2.344 GiB |
+| Extension bytes | 4,492,099,584 | 4,492,099,584 |
+| Cold H2D reload bytes | 4,512,153,600 | 4,512,153,600 |
+| Resident cold / fallback | 38/46 / 8 | 38/46 / 8 |
+| Strict final | 34236 | 34236 |
+
+Observed improvement ~101.6 ms (~47.6%), meeting both <200 ms and <150 ms
+stretch on this workload. Repeat-load and reverse-transition stress results
+are recorded in `PHASE10_BENCHMARKS.md`. Remaining ~108 ms after poll wait is
+dominated by mandatory per-rank H2D DMA and mapping; no safety margin reduced.

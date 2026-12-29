@@ -449,3 +449,38 @@ Full report: [PHASE4.md](PHASE4.md); trace breakdown:
   long-context captures tracked in PHASE9_BENCHMARKS.md. See PHASE9.md,
   PHASE9_PROGRESS.md, TOPK_INDEXER_OPTIMIZATION.md, W2_EXACT_DECODE.md,
   PHASE_TRANSITION_PROFILE.md, KRATER_COMPARISON.md.
+
+## Phase 10 status (final base-engine optimization phase)
+
+- **Supported profiles A/C**: `--profile A` exact scalar BF16/row-major W2,
+  `--profile C` WMMA hi+lo BF16/column W2, both Dense Q4 WMMA v2 and BF16 W1/KV
+  baseline. B/F retired as recommended presets; diagnostic env overrides kept.
+- **Per-step instrumentation**: `[nc][timing]` host timestamps/histograms,
+  optional `STRATA_NC_TIMING_STEPS=1` per-step lines; phase transition excluded
+  from steady ITL; HTTP/SSE client TTFT tool added.
+- **Phase transition**: tracked scratch-release polling replaces fixed 100 ms
+  sleep; 213 -> ~111 ms (rank free/cold residency/H2D bytes preserved,
+  resident_cold38/46, cold_H2D4.202GiB, safety256MiB). First +4MiB polling
+  attempt rejected because rank1 reclaimed only0.566GiB and cold residency
+  fell to19/46.
+- **Exact T=1 indexer dispatch**: H4 scorer templated KPG 2/4/8/16/32 (32..512
+  keys/CTA), zero bit mismatch each vs reference; isolated N=9001 T=1 score
+  26.10us at512 -> 9.68us at64 (2.69x); full 24K steady +0.55% (143.04 vs
+  142.26 tok/s). Default T=1 sparse uses64 keys/CTA; prefill512; verify128.
+- **Memory**: compact split-attention scratch for production geometry saves
+  62.48 MiB/GPU at prefill (kv+scratch2.68->2.62GiB BF16); Q8 KV2.52GiB.
+  Allocation audit in MEMORY_ALLOCATION_AUDIT.md. 256MiB headroom unchanged.
+- **Q8_0 KV**: scalar vectorized existing path validated and measured; keeps
+  ~equal decode, prefill ~5.079->6.456s, saves120MiB/GPU at32K, strict
+  Hamburg and 8K-32K quality measured. Q8 WMMA prototype bit-close
+  (maxabs4.88e-4) but slower isolated (1.507 vs1.101ms scalar Q8); opt-in
+  only, not default.
+- **Long-context numerical validation**: Phase10 A vs Phase9 A and C vs
+  Phase9 C bitwise identical (0 KL/abs/CE) across 89 checkpoints at
+  8K/16K/24K/32K; A vs C and BF16 vs Q8 metrics in LONG_CONTEXT_DECODE.md.
+- **Rejected/negative**: Q8 WMMA default; +4MiB poll; CUDA graphs remain
+  rejected from prior phase; no TP2 communication change promoted (rank
+  imbalance documented, needs isolated profiling build).
+- **Still below stretch**: raw decode190/200, 24K steady160-175, prefill
+  5500. These do not block Phase11 MTP/EAGLE-3; base engine is frozen after
+  Phase10.
