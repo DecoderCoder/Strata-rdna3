@@ -111,15 +111,21 @@ def build_command(variant, parity, args):
     elif args.workload == "multi":
         cmd += ["--chat-turns-file", DIAG + "/workloads/multi.tsv", "--gen", str(args.gen)]
     elif args.prompt_file:
-        # exact bytes from file; --prompt for raw, --chat for chat formatting
-        prompt = pathlib.Path(args.prompt_file).read_text(encoding="utf-8")
+        # Match historical shell `PROMPT=$(cat FILE)`: remove trailing LF/newlines
+        # only, preserving a trailing CR and all other prompt bytes/hash.
+        # Read raw bytes then decode: Python text mode universal-newline would
+        # translate CRLF -> LF and drop the historical trailing CR.
+        prompt = pathlib.Path(args.prompt_file).read_bytes().decode("utf-8").rstrip("\n")
         if args.prompt_format == "raw":
             cmd += ["--prompt", prompt]
         else:
             cmd += ["--chat", prompt]
         cmd += ["--gen", str(args.gen)]
     else:
-        prompt = pathlib.Path(DIAG + f"/workloads/{args.workload}.txt").read_text(encoding="utf-8").strip()
+        # Same normalization as Phase 11.3 run_one.sh (`$(cat file)`), not
+        # Python .strip(): the Russian fixture has a trailing CR that affects
+        # the historical prompt bytes/hash and greedy trajectory.
+        prompt = pathlib.Path(DIAG + f"/workloads/{args.workload}.txt").read_bytes().decode("utf-8").rstrip("\n")
         cmd += ["--chat", prompt, "--gen", str(args.gen)]
 
     if variant == "off":

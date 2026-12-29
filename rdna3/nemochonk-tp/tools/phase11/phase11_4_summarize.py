@@ -40,6 +40,8 @@ def main():
         summaries = [r.get("policy_summary", {}) for r in rs]
         # aggregate policy time by depth across occurrences
         time_by_depth = defaultdict(float)
+        acc_src = defaultdict(float)
+        draft_src = defaultdict(float)
         rounds = 0
         for s in summaries:
             if not s:
@@ -48,6 +50,16 @@ def main():
             for k, v in (s.get("time_ms_by_depth") or {}).items():
                 try:
                     time_by_depth[k] += float(v)
+                except Exception:
+                    pass
+            for k, v in (s.get("accepted_by_source") or {}).items():
+                try:
+                    acc_src[k] += float(v)
+                except Exception:
+                    pass
+            for k, v in (s.get("drafted_by_source") or {}).items():
+                try:
+                    draft_src[k] += float(v)
                 except Exception:
                     pass
         agg_tokens = sum(t or 0 for t in toks)
@@ -76,8 +88,8 @@ def main():
             "policy_probes": [s.get("probes") for s in summaries if s],
             "policy_backoffs": [s.get("backoffs") for s in summaries if s],
             "policy_losses": [s.get("losses") for s in summaries if s],
-            "policy_accepted": {k: v for s in summaries for k, v in (s.get("accepted_by_source") or {}).items()},
-            "policy_drafted": {k: v for s in summaries for k, v in (s.get("drafted_by_source") or {}).items()},
+            "policy_accepted": dict(acc_src),
+            "policy_drafted": dict(draft_src),
             "load_s_median": med([r.get("load_s") for r in rs if r.get("load_s") is not None]),
         }
         out.append(rec)
