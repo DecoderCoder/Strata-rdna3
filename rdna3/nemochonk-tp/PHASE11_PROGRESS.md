@@ -61,12 +61,31 @@ Updated: 2026-12-29 (UTC). Baseline for comparison: frozen Phase 10 build
   | 2-turn chat | 84 | 65.4% | 64.2% | 32.5% | 19.0% |
   Plain-MTP raw64 probe: d1 15.9%, d2 0%, d3 0%. Full CSVs are in
   `results-opt/phase11/diagnostic/*_eagle_probe.csv`; summary script `tools/phase11/summarize_probes.py`.
-- **Greedy parity blocker found:** MTP greedy output differs from MTP-off greedy output under the
-  same profile/config on raw64: profile C first divergence at byte 204 (159 for A), so the T>1
-  verify rows do not reproduce the profile's T=1 target arithmetic. Also the T=1 probe target
-  matches the profile-C prefill-generated continuation only 65–74% of the time on natural prompts
-  (profile C is approximate and not batch-shape invariant). Therefore native greedy MTP cannot be
-  presented as an exact-performance preservation mode, independent of its speed.
+- **Greedy parity (default fails, strict mode verified):** default MTP greedy output differs from
+  MTP-off under the same profile/config on raw64: profile C first divergence at byte 204 (159 for
+  A), because T=1 uses T1-only fused GDP / producer AR / direct-MoE / Q4-prep paths while verify
+  uses the non-direct batch path. Added `STRATA_NC_T1_CONSISTENT=1` (T1 non-direct MoE, no
+  producer AR, no fused-GDP, no Q4 fused prep). Raw64 with parity mode: profile C MTP-off and
+  EAGLE-3 d1 output **byte-identical** (239 B, sha prefix `d45d03daf117f84a`), off84.60 tok/s vs
+  MTP83.63; profile A **byte-identical** (234 B, `044d35ee052d9dec`), off100.79 vs MTP96.77.
+  T=1 probe target still differs from profile-C prefill-generated continuation on natural prompts
+  from earlier default runs; parity mode aligns T1 with verify, not prefill vs T1 in default mode.
+- Strict-parity natural English (`--gen 128`, C spill, `T1_CONSISTENT=1`): MTP off 70.09 tok/s
+  (1.812 s); d1 93.79 (1.354 s, 49/78, 1.63 tok/round); d2 97.95 (1.297 s, 61/132, 1.92);
+  d3 96.65 (1.314 s, 66/183, 2.08); adaptive 97.45 (1.303 s, 59/125, 1.87). All five outputs
+  byte-identical (673 B, hash prefix `fa168e7455eee4a5`); default MTP verify produced same hash.
+  Thus parity mode gives ~1.4x MTP gain over parity baseline, but absolute < default MTP-off150.
+- Strict-parity JSON (`--gen 128`, C spill, `T1_CONSISTENT=1`): off72.02 tok/s (1.763 s);
+  d1 103.74 (1.224 s,54/73=74.0%,1.74); d2 127.78 (0.994 s,75/104=72.1%,2.44);
+  d3 132.82 (0.956 s,81/138=58.7%,2.76); adaptive134.63 (0.943 s,80/122=65.6%,2.70).
+  All five outputs byte-identical 550 B sha256 `8d376404...e1616`; +87% over parity baseline,
+  still ~10% below unconstrained default MTP-off149.44. Recommendation default MTP off holds;
+  optional parity mode is a real measured MTP gain only against its slower parity baseline.
+- GPU rollback functional test: strict-parity English EAGLE-3 depth5 fixed, trace on. 57 rounds,
+  accepted histogram {0:19,1:21,2:7,3:6,4:3,5:1}, every output length=accepted+1, total 127
+  continuation tokens, output byte-identical to MTP-off (`fa168e...`,673 B). Covers zero, partial
+  and full acceptance, all depths 1..5, bonus token and consecutive rounds via parity token
+  equality. No explicit tensor/logit snapshot replay yet, nor EOS/stop/context boundaries.
 - Timing on raw64, profile C spill40/stage10/ring1, BF16 KV, 2×RX 7900 XTX, one process at a time:
   - MTP off: 159.65 tok/s CLI decode (64 tok in 0.395 s);
   - EAGLE-3 v10 depth 1: 83.50 tok/s (64 tok in 0.754 s), net ≈ 0.52× baseline;
@@ -81,15 +100,27 @@ Updated: 2026-12-29 (UTC). Baseline for comparison: frozen Phase 10 build
   d1 104.19 (1.219 s, 54/73=74.0%, 1.74); d2 128.81 (0.986 s, 75/104=72.1%, 2.44);
   d3 133.31 (0.953 s, 81/138=58.7%, 2.76); adaptive(max3) 135.58 (0.937 s, 80/122=65.6%, 2.70).
   Best case still ~9% slower and greedy parity fails.
-- Phase-resident 32K + MTP smoke (`ctx32768/chunk8192/bf16`, spill46/stage16, krater/fast-reload/
-  GPU-plan, EAGLE-3 d1): **failed on hardware**. `hipMemCreate(base) failed: out of memory` for
-  the phase expert pool at layer 27 rank 0; loader fell back to chunk128 (not 8192), then MTP
-  decode failed `CUDA error ... nc_engine_tp.inc:4420: invalid argument`. MTP off remains the
-  supported phase-resident long-context setting; log `diagnostic/phase32k_mtp.err`.
+- Phase-resident 32K + MTP smoke (`ctx32768/chunk8192/bf16`, krater/fast-reload/GPU-plan,
+  EAGLE-3 d1): spill46/stage16 OOMs in the phase pool with extra resident MTP experts. Fixed the
+  phase scratch reservation to key on durable MTP weight presence (verify clears the transient
+  `mtp.loaded` flag) and retried **spill64/stage16: loads and decodes**. Dense1.76, kv+scratch2.68,
+  EP18.93 GiB/GPU; eff_T=6; prefill->decode transition194.891ms; gen32 60.44 tok/s,
+  9/22=40.9% accepted, 1.41 tok/step. Log `diagnostic/phase32k_s64_mtp.err`. Full long-context
+  MTP benchmark still not run; production recommendation stays MTP off.
 
-## Remaining before final report
+- GPU health note: development crash tests of unsupported T1 toggles produced amdgpu page-fault
+  journal entries at 04:37:42 and 04:41:31 UTC; no reset/ring-timeout/device-lost lines. The
+  broken producer-AR-only toggle was removed from source; all later runs including phase32K MTP,
+  strict-parity raw64/English/JSON, depth5 trace, full CTest13/13 succeeded; final GPUs 0%/0%.
 
-- Finish natural English/Russian/JSON/multi-turn teacher-forced probes.
-- Run remaining CTest binaries that are CPU-safe and leave services stopped.
-- Try phase-resident load/decode with MTP to record actual memory/fit (or report measured failure).
-- Write `PHASE11.md` with exact launch commands, fallback notes and Russian summary; commit and push.
+## Final status
+
+Done: inventory/provenance, independent NumPy verification plain+EAGLE, target C spill fix,
+plain MTP catch-up, phase-resident 32K MTP smoke at spill64/stage16, strict parity mode verified
+byte-identical on profiles A/C and English/JSON all depths + depth5 rollback coverage, full CTest
+13/13, native MTP acceptance/timing matrix for raw64/English/JSON default and parity modes,
+report and Russian summary committed/pushed.
+
+Still open (documented in PHASE11.md §7): exhaustive Hamburg 24,287 high-reasoning / Krater
+six-write / 64K long-context / sustained-256+ benchmarks, alternating finalist rounds, explicit
+logit/tensor snapshot replay after rollback and EOS/stop/context/HTTP boundary tests.

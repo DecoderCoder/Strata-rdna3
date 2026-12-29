@@ -1612,8 +1612,12 @@ void NcEngine::tp_enqueue_gdp_rank(int r, int b, const __nv_bfloat16* x_in, __nv
     }
 
     const bool rec = impl_->record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
+    static const bool gdp_t1_consistent = [] {
+        const char* e = std::getenv("STRATA_NC_T1_CONSISTENT");
+        return e && *e && std::atoi(e) != 0;
+    }();
     const bool gdp_t1_fused_ok =
-        (T == 1) && !rec && !cfg_.gdp_hh_outer &&
+        (T == 1) && !rec && !gdp_t1_consistent && !cfg_.gdp_hh_outer &&
         cfg_.gdp_qk_head_dim == 128 && cfg_.gdp_v_head_dim == 64 && cfg_.gdp_num_householder == 3;
     if (gdp_t1_fused_ok) {
         nc_gdp_t1_fused(p_q, g.d_gdp_q_c, w.q_conv1d,
@@ -3434,7 +3438,11 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
     if (target_T < 1) target_T = 1;
     // Verification needs up to 6 rows (anchor + depth 1..5) plus MTP catch-up.
     const int verify_cap = std::max(1, std::min(6, std::min(opts_.max_chunk, opts_.max_ctx)));
-    const int eff_T = (impl_->mtp.loaded && target_T < verify_cap) ? verify_cap : target_T;
+    // MTP verify temporarily clears impl_->mtp.loaded so the target forward does
+    // not recurse into catch-up; presence of the loaded per-rank MTP weights is
+    // the durable condition for reserving verify rows and MTP scratch.
+    const bool mtp_scratch = !impl_->tp_mtp.empty();
+    const int eff_T = (mtp_scratch && target_T < verify_cap) ? verify_cap : target_T;
     const int l_gdp_h = cfg_.gdp_n_v_heads / TP;
     const int l_dq = l_gdp_h * cfg_.gdp_qk_head_dim;
     const int l_dk = l_gdp_h * cfg_.gdp_num_householder * cfg_.gdp_qk_head_dim;
@@ -3533,7 +3541,7 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
         if (!rp(g.d_groups, (size_t)eff_T * K)) return false;
         if (!rp(g.d_act_q8, std::max(act_b, q4_pf_b))) return false;
         if (!rp(g.d_final_h, (size_t)eff_T * H)) return false;
-        if (impl_->mtp.loaded) {
+        if (mtp_scratch) {
             if (!rp(g.d_mtp_concat, (size_t)eff_T * 2 * H)) return false;
             if (!rp(g.d_mtp_x, (size_t)eff_T * H)) return false;
             if (!rp(g.d_mtp_res, (size_t)eff_T * H)) return false;
@@ -4406,8 +4414,14 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                 return !(e && *e) || std::atoi(e) != 0;
             }();
             const bool spill_ring = spill_on && !spill_zc && spill_ring_env;
-            const bool direct_moe  = !det_validate && (chunk <= 6) && (!spill_on || (chunk == 1 && K <= spill_stage_cfg));
-            const bool fused_ar_on = !det_validate && (chunk == 1) && use_fast_ar && direct_moe && impl_->tp_ar.producer_supported();
+            static const bool t1_consistent = [] {
+                const char* e = std::getenv("STRATA_NC_T1_CONSISTENT");
+                return e && *e && std::atoi(e) != 0;
+            }();
+            const bool direct_moe  = !det_validate && (chunk <= 6) &&
+                                     !(t1_consistent && chunk == 1) &&
+                                     (!spill_on || (chunk == 1 && K <= spill_stage_cfg));
+            const bool fused_ar_on = !t1_consistent && !det_validate && (chunk == 1) && use_fast_ar && direct_moe && impl_->tp_ar.producer_supported();
             static const bool wide_fuse_wr_on = [] {
                 const char* e = std::getenv("STRATA_NC_WIDE_FUSE_WR");
                 return !(e && *e) || std::atoi(e) != 0;

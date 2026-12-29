@@ -1682,7 +1682,11 @@ inline void launch_q4_decode_impl(
             return !(e && *e) || std::atoi(e) != 0;
         }();
         const size_t prep_smem = (((size_t)K + 15u) & ~size_t(15)) + (size_t)(K >> 7) * 4u;
-        if (fused_prep_on && M == 1 && !act_prepared && A != nullptr &&
+        static const bool t1_consistent = [] {
+            const char* e = std::getenv("STRATA_NC_T1_CONSISTENT");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        if (fused_prep_on && !t1_consistent && M == 1 && !act_prepared && A != nullptr &&
             (K & 127) == 0 && K > 0 && prep_smem <= 32768u) {
             const int ov = s8k::q4_nw_override();
             const int nw = (ov == 4 || ov == 8 || ov == 16 || ov == 32) ? ov : 32;

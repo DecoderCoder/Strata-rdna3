@@ -38,12 +38,22 @@ artifact of the profile-C short-prefill bug below (the corrupted target repeated
    accepted MTP cache entries are refreshed from committed target hidden/token before the next
    round, for plain MTP and EAGLE-3. Previously plain MTP refreshed only the last entry on full
    acceptance and none on partial acceptance, leaving stale hidden/token rows for depth>1.
-3. **Phase-resident verify rows.** `tp_phase_resize_scratch` now reserves
-   `verify_cap = max(1,min(6,min(max_chunk,max_ctx)))` target rows when MTP is loaded; verify
-   T=2..6 stays in the decode phase (`phase_verify = verify_lm_mode >= 2`) without a reverse
-   transition; ordinary T>1 forwards still transition back to prefill. The evidence for this
-   path in Phase 11 is build + CPU policy tests only (long-context phase/MTP benchmarks were not
-   run; see §7).
+3. **Phase-resident verify rows and MTP scratch.** `tp_phase_resize_scratch` reserves
+   `verify_cap = max(1,min(6,min(max_chunk,max_ctx)))` target rows whenever per-rank MTP weights
+   are loaded. Critical detail: verify temporarily clears `impl_->mtp.loaded` so the target
+   forward does not recurse into MTP catch-up; the first version keyed the reservation on that
+   transient flag, so verify allocated only one row and failed. The durable condition is now
+   `!impl_->tp_mtp.empty()`, which also shrinks/restores MTP scratch (`d_mtp_concat/x/res`,
+   `d_fuse_in/d_fused_h`) with the rest of the phase scratch. Verify T=2..6 stays in the decode
+   phase (`phase_verify = verify_lm_mode >= 2`) without reverse transition; ordinary T>1 forwards
+   still return to prefill. Hardware result: **32K BF16, chunk8192, profile C, spill64/stage16,
+   phase resident/krater/fast-reload/GPU-plan, EAGLE-3 d1 loads and decodes successfully**:
+   rank0/1 dense1.76 GiB, kv+scratch2.68 GiB, EP18.93 GiB; transition `eff_T=6`, 194.891 ms;
+   raw64 gen32 60.44 tok/s, accepted9/22=40.9%, 1.41 tok/step. The Phase 10 spill46/stage16
+   setting goes OOM with the extra resident MTP experts (`hipMemCreate(base) failed: out of
+   memory`), so the phase-resident MTP launch needs spill64/stage16. Two earlier failures were
+   the transient-flag scratch bug plus the spill46 memory shortfall; both are resolved for this
+   config. Long-context prefill through 8K–32K with MTP still needs a full benchmark (see §7).
 4. **Observability / test tooling.** `[nc][cache]` reports target/draft KV, layer counts, draft
    kind, draft dense format, and actual target/draft W2 layouts. `STRATA_NC_MTP_TRACE=1` logs
    each MTP round. `STRATA_NC_MTP_BF16=1` forces MTP dense weights BF16 for diagnostics.
@@ -104,11 +114,57 @@ prompts. Independent engine-vs-engine MTP-off checks: profile A resident C/spill
 with MTP off; profile C spill now matches its coherent C resident behavior, with approximate
 logit differences expected between resident and spill kernels.
 
-**Greedy parity check:** same prompt/profile/spill config, MTP-off vs EAGLE-3 greedy output
-diverges (profile C first differing byte 204 of 243; profile A first differing byte 159 of 239).
-T=1 vs T>1 verify rows therefore do not preserve greedy tokens. This alone blocks enabling MTP
-as an exact greedy optimization; sampling exactness is covered at distribution level by CPU tests
-but does not repair the target arithmetic mismatch.
+**Greedy parity check (default):** same prompt/profile/spill config, MTP-off vs EAGLE-3 greedy
+output diverges (profile C first differing byte 204 of 243; profile A first differing byte 159 of
+239). The T=1 decode takes T1-only fused GDP / producer-fused AR / direct-MoE (and Q4 fused prep)
+paths; verify T>1 takes the non-direct batch path, so logits differ near ties. This blocks enabling
+default MTP as an exact greedy optimization.
+
+**Strict parity mode verified:** `STRATA_NC_T1_CONSISTENT=1` makes T=1 use the same non-direct
+MoE, non-producer-AR, non-fused-GDP and unfused-Q4-prep path as verify rows. With that env on
+raw64 (`--gen 64`):
+- profile C spill40/stage10/ring1: MTP-off output and EAGLE-3 d1 output are **byte-identical**
+  (239 bytes, SHA-256 prefix `d45d03daf117f84a`); MTP accepted 11/52 = 21.2%, 1.21 tok/step;
+  decode 84.60 tok/s off vs 83.63 tok/s MTP (~1.2% slower).
+- profile A spill40/stage10/ring1: MTP-off and EAGLE-3 d1 outputs are **byte-identical**
+  (234 bytes, SHA-256 prefix `044d35ee052d9dec`); accepted 11/52 = 21.2%, 1.21 tok/step;
+  decode 100.79 tok/s off vs 96.77 tok/s MTP (~4.0% slower).
+Sampling exactness is additionally covered at distribution level by CPU tests. Strict parity
+therefore exists as an opt-in mode: it slows the target T=1 baseline because T=1 uses the slower
+batch MoE path, while MTP verify keeps its speed.
+
+Natural English chat with strict parity (`--gen 128`, `STRATA_NC_T1_CONSISTENT=1`, same C spill):
+
+| Mode | decode tok/s | tg time | accepted/drafted | tokens/round | vs parity baseline |
+|---|---:|---:|---|---:|---:|
+| MTP off | 70.09 | 1.812 s | — | 1.00 | 1.00× |
+| EAGLE-3 d1 | 93.79 | 1.354 s | 49/78 = 62.8% | 1.63 | 1.34× |
+| EAGLE-3 d2 | 97.95 | 1.297 s | 61/132 = 46.2% | 1.92 | 1.40× |
+| EAGLE-3 d3 | 96.65 | 1.314 s | 66/183 = 36.1% | 2.08 | 1.38× |
+| EAGLE-3 adaptive max3 | 97.45 | 1.303 s | 59/125 = 47.2% | 1.87 | 1.39× |
+
+All five outputs are byte-identical (673 bytes, SHA-256 prefix `fa168e7455eee4a5`); the default
+MTP verify output was the same hash, while default MTP-off T=1 took a different fast path and
+produced a different continuation. Thus strict parity mode gives MTP a ~1.4× gain over its parity
+baseline on English, but its absolute ~98 tok/s is still below the unconstrained default MTP-off
+~150 tok/s; raw64 remains slightly slower even against the parity baseline.
+
+JSON-only structured with strict parity (`--gen 128`, same env; all five outputs byte-identical
+550 bytes, SHA-256 `8d37640413a444651b68db1dec8eafca4f131cfff40ff63787a6b024622e1616`):
+
+| Mode | decode tok/s | tg time | accepted/drafted | tokens/round | vs parity baseline |
+|---|---:|---:|---|---:|---:|
+| MTP off | 72.02 | 1.763 s | — | 1.00 | 1.00× |
+| EAGLE-3 d1 | 103.74 | 1.224 s | 54/73 = 74.0% | 1.74 | 1.44× |
+| EAGLE-3 d2 | 127.78 | 0.994 s | 75/104 = 72.1% | 2.44 | 1.77× |
+| EAGLE-3 d3 | 132.82 | 0.956 s | 81/138 = 58.7% | 2.76 | 1.84× |
+| EAGLE-3 adaptive max3 | 134.63 | 0.943 s | 80/122 = 65.6% | 2.70 | 1.87× |
+
+Best strict-parity MTP is **134.63 tok/s** vs its parity baseline 72.02 tok/s (+87%), but still
+**below the unconstrained default MTP-off 149.44 tok/s** by ~10%. Recommendation therefore stays:
+default `--mtp 0`; optional strict-parity mode `STRATA_NC_T1_CONSISTENT=1` + EAGLE-3 adaptive/max3
+is the only configuration where native MTP gives a real measured gain over a matched parity
+baseline, on structured and natural (not raw64) workloads.
 
 Native greedy acceptance on raw64 (`[nc] MTP:` stats):
 
@@ -185,6 +241,10 @@ EPROF=/home/decode/AI/strata-rdna3/src-nemochonk/rdna3/nemochonk-tp/tools/nemoch
 
 For exact-quality reference use `--profile A` (scalar BF16 attention, row-major W2). For Q8 KV
 use the unchanged Phase 10 Q8 command/knobs; Phase 11 did not tune or alter Q8 kernels.
+For an opt-in strict greedy token parity run (greedy/speculative equivalence on the measured
+raw64 case), add `STRATA_NC_T1_CONSISTENT=1` to both the MTP-off and MTP-on invocations; keep it
+unset for headline Phase 10 speed. It trades baseline speed for matching T=1 and T>1 arithmetic
+(profile C raw64 off 84.60 tok/s vs default 159.65 tok/s).
 
 Opt-in diagnostic only (not recommended for production): load the EAGLE-3 v10 head with
 `STRATA_NC_EAGLE3=1 --mtp 1 --mtp-gguf /home/decode/AI/models/NemoChonk-MTP-EAGLE3-v10.gguf
@@ -205,25 +265,35 @@ simply omit the MTP flags (`--mtp 0`); the repaired target kernels are safe with
   boundaries, exact single-draft distribution over 40k seeds, chain joint distribution over
   200k trials, and filtered speculative exactness.
 - Not completed in this pass (do not claim as verified): exhaustive Phase 10 workload matrix
-  (Hamburg 24,287, Krater six write/edit, 32K/64K BF16 long-context, sustained 256+), repeated
-  alternating finalist rounds, nvidia-smi/rocm fault journal sweep, GPU hardware rollback replay
-  at every accepted count/depth/EOS/stop boundary, and phase-resident + MTP long-context
-  benchmarks. The phase scratch reservation compiles and CPU policy tests pass, but a hardware
-  smoke of the Phase 10 32K profile-C config (`--ctx 32768 --chunk 8192 --kv bf16`, spill46/stage16,
-  phase resident/krater/fast-reload/GPU-plan, MTP d1) **failed**: the phase expert pool hit
-  `hipMemCreate(base) failed: out of memory` at layer 27 rank 0, the loader retried at chunk128
-  instead of 8192, and MTP decode then failed with `CUDA error ... nc_engine_tp.inc:4420:
-  invalid argument`. MTP resident experts + long-context phase scratch therefore has no working
-  32K configuration in this pass; keep MTP off for phase-resident long context. A bounded draft
-  staging design or a higher trunk-spill/lower-stage fit would be required before retrying.
+  (Hamburg 24,287 high reasoning, Krater six write/edit, 64K BF16 long-context, sustained 256+
+  decoded tokens / ITL percentiles / client HTTP TTFT), repeated alternating finalist rounds,
+  explicit logit/tensor snapshot replay after each rollback and at EOS/stop/context/HTTP
+  boundaries. Phase-resident 32K chunk8192 BF16 with MTP is verified to load, transition and
+  decode at spill64/stage16 (§2.3); the Phase 10 spill46/stage16 setting does not fit with the
+  extra ~0.8 GiB/GPU resident MTP experts. Full 8K–32K long-context prefill/decode with MTP was
+  not benchmarked, so no long-context MTP performance claim is made; MTP off remains the
+  production long-context setting.
 - Rollback safety in code: verify uses saved target hidden before catch-up; `saved_mtp_pos+1`
   refresh runs only for accepted rows; GDP rollback descriptors, prefix tracker invalidation, and
   speculative sampling logic are unchanged apart from the plain-MTP and phase fixes above.
-  CPU sampling exactness passes; full GPU state-replay evidence remains a next-phase task.
-- GPU/process hygiene: all runs sequential, one process at a time, no background production
+  CPU sampling exactness passes. Functional GPU rollback evidence: strict-parity English
+  `--mtp-depth 5 --mtp-adaptive 0 --mtp-trace 1` ran 57 speculative rounds covering **every
+  accepted count 0..5** — histogram `{0:19, 1:21, 2:7, 3:6, 4:3, 5:1}` — with each trace output
+  list length exactly `accepted+1` (all rejected rows rolled back, full acceptance emitted bonus);
+  the 128-token output is byte-identical to MTP-off (`fa168e7455eee4a5…`, 673 bytes). Raw64 and
+  natural English/JSON strict-parity runs at depths 1–3/adaptive are also byte-identical to their
+  matched MTP-off baselines. This exercises zero/partial/full acceptance and consecutive-round
+  rollback on real weights, though not yet an explicit logit/tensor snapshot replay at every
+  EOS/stop/context boundary or the HTTP loop.
+- GPU/process hygiene: all benchmark runs sequential, one process at a time, no production
   service started. Final `rocm-smi` shows both GPUs 0% use / 0% VRAM allocated, no leftover
-  `strata-nemochonk` or test process, 117 GiB RAM available, and no `amdgpu` fault/reset/GPUVM
-  message in the kernel journal since 03:40 UTC (saved `results-opt/phase11/final_health.txt`).
+  `strata-nemochonk` or test process, and 117 GiB RAM available (`final_health.txt`). Kernel
+  journal honesty: `health_detail.txt` records `amdgpu` page faults at 04:37:42 and 04:41:31 UTC
+  caused by two intentionally exercised failing T=1 diagnostic toggles during development (the
+  first T1-consistent attempt before T=1 was switched to the non-direct MoE path, and an
+  experimental producer-AR-only toggle that was removed from the source). There are **no** reset,
+  ring-timeout or device-lost lines; all subsequent strict-parity raw64/English/JSON/depth5,
+  phase-resident 32K MTP and CTest 13/13 runs completed rc0 with both GPUs idle at the end.
 
 ## 8. Краткое резюме (Russian)
 
@@ -234,10 +304,22 @@ column-W2 (`T<192`), обновление MTP-кэша после частичн
 экспертов совпадают), поэтому низкий acceptance — несуответствие обученной на stock-модели
 головы (`eagle3_v10_crown`/v9) данному Uncensored fine-tune, а не ошибка конвертации.
 
-На естественном английском чате MTP off даёт ~150 tok/s, EAGLE-3 d1 — ~94 tok/s (62.8%
-acceptance, 1.63 токена/раунд), d2 — ~98 tok/s (1.92), d3 — ~97 tok/s (2.08); на вырожденном
-raw64 — 83.5/66.8 против 159.65 tok/s. Дополнительно жадный вывод MTP расходится с MTP off
-(профили A и C: T=1 и T>1 дают разные токены), поэтому включать MTP как «точное ускорение»
-нельзя. **Рекомендация: `--mtp 0` для профилей A и C с BF16 KV; Q8 не трогали.** Не
-выполнены полный long-context/Hamburg/Krater бенчмарк-матрикс, аппаратная проверка rollback на
-всех границах и проверка памяти phase-resident + MTP; они перечислены как следующие шаги.
+На естественном английском чате в обычном режиме MTP off даёт ~150 tok/s, EAGLE-3 d1 — ~94
+tok/s (62.8% acceptance, 1.63 токена/раунд), d2 — ~98 tok/s (1.92), d3 — ~97 tok/s (2.08);
+на вырожденном raw64 — 83.5/66.8 против 159.65 tok/s. Обычный жадный вывод MTP расходится с
+MTP off (профили A и C: T=1 использует fused-пути, а verify T>1 — batch-путь). Добавлен
+режим строгой эквивалентности `STRATA_NC_T1_CONSISTENT=1`: на raw64 вывод MTP off и EAGLE-3
+побайтно совпадает для обоих профилей; на английском и JSON все пять режимов (off/d1/d2/d3/
+adaptive) дают одинаковые файлы. В этом режиме MTP реально ускоряет относительно согласованного
+parity-базиса: английский 97.95 против 70.09 tok/s (×1.40), JSON adaptive 134.63 против 72.02
+tok/s (×1.87). Однако абсолютно это всё равно медленнее обычного MTP-off (~150 tok/s), а raw64
+на parity-базисе чуть медленнее (83.63 против 84.60). Для phase-resident 32K подтверждены
+загрузка и декодирование MTP при BF16/chunk8192/spill64/stage16: переход 194.891 мс, 60.44
+tok/s на gen32, 9/22 accepted; spill46 со штатным MTP не помещается (OOM). Полный
+long-context/Hamburg/Krater бенчмарк-матрикс и явная проверка снапшотов логитов/состояния на
+всех границах (EOS/stop/context/HTTP) ещё не выполнены; функциональный rollback проверен на
+реальных весах: глубина5, 57 раундов, все значения accepted 0..5, вывод байт-в-байт совпал с
+MTP off, длины выходов равны accepted+1. **Рекомендация по умолчанию: `--mtp 0` для профилей A и C
+с BF16 KV; Q8 не трогали. Если нужна строгая побайтная эквивалентность жадного вывода, включайте
+`STRATA_NC_T1_CONSISTENT=1` и EAGLE-3 adaptive/max3 — это даёт измеренное ускорение против
+parity-базиса, но не против обычного максимально быстрого MTP-off.**
