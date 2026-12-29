@@ -685,9 +685,17 @@ struct TekkenTokenizer {
         }
 
         // Count leading control/special tokens (Tekken v15 has 1000)
+        // GGUF tokenizer.ggml.token_type: 3 = control, 4 = user-defined/special.  The stock
+        // Basalt pack marks [THINK]/[/THINK] (ids 34/35) as type 4 while the existing
+        // Uncensored GGUF marks them type 3; both must be special/control for the Tekken
+        // vocabulary to keep its 1000-entry special prefix and identical BPE ranks.
         int n_spec = 0;
         if (ttypes && ttypes->arr_i64.size() == toks->arr_str.size()) {
-            while (n_spec < vocab_size && ttypes->arr_i64[(size_t)n_spec] == 3) ++n_spec;
+            while (n_spec < vocab_size) {
+                const int64_t tt = ttypes->arr_i64[(size_t)n_spec];
+                if (tt != 3 && tt != 4) break;
+                ++n_spec;
+            }
         }
         if (n_spec <= 0) n_spec = 1000;
         num_special_tokens = n_spec;
@@ -701,7 +709,8 @@ struct TekkenTokenizer {
         for (int id = 0; id < vocab_size; ++id) {
             const std::string& raw = toks->arr_str[(size_t)id];
             bool ctrl = (id < num_special_tokens) ||
-                        (ttypes && (size_t)id < ttypes->arr_i64.size() && ttypes->arr_i64[(size_t)id] == 3);
+                        (ttypes && (size_t)id < ttypes->arr_i64.size() &&
+                         (ttypes->arr_i64[(size_t)id] == 3 || ttypes->arr_i64[(size_t)id] == 4));
             if (ctrl) {
                 id_to_bytes[(size_t)id] = raw;
                 is_control[(size_t)id] = true;

@@ -422,6 +422,9 @@ inline bool parse_nc_config(const std::string& params_json_path, NcConfig& cfg, 
 inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std::string& err) {
     cfg = NcConfig();
     cfg.is_gguf = true;
+    // The Basalt adapter permutes GDP K/V/beta/conv from the pack's head-outer [H, n_hh])
+    // storage into the consolidated Nemochonk GGUF householder-outer [n_hh, H) layout, so
+    // the established GGUF TP/EP kernels are used unchanged for both targets.
     cfg.gdp_hh_outer = true;
     cfg.has_mtp = false;
 

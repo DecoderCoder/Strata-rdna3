@@ -12,8 +12,11 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <memory>
 #include <unordered_map>
 #include <vector>
+
+#include "nc_basalt.hpp"
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -427,6 +430,15 @@ inline bool dequant_row_f32(NcQuantType qt, const uint8_t* src, float* dst, int6
         case NcQuantType::MXFP4_BLK:
             for (int64_t b = 0; b < K / 32; ++b) dequant_mxfp4_blk(src + b * 17, dst + b * 32);
             return true;
+        case NcQuantType::FP8_B32:
+            // Block-32 FP8-B32 layout produced by the Basalt MXFP8 byte shuffle.  Scale 0 means
+            // 2^-127 and 0xFF means 0, matching Krater's MXFP8 reference decode.
+            for (int64_t b = 0; b < K / 32; ++b) {
+                const uint8_t* blk = src + b * 33;
+                const float sc = basalt::ue8m0_to_f32(blk[32]);
+                for (int i = 0; i < 32; ++i) dst[b * 32 + i] = basalt::e4m3fn_to_f32(blk[i]) * sc;
+            }
+            return true;
         default:
             return false;
     }
@@ -536,6 +548,11 @@ struct GgufTensorInfo {
     std::vector<int64_t> dims; // GGUF order: dims[0] is fastest (K for 2D/3D weights), dims[1]=N, dims[2]=E
     uint64_t file_offset = 0;
     uint64_t nbytes = 0;
+    // Basalt adapter view metadata: 0 = ordinary GGUF, otherwise (uint8_t)basalt::VKind + 1.
+    uint8_t basalt_kind = 0;
+    uint64_t basalt_stride = 0; // expert blob stride (3,342,336 B)
+    uint64_t basalt_sub = 0;    // up=0, down=1,671,168 inside each expert blob
+    uint64_t basalt_piece = 0;  // bytes of one expert's up or down tensor
 };
 
 class NcGgufDir {
@@ -557,13 +574,28 @@ public:
         shard_sizes_.clear();
         meta_.clear();
         tensors_.clear();
+        source_kind_ = 0;
+        basalt_pack_.reset();
+        basalt_overlay_.reset();
+        basalt_map_ = basalt::Mapping{};
     }
+
+    // 0 = ordinary GGUF, 1 = read-only Basalt target adapter, 2 = Basalt MTP sidecar overlay adapter.
+    int source_kind() const noexcept { return source_kind_; }
+    bool is_basalt() const noexcept { return source_kind_ != 0; }
+    const basalt::Mapping& basalt_mapping() const noexcept { return basalt_map_; }
 
     static bool is_gguf_path(const std::string& path) {
         namespace fs = std::filesystem;
         std::error_code ec;
         if (fs::is_regular_file(path, ec)) {
             if (path.size() >= 5 && path.compare(path.size() - 5, 5, ".gguf") == 0) return true;
+            if (path.size() >= 7 && path.compare(path.size() - 7, 7, ".basalt") == 0) return true;
+            if (path.size() >= 4 && path.compare(path.size() - 4, 4, ".mtp") == 0) {
+                std::string base = path.substr(0, path.size() - 4);
+                if (fs::is_regular_file(base, ec) && base.size() >= 7 &&
+                    base.compare(base.size() - 7, 7, ".basalt") == 0) return true;
+            }
         }
         if (fs::is_directory(path, ec)) {
             if (fs::exists(fs::path(path) / "params.json", ec)) return false;
@@ -580,6 +612,11 @@ public:
         close();
         namespace fs = std::filesystem;
         std::error_code ec;
+        if (fs::is_regular_file(path, ec)) {
+            const bool is_basalt_target = path.size() >= 7 && path.compare(path.size() - 7, 7, ".basalt") == 0;
+            const bool is_basalt_sidecar = path.size() >= 4 && path.compare(path.size() - 4, 4, ".mtp") == 0;
+            if (is_basalt_target || is_basalt_sidecar) return open_basalt(path, err);
+        }
         std::string seed_file;
 
         if (fs::is_directory(path, ec)) {
@@ -665,6 +702,228 @@ public:
         return true;
     }
 
+    // Open the stock Basalt v2 target (source_kind 1) or its .basalt.mtp sidecar overlay (source_kind 2).
+    // The target view exposes the existing GGUF-facing names through a bounded read-only adapter;
+    // the sidecar view overlays only the tensors its offset table supplies and resolves every other
+    // draft tensor (experts, router bias, indexer) from the pack's own MTP block.
+    bool open_basalt(const std::string& path, std::string& err) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const bool sidecar = path.size() >= 4 && path.compare(path.size() - 4, 4, ".mtp") == 0;
+        const std::string base_path = sidecar ? path.substr(0, path.size() - 4) : path;
+        auto pack = std::make_unique<basalt::Pack>();
+        if (!basalt::open_pack(base_path, *pack, err)) return false;
+        basalt::Mapping map;
+        std::unique_ptr<basalt::Overlay> overlay;
+        if (sidecar) {
+            overlay = std::make_unique<basalt::Overlay>();
+            if (!basalt::parse_overlay(path, *overlay, err)) return false;
+            if (!basalt::build_overlay_mapping(*pack, *overlay, 1, map, err)) {
+                if (err.empty()) err = "failed to build MTP overlay mapping";
+                err = path + ": " + err;
+                return false;
+            }
+            shard_paths_ = {base_path, path};
+            shard_sizes_ = {pack->file_size, overlay->file_size};
+            source_kind_ = 2;
+        } else {
+            if (!basalt::build_target_mapping(*pack, map, err)) {
+                if (err.empty()) err = "failed to build stock Basalt mapping";
+                err = path + ": " + err;
+                return false;
+            }
+            shard_paths_ = {path};
+            shard_sizes_ = {pack->file_size};
+            source_kind_ = 1;
+        }
+        fds_.assign(shard_paths_.size(), -1);
+#ifndef _WIN32
+        for (size_t si = 0; si < shard_paths_.size(); ++si) {
+            int fd = ::open(shard_paths_[si].c_str(), O_RDONLY);
+            if (fd < 0) {
+                close();
+                err = "failed to open Basalt file for pread: " + shard_paths_[si];
+                return false;
+            }
+            fds_[si] = fd;
+        }
+#endif
+        basalt_pack_ = std::move(pack);
+        basalt_overlay_ = std::move(overlay);
+        basalt_map_ = std::move(map);
+
+        auto json_to_val = [](const basalt::Json& j, GgufMetaVal& v) -> bool {
+            using JT = basalt::Json::Type;
+            switch (j.type) {
+                case JT::Bool:
+                    v.type = 7; v.b = j.b; return true;
+                case JT::Number: {
+                    if (std::isfinite(j.num) && std::floor(j.num) == j.num &&
+                        j.num >= -9.0e15 && j.num <= 9.0e15) {
+                        v.type = 11; v.i64 = (int64_t)j.num; v.u64 = (uint64_t)v.i64; v.f64 = j.num;
+                    } else {
+                        v.type = 6; v.f64 = j.num;
+                    }
+                    return std::isfinite(j.num);
+                }
+                case JT::String:
+                    v.type = 8; v.str = j.str; return true;
+                case JT::Array: {
+                    v.type = 9;
+                    bool all_str = true, all_int = true, all_num = true;
+                    for (const auto& e : j.arr) {
+                        if (e.type != JT::String) all_str = false;
+                        if (e.type != JT::Number) { all_int = false; all_num = false; }
+                        else {
+                            all_num = all_num && std::isfinite(e.num);
+                            if (std::floor(e.num) != e.num || e.num < -9.0e15 || e.num > 9.0e15) all_int = false;
+                        }
+                    }
+                    if (all_str) {
+                        v.elem_type = 8;
+                        v.arr_str.reserve(j.arr.size());
+                        for (const auto& e : j.arr) v.arr_str.push_back(e.str);
+                        return true;
+                    }
+                    if (all_int) {
+                        v.elem_type = 5;
+                        v.arr_i64.reserve(j.arr.size());
+                        for (const auto& e : j.arr) v.arr_i64.push_back((int64_t)e.num);
+                        return true;
+                    }
+                    if (all_num) {
+                        v.elem_type = 6;
+                        v.arr_f64.reserve(j.arr.size());
+                        for (const auto& e : j.arr) v.arr_f64.push_back(e.num);
+                        return true;
+                    }
+                    return false;
+                }
+                default:
+                    return false;
+            }
+        };
+
+        const basalt::Json& kv = basalt_pack_->kv();
+        for (const auto& [key, j] : kv.obj) {
+            GgufMetaVal v;
+            if (!json_to_val(j, v)) {
+                close();
+                err = path + ": unsupported gguf_kv value for key " + key;
+                return false;
+            }
+            meta_[key] = std::move(v);
+        }
+        // Synthesized Nemochonk view of mistral5.* geometry (internal names only; the Basalt meta stays untouched).
+        auto set_i = [&](const char* k, int64_t x) { GgufMetaVal v; v.type = 11; v.i64 = x; v.u64 = (uint64_t)x; v.f64 = (double)x; meta_[k] = v; };
+        auto set_f = [&](const char* k, double x) { GgufMetaVal v; v.type = 6; v.f64 = x; meta_[k] = v; };
+        auto set_s = [&](const char* k, const char* s) { GgufMetaVal v; v.type = 8; v.str = s; meta_[k] = v; };
+        auto set_arr = [&](const char* k, std::vector<int64_t> xs) {
+            GgufMetaVal v; v.type = 9; v.elem_type = 5; v.arr_i64 = std::move(xs); meta_[k] = v;
+        };
+        set_s("general.architecture", "nemochonk");
+        // 40 text mixer blocks + the pack's trailing MTP block exposed as blk.40 for the embedded-MTP path.
+        set_i("nemochonk.block_count", (int64_t)basalt::kNumBlocks + 1);
+        set_i("nemochonk.nextn_predict_layers", 1);
+        set_i("nemochonk.embedding_length", basalt::kHidden);
+        set_i("nemochonk.context_length", 1048576);
+        set_f("nemochonk.attention.layer_norm_rms_epsilon", 1e-5);
+        set_f("nemochonk.attention.layer_norm_epsilon", 1e-6);
+        set_i("nemochonk.attention.head_count", basalt::kDsaHeads);
+        set_i("nemochonk.attention.key_length", basalt::kDsaHeadDim);
+        set_i("nemochonk.attention.value_length", basalt::kDsaHeadDim);
+        set_i("nemochonk.attention.indexer.head_count", basalt::kIdxHeads);
+        set_i("nemochonk.attention.indexer.key_length", basalt::kIdxDim);
+        set_i("nemochonk.attention.indexer.top_k", basalt::kTopK);
+        set_f("nemochonk.rope.freq_base", 10000.0);
+        set_i("nemochonk.ssm.conv_kernel", 4);
+        set_i("nemochonk.ssm.group_count", basalt::kGdpHeads);
+        set_i("nemochonk.ssm.state_size", basalt::kGdpK);
+        set_i("nemochonk.ssm.time_step_rank", basalt::kGdpHeads);
+        set_i("nemochonk.ssm.inner_size", basalt::kGdpHeads * basalt::kGdpV);
+        set_i("nemochonk.hyper_connection.count", 3);
+        set_i("nemochonk.expert_count", basalt::kNumExperts);
+        set_i("nemochonk.expert_used_count", basalt::kMoeTopK);
+        set_i("nemochonk.expert_shared_count", 1);
+        set_f("nemochonk.expert_weights_scale", 3.16);
+        set_i("nemochonk.moe_latent_size", basalt::kExpertLatent);
+        set_f("nemochonk.squared_relu_clamp_scale", 16.0);
+        set_s("nemochonk.router_bias_space", "score");
+        set_i("nemochonk.vocab_size", basalt::kVocab);
+        std::vector<int64_t> kv_heads, ffn_lens, exp_lens;
+        kv_heads.reserve(40); ffn_lens.reserve(40); exp_lens.reserve(40);
+        for (int b = 0; b < 40 && b < (int)basalt_map_.block_kind.size(); ++b) {
+            kv_heads.push_back(basalt_map_.block_kind[(size_t)b] == 1 ? 1 : 0);
+            ffn_lens.push_back(basalt_map_.block_dense_sublayer[(size_t)b] >= 0 ? 12288 : 0);
+            exp_lens.push_back(basalt_map_.block_moe_idx[(size_t)b] >= 0 ? basalt::kExpertHidden : 0);
+        }
+        set_arr("nemochonk.attention.head_count_kv", std::move(kv_heads));
+        set_arr("nemochonk.feed_forward_length", std::move(ffn_lens));
+        set_arr("nemochonk.expert_feed_forward_length", std::move(exp_lens));
+        // Basalt token types use 4 for [THINK]/[/THINK]; nc_tekken treats both 3 and 4 as control/special.
+        auto ttypes = meta_.find("tokenizer.ggml.token_type");
+        if (ttypes != meta_.end()) {
+            // keep as read from the pack (34/35 stay type 4); only the tokenizer's control test is widened.
+        }
+        for (const auto& v : basalt_map_.tensors) {
+            if (tensors_.count(v.name)) {
+                close();
+                err = path + ": duplicate virtual tensor " + v.name;
+                return false;
+            }
+            GgufTensorInfo ti;
+            ti.shard_idx = v.shard;
+            ti.gguf_type = v.gguf_type;
+            ti.dims = v.dims;
+            ti.file_offset = v.abs_offset;
+            ti.nbytes = v.nbytes;
+            ti.basalt_kind = (uint8_t)v.kind + 1;
+            ti.basalt_stride = v.stride;
+            ti.basalt_sub = v.sub;
+            ti.basalt_piece = v.piece;
+            switch (v.kind) {
+                case basalt::VKind::RawF32:    ti.qtype = NcQuantType::F32; break;
+                case basalt::VKind::RawBF16:   ti.qtype = NcQuantType::BF16; break;
+                case basalt::VKind::Mxfp8:     ti.qtype = NcQuantType::FP8_B32; break;
+                case basalt::VKind::ExpertUp:
+                case basalt::VKind::ExpertDown: ti.qtype = NcQuantType::MXFP4_BLK; break;
+                case basalt::VKind::Diag3:     ti.qtype = NcQuantType::F32; break;
+                case basalt::VKind::PrebakeSigmoid:
+                case basalt::VKind::PrebakeWrite2:
+                case basalt::VKind::PrebakeRetainDiag:
+                case basalt::VKind::PrebakeNegExpA: ti.qtype = NcQuantType::F32; break;
+                case basalt::VKind::Mxfp8GdpK:
+                case basalt::VKind::Mxfp8GdpV: ti.qtype = NcQuantType::FP8_B32; break;
+                case basalt::VKind::Bf16GdpBeta: ti.qtype = NcQuantType::BF16; break;
+                case basalt::VKind::F32GdpConv: ti.qtype = NcQuantType::F32; break;
+            }
+            if (ti.basalt_kind == (uint8_t)basalt::VKind::RawF32 + 1 ||
+                ti.basalt_kind == (uint8_t)basalt::VKind::RawBF16 + 1 ||
+                ti.basalt_kind == (uint8_t)basalt::VKind::Mxfp8 + 1 ||
+                ti.basalt_kind == (uint8_t)basalt::VKind::Diag3 + 1 ||
+                ti.basalt_kind == (uint8_t)basalt::VKind::PrebakeSigmoid + 1 ||
+                ti.basalt_kind == (uint8_t)basalt::VKind::PrebakeWrite2 + 1 ||
+                ti.basalt_kind == (uint8_t)basalt::VKind::PrebakeRetainDiag + 1 ||
+                ti.basalt_kind == (uint8_t)basalt::VKind::PrebakeNegExpA + 1 ||
+                ti.basalt_kind == (uint8_t)basalt::VKind::Mxfp8GdpK + 1 ||
+                ti.basalt_kind == (uint8_t)basalt::VKind::Mxfp8GdpV + 1 ||
+                ti.basalt_kind == (uint8_t)basalt::VKind::Bf16GdpBeta + 1 ||
+                ti.basalt_kind == (uint8_t)basalt::VKind::F32GdpConv + 1) {
+                uint64_t need = v.nbytes;
+                if (ti.basalt_kind == (uint8_t)basalt::VKind::Diag3 + 1 ||
+                    ti.basalt_kind == (uint8_t)basalt::VKind::PrebakeRetainDiag + 1) need = 12ull;
+                if (ti.file_offset > shard_sizes_[(size_t)ti.shard_idx] ||
+                    need > shard_sizes_[(size_t)ti.shard_idx] - ti.file_offset) {
+                    close();
+                    err = path + ": virtual tensor " + v.name + " exceeds shard bounds";
+                    return false;
+                }
+            }
+            tensors_.emplace(v.name, std::move(ti));
+        }
+        return true;
+    }
+
     bool has(const std::string& name) const { return tensors_.find(name) != tensors_.end(); }
     const GgufTensorInfo* find(const std::string& name) const {
         auto it = tensors_.find(name);
@@ -690,6 +949,50 @@ public:
             err = "GGUF read_slice offset overflow for " + name;
             return false;
         }
+        if (ti.basalt_kind != 0) {
+            const basalt::VKind kind = (basalt::VKind)(ti.basalt_kind - 1);
+            if (kind == basalt::VKind::Mxfp8) {
+                if ((byte_off % 132ull) != 0 || (nbytes % 132ull) != 0) {
+                    err = "Basalt MXFP8 read_slice must align to 132-byte blocks for " + name;
+                    return false;
+                }
+                std::vector<uint8_t> raw(nbytes);
+                if (!read_raw(ti.shard_idx, ti.file_offset + byte_off, raw.data(), nbytes, err)) return false;
+                basalt::convert_mxfp8_to_fp8b32(raw.data(), static_cast<uint8_t*>(dst), nbytes / 132ull);
+                return true;
+            }
+            if (kind == basalt::VKind::ExpertUp || kind == basalt::VKind::ExpertDown) {
+                const uint64_t piece = ti.basalt_piece;
+                if (piece == 0 || ti.basalt_stride == 0) { err = "invalid Basalt expert view for " + name; return false; }
+                const uint64_t e = byte_off / piece;
+                const uint64_t within = byte_off % piece;
+                if (e >= (uint64_t)basalt::kNumExperts || nbytes > piece - within) {
+                    err = "Basalt expert slice out of bounds for " + name;
+                    return false;
+                }
+                const uint64_t actual = ti.file_offset + e * ti.basalt_stride + ti.basalt_sub + within;
+                if (actual > shard_sizes_[(size_t)ti.shard_idx] ||
+                    (uint64_t)nbytes > shard_sizes_[(size_t)ti.shard_idx] - actual) {
+                    err = "Basalt expert slice exceeds shard bounds for " + name;
+                    return false;
+                }
+                return read_raw(ti.shard_idx, actual, dst, nbytes, err);
+            }
+            if (kind == basalt::VKind::PrebakeSigmoid || kind == basalt::VKind::PrebakeWrite2 ||
+                kind == basalt::VKind::PrebakeRetainDiag || kind == basalt::VKind::PrebakeNegExpA ||
+                kind == basalt::VKind::Diag3 || kind == basalt::VKind::Mxfp8GdpK ||
+                kind == basalt::VKind::Mxfp8GdpV || kind == basalt::VKind::Bf16GdpBeta ||
+                kind == basalt::VKind::F32GdpConv) {
+                std::vector<uint8_t> full((size_t)ti.nbytes);
+                if (!read_tensor(name, full.data(), full.size(), err)) return false;
+                std::memcpy(dst, full.data() + byte_off, nbytes);
+                return true;
+            }
+            if (kind == basalt::VKind::Mxfp8 || kind == basalt::VKind::RawF32 || kind == basalt::VKind::RawBF16)
+                return read_raw(ti.shard_idx, ti.file_offset + byte_off, dst, nbytes, err);
+            err = "unsupported Basalt slice kind for " + name;
+            return false;
+        }
         return read_raw(ti.shard_idx, ti.file_offset + byte_off, dst, nbytes, err);
     }
 
@@ -700,6 +1003,149 @@ public:
         if (nbytes != ti.nbytes) {
             err = "GGUF tensor byte-size mismatch for " + name + ": expected " +
                   std::to_string(nbytes) + ", got " + std::to_string(ti.nbytes);
+            return false;
+        }
+        if (ti.basalt_kind != 0) {
+            const basalt::VKind kind = (basalt::VKind)(ti.basalt_kind - 1);
+            switch (kind) {
+                case basalt::VKind::Mxfp8: {
+                    std::vector<uint8_t> raw(nbytes);
+                    if (!read_raw(ti.shard_idx, ti.file_offset, raw.data(), nbytes, err)) return false;
+                    basalt::convert_mxfp8_to_fp8b32(raw.data(), static_cast<uint8_t*>(dst), nbytes / 132ull);
+                    return true;
+                }
+                case basalt::VKind::Diag3: {
+                    float src[3] = {};
+                    if (!read_raw(ti.shard_idx, ti.file_offset, src, sizeof(src), err)) return false;
+                    float* out = static_cast<float*>(dst);
+                    for (int i = 0; i < 9; ++i) out[i] = 0.0f;
+                    out[0] = src[0]; out[4] = src[1]; out[8] = src[2];
+                    return true;
+                }
+                case basalt::VKind::PrebakeSigmoid: {
+                    if (nbytes % 4 != 0) { err = "bad prebake sigmoid size for " + name; return false; }
+                    const size_t n = nbytes / 4;
+                    std::vector<float> src(n);
+                    if (!read_raw(ti.shard_idx, ti.file_offset, src.data(), nbytes, err)) return false;
+                    float* out = static_cast<float*>(dst);
+                    for (size_t i = 0; i < n; ++i) out[i] = 1.0f / (1.0f + std::exp(-src[i]));
+                    return true;
+                }
+                case basalt::VKind::PrebakeWrite2: {
+                    if (nbytes != 12) { err = "bad prebake write size for " + name; return false; }
+                    float src[3] = {};
+                    if (!read_raw(ti.shard_idx, ti.file_offset, src, sizeof(src), err)) return false;
+                    float* out = static_cast<float*>(dst);
+                    for (int i = 0; i < 3; ++i) out[i] = 2.0f / (1.0f + std::exp(-src[i]));
+                    return true;
+                }
+                case basalt::VKind::PrebakeRetainDiag: {
+                    if (nbytes != 36) { err = "bad prebake retain size for " + name; return false; }
+                    float src[3] = {};
+                    if (!read_raw(ti.shard_idx, ti.file_offset, src, sizeof(src), err)) return false;
+                    float* out = static_cast<float*>(dst);
+                    for (int i = 0; i < 9; ++i) out[i] = 0.0f;
+                    for (int i = 0; i < 3; ++i) {
+                        // 1 - max_forget * sigmoid(-retain), max_forget = 0.1 (validated from pack meta).
+                        const float r = 1.0f - 0.1f * (1.0f / (1.0f + std::exp(src[i])));
+                        out[i * 3 + i] = r;
+                    }
+                    return true;
+                }
+                case basalt::VKind::PrebakeNegExpA: {
+                    if (nbytes % 4 != 0) { err = "bad prebake A_log size for " + name; return false; }
+                    const size_t n = nbytes / 4;
+                    std::vector<float> src(n);
+                    if (!read_raw(ti.shard_idx, ti.file_offset, src.data(), nbytes, err)) return false;
+                    float* out = static_cast<float*>(dst);
+                    for (size_t i = 0; i < n; ++i) out[i] = -(float)std::exp((double)src[i]);
+                    return true;
+                }
+                case basalt::VKind::Mxfp8GdpK: {
+                    // 24 heads x 3 Householder steps x 128 rows; Basalt [head][step] -> GGUF [step][head].
+                    constexpr uint64_t kBlocks = 24, kRowBytes = 132 * kBlocks;
+                    if (nbytes != 9216ull * kRowBytes) { err = "bad GDP K reorder size for " + name; return false; }
+                    std::vector<uint8_t> src(nbytes);
+                    if (!read_raw(ti.shard_idx, ti.file_offset, src.data(), nbytes, err)) return false;
+                    uint8_t* out = static_cast<uint8_t*>(dst);
+                    for (int u = 0; u < 3; ++u)
+                        for (int h = 0; h < 24; ++h)
+                            for (int d = 0; d < 128; ++d) {
+                                const uint64_t sr = ((uint64_t)h * 3 + (uint64_t)u) * 128ull + (uint64_t)d;
+                                const uint64_t dr = ((uint64_t)u * 24 + (uint64_t)h) * 128ull + (uint64_t)d;
+                                basalt::convert_mxfp8_to_fp8b32(src.data() + sr * kRowBytes, out + dr * kRowBytes, kBlocks);
+                            }
+                    return true;
+                }
+                case basalt::VKind::Mxfp8GdpV: {
+                    // 24 heads x 3 steps x 64 rows; Basalt [head][step] -> GGUF [step][head].
+                    constexpr uint64_t kBlocks = 24, kRowBytes = 132 * kBlocks;
+                    if (nbytes != 4608ull * kRowBytes) { err = "bad GDP V reorder size for " + name; return false; }
+                    std::vector<uint8_t> src(nbytes);
+                    if (!read_raw(ti.shard_idx, ti.file_offset, src.data(), nbytes, err)) return false;
+                    uint8_t* out = static_cast<uint8_t*>(dst);
+                    for (int u = 0; u < 3; ++u)
+                        for (int h = 0; h < 24; ++h)
+                            for (int d = 0; d < 64; ++d) {
+                                const uint64_t sr = ((uint64_t)h * 3 + (uint64_t)u) * 64ull + (uint64_t)d;
+                                const uint64_t dr = ((uint64_t)u * 24 + (uint64_t)h) * 64ull + (uint64_t)d;
+                                basalt::convert_mxfp8_to_fp8b32(src.data() + sr * kRowBytes, out + dr * kRowBytes, kBlocks);
+                            }
+                    return true;
+                }
+                case basalt::VKind::Bf16GdpBeta: {
+                    constexpr uint64_t kRowBytes = 3072ull * 2ull;
+                    if (nbytes != 72ull * kRowBytes) { err = "bad GDP beta reorder size for " + name; return false; }
+                    std::vector<uint8_t> src(nbytes);
+                    if (!read_raw(ti.shard_idx, ti.file_offset, src.data(), nbytes, err)) return false;
+                    uint8_t* out = static_cast<uint8_t*>(dst);
+                    for (int u = 0; u < 3; ++u)
+                        for (int h = 0; h < 24; ++h) {
+                            const uint64_t sr = (uint64_t)h * 3ull + (uint64_t)u;
+                            const uint64_t dr = (uint64_t)u * 24ull + (uint64_t)h;
+                            std::memcpy(out + dr * kRowBytes, src.data() + sr * kRowBytes, kRowBytes);
+                        }
+                    return true;
+                }
+                case basalt::VKind::F32GdpConv: {
+                    constexpr uint64_t kCh = 16896, kTaps = 4;
+                    if (nbytes != kCh * kTaps * sizeof(float)) { err = "bad GDP conv reorder size for " + name; return false; }
+                    std::vector<uint8_t> src(nbytes);
+                    if (!read_raw(ti.shard_idx, ti.file_offset, src.data(), nbytes, err)) return false;
+                    uint8_t* out = static_cast<uint8_t*>(dst);
+                    const uint64_t tapBytes = kTaps * sizeof(float);
+                    // Q channels 0..3071 are unchanged.
+                    std::memcpy(out, src.data(), 3072ull * tapBytes);
+                    for (int u = 0; u < 3; ++u) {
+                        for (int h = 0; h < 24; ++h) {
+                            for (int d = 0; d < 128; ++d) {
+                                const uint64_t sc = 3072ull + ((uint64_t)h * 3 + (uint64_t)u) * 128ull + (uint64_t)d;
+                                const uint64_t dc = 3072ull + ((uint64_t)u * 24 + (uint64_t)h) * 128ull + (uint64_t)d;
+                                std::memcpy(out + dc * tapBytes, src.data() + sc * tapBytes, tapBytes);
+                            }
+                            for (int d = 0; d < 64; ++d) {
+                                const uint64_t sc = 12288ull + ((uint64_t)h * 3 + (uint64_t)u) * 64ull + (uint64_t)d;
+                                const uint64_t dc = 12288ull + ((uint64_t)u * 24 + (uint64_t)h) * 64ull + (uint64_t)d;
+                                std::memcpy(out + dc * tapBytes, src.data() + sc * tapBytes, tapBytes);
+                            }
+                        }
+                    }
+                    return true;
+                }
+                case basalt::VKind::ExpertUp:
+                case basalt::VKind::ExpertDown: {
+                    uint8_t* p = static_cast<uint8_t*>(dst);
+                    for (int e = 0; e < basalt::kNumExperts; ++e) {
+                        if (!read_slice(name, (uint64_t)e * ti.basalt_piece, p + (size_t)e * ti.basalt_piece,
+                                        (size_t)ti.basalt_piece, err)) return false;
+                    }
+                    return true;
+                }
+                case basalt::VKind::RawF32:
+                case basalt::VKind::RawBF16:
+                    return read_raw(ti.shard_idx, ti.file_offset, dst, nbytes, err);
+            }
+            err = "unsupported Basalt tensor kind for " + name;
             return false;
         }
         return read_raw(ti.shard_idx, ti.file_offset, dst, nbytes, err);
@@ -721,10 +1167,10 @@ public:
         out.resize((size_t)total);
         if (ti.qtype == NcQuantType::F32) {
             if ((uint64_t)total * 4ULL != ti.nbytes) { err = "GGUF F32 size mismatch for " + name; return false; }
-            return read_raw(ti.shard_idx, ti.file_offset, out.data(), (size_t)total * 4, err);
+            return read_tensor(name, out.data(), (size_t)total * 4, err);
         }
         std::vector<uint8_t> raw((size_t)ti.nbytes);
-        if (!read_raw(ti.shard_idx, ti.file_offset, raw.data(), raw.size(), err)) return false;
+        if (!read_tensor(name, raw.data(), raw.size(), err)) return false;
         int64_t K = ti.dims.empty() ? total : ti.dims[0];
         int64_t rows = (K > 0) ? (total / K) : 1;
         size_t rb = nc_qtype_row_bytes(ti.qtype, K);
@@ -750,6 +1196,10 @@ private:
     std::vector<std::string> shard_paths_;
     std::vector<uint64_t> shard_sizes_;
     std::vector<int> fds_;
+    int source_kind_ = 0;
+    std::unique_ptr<basalt::Pack> basalt_pack_;
+    std::unique_ptr<basalt::Overlay> basalt_overlay_;
+    basalt::Mapping basalt_map_;
     std::unordered_map<std::string, GgufMetaVal> meta_;
     std::unordered_map<std::string, GgufTensorInfo> tensors_;
 
