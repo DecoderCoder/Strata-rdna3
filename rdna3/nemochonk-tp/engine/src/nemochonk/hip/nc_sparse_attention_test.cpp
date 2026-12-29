@@ -109,24 +109,58 @@ static int test_indexer() {
     for (auto& x : kk) x = f2bf(nd(rng));
     __nv_bfloat16 *dq = nullptr, *dw = nullptr, *dk = nullptr;
     float* dsc = nullptr;
+    float* dsc_ref = nullptr;
     int32_t* dout = nullptr;
     ck(cudaMalloc(&dq, qk.size() * 2), "idx q"); ck(cudaMalloc(&dw, wk.size() * 2), "idx w");
     ck(cudaMalloc(&dk, kk.size() * 2), "idx k");
     ck(cudaMalloc(&dsc, (size_t)T * (POS + T) * 4), "idx scores");
+    ck(cudaMalloc(&dsc_ref, (size_t)T * (POS + T) * 4), "idx ref scores");
     ck(cudaMalloc(&dout, (size_t)T * TOPK * 4), "idx topk");
     ck(cudaMemcpy(dq, qk.data(), qk.size() * 2, cudaMemcpyHostToDevice), "q h2d");
     ck(cudaMemcpy(dw, wk.data(), wk.size() * 2, cudaMemcpyHostToDevice), "w h2d");
     ck(cudaMemcpy(dk, kk.data(), kk.size() * 2, cudaMemcpyHostToDevice), "k h2d");
+    set_env_bool("STRATA_NC_IDX_REF", false);
     nc_dsa_indexer_topk((const __nv_bfloat16*)dq, (const __nv_bfloat16*)dw,
                         (const __nv_bfloat16*)dk, dsc, dout, POS, T, NH, D, TOPK,
                         0, nullptr, false, false, nullptr, 0);
     ck(cudaGetLastError(), "indexer launch");
     ck(cudaDeviceSynchronize(), "indexer sync");
+    set_env_bool("STRATA_NC_IDX_REF", true);
+    nc_dsa_indexer_topk((const __nv_bfloat16*)dq, (const __nv_bfloat16*)dw,
+                        (const __nv_bfloat16*)dk, dsc_ref, dout, POS, T, NH, D, TOPK,
+                        0, nullptr, false, true, nullptr, 0);
+    ck(cudaGetLastError(), "indexer ref launch");
+    ck(cudaDeviceSynchronize(), "indexer ref sync");
+    set_env_bool("STRATA_NC_IDX_REF", false);
     const int max_kv = POS + T;
     std::vector<float> sc((size_t)T * max_kv);
+    std::vector<float> sc_ref((size_t)T * max_kv);
     std::vector<int32_t> out((size_t)T * TOPK);
     ck(cudaMemcpy(sc.data(), dsc, sc.size() * 4, cudaMemcpyDeviceToHost), "scores d2h");
+    ck(cudaMemcpy(sc_ref.data(), dsc_ref, sc_ref.size() * 4, cudaMemcpyDeviceToHost), "ref scores d2h");
     ck(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost), "topk d2h");
+    set_env_bool("STRATA_NC_IDX_Q2", true);
+    nc_dsa_indexer_topk((const __nv_bfloat16*)dq, (const __nv_bfloat16*)dw,
+                        (const __nv_bfloat16*)dk, dsc, dout, POS, T, NH, D, TOPK,
+                        0, nullptr, false, true, nullptr, 0);
+    ck(cudaGetLastError(), "indexer q2 launch");
+    ck(cudaDeviceSynchronize(), "indexer q2 sync");
+    set_env_bool("STRATA_NC_IDX_Q2", false);
+    std::vector<float> sc_q2((size_t)T * max_kv);
+    ck(cudaMemcpy(sc_q2.data(), dsc, sc_q2.size() * 4, cudaMemcpyDeviceToHost), "q2 scores d2h");
+    int score_bits_bad = 0, q2_bits_bad = 0;
+    for (int t = 0; t < T; ++t) {
+        const int last = POS + t;
+        for (int j = 0; j <= last; ++j) {
+            const float a = sc[(size_t)t * max_kv + j];
+            const float b = sc_ref[(size_t)t * max_kv + j];
+            const float c = sc_q2[(size_t)t * max_kv + j];
+            uint32_t ua, ub, uc;
+            std::memcpy(&ua, &a, 4); std::memcpy(&ub, &b, 4); std::memcpy(&uc, &c, 4);
+            if (ua != ub) ++score_bits_bad;
+            if (uc != ub) ++q2_bits_bad;
+        }
+    }
     const float w_scale = 1.0f / std::sqrt((float)(D * NH));
     double max_err = 0.0;
     int selected_bad = 0, order_bad = 0;
@@ -179,15 +213,18 @@ static int test_indexer() {
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, e0, e1);
     cudaEventDestroy(e0); cudaEventDestroy(e1);
-    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dout);
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dsc_ref); cudaFree(dout);
     std::printf("[BENCH] BF16 indexer N=%d T=%d topk=%d: %.3f ms/call; max |score-double ref|=%.3e\n",
                 max_kv, T, TOPK, (double)ms / REPS, max_err);
-    if (selected_bad || order_bad || max_err > 0.25) {
-        std::fprintf(stderr, "indexer test: FAIL selected_bad=%d order_bad=%d max_err=%.4g\n",
-                     selected_bad, order_bad, max_err);
+    std::printf("[CHECK] indexer score bitwise mismatches vs old scorer: h4=%d q2=%d\n",
+                score_bits_bad, q2_bits_bad);
+    if (selected_bad || order_bad || score_bits_bad || q2_bits_bad || max_err > 0.25) {
+        std::fprintf(stderr, "indexer test: FAIL selected_bad=%d order_bad=%d score_bits_bad=%d q2_bits_bad=%d max_err=%.4g\n",
+                     selected_bad, order_bad, score_bits_bad, q2_bits_bad, max_err);
         return 1;
     }
-    std::printf("[PASS] indexer scores/selection (selected=%d, order_bad=%d)\n", selected_bad, order_bad);
+    std::printf("[PASS] indexer scores/selection (selected=%d, order_bad=%d, bits_bad=%d)\n",
+                selected_bad, order_bad, score_bits_bad);
     return 0;
 }
 

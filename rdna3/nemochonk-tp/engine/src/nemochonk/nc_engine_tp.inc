@@ -919,18 +919,20 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
                 g.d_gdp_wy = g.d_fp8_deq;
                 g.gdp_wy_bytes = g.fp8_deq_elems * sizeof(__nv_bfloat16);
                 g.gdp_wy_owner = 1;
-            } else if (g.d_idx_scores != nullptr && idx_bytes >= wy_min) {
-                g.d_gdp_wy = g.d_idx_scores;
-                g.gdp_wy_bytes = idx_bytes;
-                g.gdp_wy_owner = 2;
             } else if (g.d_moe_inter != nullptr &&
                        (size_t)Tmax * (size_t)K * (size_t)I * sizeof(__nv_bfloat16) >= wy_min) {
                 // Routed-expert intermediates are live only in the FFN stage; the mixer GDP
                 // WY workspace can reuse the same VRAM on the same stream (no extra allocation).
+                // Prefer this large scratch over the smaller indexer score tile so the WY
+                // path keeps large sub_T chunks after IDX_TILE grew to 128 rows.
                 // d_moe_inter is resized by tp_phase_resize_scratch: owner=3 must rebind there.
                 g.d_gdp_wy = g.d_moe_inter;
                 g.gdp_wy_bytes = (size_t)Tmax * (size_t)K * (size_t)I * sizeof(__nv_bfloat16);
                 g.gdp_wy_owner = 3;
+            } else if (g.d_idx_scores != nullptr && idx_bytes >= wy_min) {
+                g.d_gdp_wy = g.d_idx_scores;
+                g.gdp_wy_bytes = idx_bytes;
+                g.gdp_wy_owner = 2;
             } else if ((g.d_gdp_wy = g.dev_alloc<uint8_t>(wy_compact, err)) != nullptr) {
                 g.gdp_wy_bytes = wy_compact;
                 g.gdp_wy_owner = 4;
@@ -3755,6 +3757,52 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
             }
         }
     }
+    // Phase 9: keep cold experts that are already in a prefill ring stage slot
+    // where the decode slot plan can place them, and permute the destination
+    // slot assignment to maximise those hits.  The stage cache is exact and
+    // tracked per slot across chunks; every retained slot is verified against
+    // tp_host_expert before its H2D copy is skipped.  This shortens the
+    // prefill->decode transition without changing the resident expert set.
+    for (int r = 0; r < TP; ++r) {
+        for (auto& bw : impl_->tp_blocks[(size_t)r]) {
+            auto& m = bw.moe;
+            if (!m.tp_phase_enabled || !m.tp_phase_policy_enabled) continue;
+            const int R = m.tp_phase_resident_cold;
+            const int spill = m.tp_spill_count;
+            if (R <= 0 || (int)m.tp_online_slot_hs.size() != R || spill <= 0 ||
+                (int)m.tp_host_expert.size() < spill || m.tp_prefill_stage_expert.empty())
+                continue;
+            // Keep the resident set chosen by the policy, but assign it to
+            // physical cold slots so cached stage experts stay put.  Remaining
+            // host-spill indices are sorted ascending into the extension slots,
+            // giving one contiguous DMA run where possible.
+            std::vector<char> resident((size_t)spill, 0), placed((size_t)spill, 0);
+            for (int j = 0; j < R; ++j) {
+                const int hs = m.tp_online_slot_hs[(size_t)j];
+                if (hs >= 0 && hs < spill) resident[(size_t)hs] = 1;
+            }
+            std::vector<int> new_slots((size_t)R, -1);
+            const int stage_n = std::min((int)m.tp_prefill_stage_expert.size(), R);
+            for (int s = 0; s < stage_n; ++s) {
+                const int idx = m.tp_prefill_stage_expert[(size_t)s];
+                if (idx < 0 || (size_t)idx >= m.tp_spill_slot.size()) continue;
+                const int hs = m.tp_spill_slot[(size_t)idx];
+                if (hs < 0 || hs >= spill || !resident[(size_t)hs] || placed[(size_t)hs] ||
+                    m.tp_host_expert[(size_t)hs] != idx) continue;
+                new_slots[(size_t)s] = hs;
+                placed[(size_t)hs] = 1;
+            }
+            int fill = 0;
+            for (int hs = 0; hs < spill; ++hs) {
+                if (!resident[(size_t)hs] || placed[(size_t)hs]) continue;
+                while (fill < R && new_slots[(size_t)fill] >= 0) ++fill;
+                if (fill >= R) break;
+                new_slots[(size_t)fill] = hs;
+                placed[(size_t)hs] = 1;
+            }
+            for (int j = 0; j < R; ++j) m.tp_online_slot_hs[(size_t)j] = new_slots[(size_t)j];
+        }
+    }
     // Validate the entire plan before queuing DMA on either rank.
     for (const auto& blocks : impl_->tp_blocks) {
         for (const auto& bw : blocks) {
@@ -3782,14 +3830,31 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
             const int resident_cold = m.tp_phase_resident_cold;
             if (resident_cold <= 0) continue;
             const size_t bytes = (size_t)resident_cold * eb;
+            size_t layer_copy_bytes = 0;
             if (m.tp_phase_policy_enabled) {
                 const auto& slots = m.tp_online_slot_hs;
+                auto cached_stage = [&](int j) -> bool {
+                    if (!fast_reload || j < 0 || (size_t)j >= m.tp_prefill_stage_expert.size()) return false;
+                    const int idx = m.tp_prefill_stage_expert[(size_t)j];
+                    const int hs = slots[(size_t)j];
+                    return idx >= 0 && hs >= 0 && (size_t)hs < m.tp_host_expert.size() &&
+                           m.tp_host_expert[(size_t)hs] == idx;
+                };
                 for (int j = 0; j < resident_cold;) {
-                    const int run = fast_reload ? phase_policy::reload_run(slots, j, m.tp_spill_stage) : 1;
+                    if (cached_stage(j)) {
+                        // Already resident in this exact physical slot from prefill.
+                        ++j;
+                        continue;
+                    }
+                    int max_run = 1;
+                    while (j + max_run < resident_cold && !cached_stage(j + max_run)) ++max_run;
+                    int run = fast_reload ? phase_policy::reload_run(slots, j, m.tp_spill_stage) : 1;
+                    if (run > max_run) run = max_run;
                     NC_CUDA_CHECK(cudaMemcpyAsync(m.gpu_slot_base(m.tp_spill_keep + j, m.eb),
                                                   m.tp_host_spill + (size_t)slots[j] * eb, (size_t)run * eb,
                                                   cudaMemcpyHostToDevice, g.copy_stream));
                     ++reload_copies;
+                    layer_copy_bytes += (size_t)run * eb;
                     j += run;
                 }
             } else {
@@ -3797,8 +3862,9 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
                 NC_CUDA_CHECK(cudaMemcpyAsync(m.gpu_slot_base(m.tp_spill_keep, m.eb),
                                               m.tp_host_spill, bytes,
                                               cudaMemcpyHostToDevice, g.copy_stream));
+                layer_copy_bytes = bytes;
             }
-            reload_bytes += bytes;
+            reload_bytes += layer_copy_bytes;
         }
         if (!fast_reload) NC_CUDA_CHECK(cudaStreamSynchronize(g.copy_stream));
     }
@@ -3820,6 +3886,13 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
             if (!m.tp_phase_enabled) continue;
             const int local_E = impl_->tp_exp_end[(size_t)r] - impl_->tp_exp_start[(size_t)r];
             std::vector<int32_t> hmap((size_t)local_E, -1);
+            std::vector<int> hs_phys_slot((size_t)m.tp_spill_count, -1);
+            if (m.tp_phase_policy_enabled) {
+                for (int j = 0; j < (int)m.tp_online_slot_hs.size(); ++j) {
+                    const int hs = m.tp_online_slot_hs[(size_t)j];
+                    if (hs >= 0 && hs < (int)hs_phys_slot.size()) hs_phys_slot[(size_t)hs] = j;
+                }
+            }
             for (int le = 0; le < local_E; ++le) {
                 if (m.tp_expert_slot[(size_t)le] >= 0) {
                     hmap[(size_t)le] = m.tp_expert_slot[(size_t)le];
@@ -3827,7 +3900,8 @@ bool NcEngine::tp_phase_enter_decode(std::string& err) {
                     const int hs = m.tp_spill_slot[(size_t)le];
                     if (m.tp_phase_policy_enabled && m.tp_online_policy) {
                         if (m.tp_online_policy->is_resident(0, hs)) {
-                            const int sl = m.tp_online_policy->slot_of(0, hs);
+                            const int sl = (hs >= 0 && hs < (int)hs_phys_slot.size())
+                                               ? hs_phys_slot[(size_t)hs] : -1;
                             hmap[(size_t)le] = (sl >= 0) ? (m.tp_spill_keep + sl) : -(hs + 1);
                         } else {
                             hmap[(size_t)le] = -(hs + 1);

@@ -22,6 +22,14 @@ static void ck(cudaError_t e, const char* what) {
     }
 }
 
+static void set_env_bool(const char* key, const char* value) {
+#ifdef _WIN32
+    _putenv_s(key, value);
+#else
+    setenv(key, value, 1);
+#endif
+}
+
 static uint16_t f2bf16(float x) {
     uint32_t u;
     std::memcpy(&u, &x, 4);
@@ -196,6 +204,127 @@ static void test_prefill_bitwise() {
     cudaStreamDestroy(stream);
 }
 
+// Exact BF16 activation path over column W2 versus row-major deterministic
+// T=1: must be bitwise identical (same BF16 inputs, same per-block MXFP4 dot
+// order and the same warp-reduce tree).  Also times row, exact-column and
+// approximate-Q8-column execution including W1 and partial reduction.
+static void test_decode_exact() {
+    constexpr int L = 768, I = 4096;
+    constexpr int nb1 = L / 32, nb2 = I / 32;
+    const size_t off_s1 = (size_t)I * (L / 2);
+    const size_t off_w2 = off_s1 + (size_t)I * nb1;
+    const size_t off_s2 = off_w2 + (size_t)L * (I / 2);
+    const size_t eb = off_s2 + (size_t)L * nb2;
+    std::mt19937 rng(0xdec0deu);
+    std::vector<uint8_t> w1p((size_t)I * (L / 2)), w1s((size_t)I * nb1);
+    std::vector<uint8_t> w2p((size_t)L * (I / 2)), w2s((size_t)L * nb2);
+    for (auto& v : w1p) v = (uint8_t)(rng() & 0xffu);
+    for (auto& v : w2p) v = (uint8_t)(rng() & 0xffu);
+    for (auto& v : w1s) v = (uint8_t)(124 + (rng() % 2));
+    for (auto& v : w2s) v = (uint8_t)(122 + (rng() % 2));
+    std::vector<uint8_t> w2col(w2s.size() + w2p.size());
+    nc_dq::convert_mxfp4_ocp_to_col_cells(w2p.data(), w2s.data(), w2col.data(), L, I);
+    std::vector<uint8_t> rowbuf(eb, 0), colbuf(eb, 0);
+    std::memcpy(rowbuf.data(), w1p.data(), w1p.size());
+    std::memcpy(rowbuf.data() + off_s1, w1s.data(), w1s.size());
+    std::memcpy(rowbuf.data() + off_w2, w2p.data(), w2p.size());
+    std::memcpy(rowbuf.data() + off_s2, w2s.data(), w2s.size());
+    std::memcpy(colbuf.data(), w1p.data(), w1p.size());
+    std::memcpy(colbuf.data() + off_s1, w1s.data(), w1s.size());
+    // ColumnCell128x32 replaces the combined w2_packed+w2_scale region; do
+    // not overwrite its tail with the unused row-major scale bytes.
+    std::memcpy(colbuf.data() + off_w2, w2col.data(), w2col.size());
+    std::vector<uint16_t> hx(L);
+    for (auto& v : hx) {
+        const float x = -0.35f + 0.0125f * (float)(rng() % 80);
+        v = f2bf16(x);
+    }
+    uint8_t *d_row = nullptr, *d_col = nullptr;
+    __nv_bfloat16 *d_x = nullptr, *d_inter = nullptr;
+    float *d_lr = nullptr, *d_lc = nullptr, *d_pr = nullptr, *d_pc = nullptr;
+    int32_t *d_ids = nullptr;
+    float *d_wt = nullptr;
+    ck(cudaMalloc(&d_row, eb), "rowpool");
+    ck(cudaMalloc(&d_col, eb), "colpool");
+    ck(cudaMalloc(&d_x, (size_t)L * 2), "dec x");
+    ck(cudaMalloc(&d_inter, (size_t)I * 2), "dec inter");
+    ck(cudaMalloc(&d_lr, (size_t)L * 4), "dec lr");
+    ck(cudaMalloc(&d_lc, (size_t)L * 4), "dec lc");
+    ck(cudaMalloc(&d_pr, (size_t)L * 4), "dec pr");
+    ck(cudaMalloc(&d_pc, (size_t)L * 4), "dec pc");
+    ck(cudaMalloc(&d_ids, 4), "dec ids");
+    ck(cudaMalloc(&d_wt, 4), "dec wt");
+    const int32_t hid = 0;
+    const float hwt = 0.7f;
+    ck(cudaMemcpy(d_row, rowbuf.data(), eb, cudaMemcpyHostToDevice), "rowpool cp");
+    ck(cudaMemcpy(d_col, colbuf.data(), eb, cudaMemcpyHostToDevice), "colpool cp");
+    ck(cudaMemcpy(d_x, hx.data(), (size_t)L * 2, cudaMemcpyHostToDevice), "dec x cp");
+    ck(cudaMemcpy(d_ids, &hid, 4, cudaMemcpyHostToDevice), "dec id cp");
+    ck(cudaMemcpy(d_wt, &hwt, 4, cudaMemcpyHostToDevice), "dec wt cp");
+    cudaStream_t stream;
+    ck(cudaStreamCreate(&stream), "dec stream");
+    const float clamp_scale = 16.0f;
+    set_env_bool("STRATA_NC_W2_COL_EXACT", "0");
+    nc_mxfp4_experts_gpu_direct_t1(d_x, d_row, eb, off_s1, off_w2, off_s2, d_ids, d_wt,
+        d_inter, d_lr, 1, 1, L, I, clamp_scale, stream, 0, 1, nullptr, nullptr, nullptr,
+        d_pr, true, false);
+    ck(cudaStreamSynchronize(stream), "dec row sync");
+    set_env_bool("STRATA_NC_W2_COL_EXACT", "1");
+    nc_mxfp4_experts_gpu_direct_t1(d_x, d_col, eb, off_s1, off_w2, off_s2, d_ids, d_wt,
+        d_inter, d_lc, 1, 1, L, I, clamp_scale, stream, 0, 1, nullptr, nullptr, nullptr,
+        d_pc, true, true);
+    ck(cudaStreamSynchronize(stream), "dec col exact sync");
+    std::vector<float> hr(L), hc(L);
+    ck(cudaMemcpy(hr.data(), d_lr, (size_t)L * 4, cudaMemcpyDeviceToHost), "get lr");
+    ck(cudaMemcpy(hc.data(), d_lc, (size_t)L * 4, cudaMemcpyDeviceToHost), "get lc");
+    size_t bad = 0, first = 0;
+    double maxabs = 0.0;
+    for (size_t i = 0; i < hc.size(); ++i) {
+        if (std::memcmp(&hr[i], &hc[i], 4) != 0) {
+            if (!bad) first = i;
+            ++bad;
+            maxabs = std::max(maxabs, std::fabs((double)hr[i] - (double)hc[i]));
+        }
+    }
+    if (bad) {
+        std::fprintf(stderr, "W2 exact BF16 column decode mismatch: %zu/%d first=%zu row=%g col=%g maxabs=%g\n",
+                     bad, L, first, (double)hr[first], (double)hc[first], maxabs);
+        std::exit(1);
+    }
+    std::printf("W2 exact BF16 column T=1 decode vs row-major deterministic: PASS bitwise identical (%d outputs)\n", L);
+
+    auto bench = [&](const char* name, bool col, bool exact) {
+        set_env_bool("STRATA_NC_W2_COL_EXACT", exact ? "1" : "0");
+        const int reps = 100;
+        for (int i = 0; i < 5; ++i)
+            nc_mxfp4_experts_gpu_direct_t1(d_x, col ? d_col : d_row, eb, off_s1, off_w2, off_s2,
+                d_ids, d_wt, d_inter, col ? d_lc : d_lr, 1, 1, L, I, clamp_scale, stream, 0, 1,
+                nullptr, nullptr, nullptr, col ? d_pc : d_pr, true, col);
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        cudaEventRecord(e0, stream);
+        for (int i = 0; i < reps; ++i)
+            nc_mxfp4_experts_gpu_direct_t1(d_x, col ? d_col : d_row, eb, off_s1, off_w2, off_s2,
+                d_ids, d_wt, d_inter, col ? d_lc : d_lr, 1, 1, L, I, clamp_scale, stream, 0, 1,
+                nullptr, nullptr, nullptr, col ? d_pc : d_pr, true, col);
+        cudaEventRecord(e1, stream);
+        ck(cudaDeviceSynchronize(), "dec bench sync");
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, e0, e1);
+        std::printf("[BENCH] W2 T=1 %-22s %.2f us/call (W1 + W2 + task reduce)\n",
+                    name, (double)ms * 1000.0 / reps);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+    };
+    bench("row-major exact BF16", false, false);
+    bench("column exact BF16", true, true);
+    bench("column Q8 approximate", true, false);
+    set_env_bool("STRATA_NC_W2_COL_EXACT", "0");
+    cudaFree(d_row); cudaFree(d_col); cudaFree(d_x); cudaFree(d_inter);
+    cudaFree(d_lr); cudaFree(d_lc); cudaFree(d_pr); cudaFree(d_pc);
+    cudaFree(d_ids); cudaFree(d_wt);
+    cudaStreamDestroy(stream);
+}
+
 int main() {
     test_cpu_layout();
     if (!nc_mxfp4_gfx11_wmma_available()) {
@@ -203,5 +332,6 @@ int main() {
         return 0;
     }
     test_prefill_bitwise();
+    test_decode_exact();
     return 0;
 }

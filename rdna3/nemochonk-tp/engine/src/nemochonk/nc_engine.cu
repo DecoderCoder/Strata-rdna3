@@ -510,7 +510,11 @@ struct GpuCtx {
     static constexpr int TASK_PKT_RING = 32;
     static constexpr int GROUP_PKT_RING = 32;
     static constexpr int CPU_OUT_RING  = 4;
-    static constexpr int IDX_TILE      = 32;
+    // Phase 9: one indexer/top-k launch now handles up to 384 queries.  The
+    // score scratch is 384 * max_ctx * 4 B (48 MiB at 32K) and the 384-CTA
+    // top-k grid fills four resident CTAs on each of the 96 gfx1100 CUs,
+    // instead of the historical 32-row tile leaving two thirds of the GPU idle.
+    static constexpr int IDX_TILE      = 384;
     int dev_id = 0;
     int sm_version = 80;
     bool has_bf16_tc = true;
