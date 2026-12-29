@@ -388,6 +388,7 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         const char* e = std::getenv("STRATA_NC_DENSE_Q4");
         return e && *e && std::atoi(e) != 0;
     }();
+    bool force_mtp_bf16 = false;
     auto upload_bf16_mat = [&](GpuCtx& g, const uint16_t* h_mat, int N, int K_in,
                                NcLinearWeight& out, bool track_deq, std::string& lerr,
                                bool allow_q4 = true) -> bool {
@@ -398,10 +399,10 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
             g.max_linear_elems = std::max(g.max_linear_elems, (size_t)N * (size_t)K_in);
             g.max_linear_io    = std::max(g.max_linear_io, (size_t)(N + K_in));
         }
-        if (dense_q4 && allow_q4 && (K_in & 255) == 0) {
+        if (!force_mtp_bf16 && dense_q4 && allow_q4 && (K_in & 255) == 0) {
             return impl_->quantize_bf16_host_to_q4(g, h_mat, N, K_in, out, lerr);
         }
-        if (impl_->quant_cur_s8k && (K_in & 127) == 0) {
+        if (!force_mtp_bf16 && impl_->quant_cur_s8k && (K_in & 127) == 0) {
             return impl_->quantize_bf16_host_to_s8k(g, h_mat, N, K_in, out, lerr);
         }
         out.qtype = NcQuantType::BF16;
@@ -827,6 +828,8 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         }
 
         if (want_mtp) {
+            const char* mtp_bf16_env = std::getenv("STRATA_NC_MTP_BF16");
+            force_mtp_bf16 = mtp_bf16_env && *mtp_bf16_env && std::atoi(mtp_bf16_env) != 0;
             impl_->quant_cur_s8k = impl_->mtp_q8;
             impl_->tp_mtp.resize((size_t)TP);
             const NcGgufDir& msrc = impl_->has_mtp_gguf ? impl_->mtp_gguf : impl_->gguf;
@@ -890,6 +893,7 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
             if (!load_moe_tp_all(msrc, bp, mtp_mptrs, false, err)) return false;
             impl_->mtp.loaded = true; // flag used by caller checks
             placement_.mtp_loaded = true;
+            force_mtp_bf16 = false;
         }
         impl_->quant_cur_s8k = impl_->dense_q8;
     }
@@ -1034,10 +1038,6 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
     }();
     if (impl_->tp_phase_requested && tp_spill_req == 0) {
         err = "phase residency needs STRATA_NC_TP_SPILL > 0";
-        return false;
-    }
-    if (impl_->tp_phase_requested && opts.load_mtp) {
-        err = "phase residency resizes scratch to one row; disable MTP verification";
         return false;
     }
     impl_->tp_phase_krater_requested = [] {
@@ -1368,6 +1368,28 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
                          impl_->tp_exp_start[(size_t)r], impl_->tp_exp_end[(size_t)r],
                          placement_.expert_vram_gib[(size_t)r]);
         }
+        const char* target_kv = (cfg_.num_dsa_layers > 0 && TP > 0 && !impl_->tp_dsa_caches[0].empty())
+            ? nc_kv_type_name(impl_->tp_dsa_caches[0][0].kv_type) : nc_kv_type_name(opts.kv_type);
+        const bool draft_loaded = impl_->mtp.loaded && !impl_->tp_mtp.empty();
+        const char* draft_kv = draft_loaded ? nc_kv_type_name(impl_->tp_mtp[0].cache.kv_type) : "n/a";
+        bool target_col = false;
+        if (TP > 0) {
+            for (const auto& bw : impl_->tp_blocks[0]) {
+                if (bw.spec.ffn == FfnKind::MOE &&
+                    bw.moe.w2_layout == ExpertW2Layout::ColumnCell128x32) { target_col = true; break; }
+            }
+        }
+        const char* target_w2 = target_col ? "column-cell128x32" : "row-major-ocp";
+        const char* draft_w2 = (draft_loaded && impl_->tp_mtp[0].moe.w2_layout == ExpertW2Layout::ColumnCell128x32)
+            ? "column-cell128x32" : "row-major-ocp";
+        const char* draft_kind = !draft_loaded ? "off" : (impl_->tp_mtp[0].has_fuse ? "eagle3-3tap" : "plain-mtp");
+        const bool draft_dense_bf16 = draft_loaded && impl_->tp_mtp[0].linear.bf16 != nullptr &&
+            !impl_->tp_mtp[0].linear.is_q4 && !impl_->tp_mtp[0].linear.is_s8k;
+        std::fprintf(stderr,
+                     "[nc][cache] target_kv=%s target_dsa_layers=%d draft_kv=%s draft_layers=%d "
+                     "draft_kind=%s draft_dense=%s target_w2_layout=%s draft_w2_layout=%s\n",
+                     target_kv, cfg_.num_dsa_layers, draft_kv, draft_loaded ? 1 : 0,
+                     draft_kind, draft_dense_bf16 ? "bf16" : "q4/s8k", target_w2, draft_w2);
         if (kv_host_cfg) {
             uint64_t total_host = 0;
             for (const auto& g : impl_->gpus) total_host += g.kv_host_bytes;
@@ -3410,6 +3432,9 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
     const int E = cfg_.num_experts;
     const int K = cfg_.num_experts_per_tok;
     if (target_T < 1) target_T = 1;
+    // Verification needs up to 6 rows (anchor + depth 1..5) plus MTP catch-up.
+    const int verify_cap = std::max(1, std::min(6, std::min(opts_.max_chunk, opts_.max_ctx)));
+    const int eff_T = (impl_->mtp.loaded && target_T < verify_cap) ? verify_cap : target_T;
     const int l_gdp_h = cfg_.gdp_n_v_heads / TP;
     const int l_dq = l_gdp_h * cfg_.gdp_qk_head_dim;
     const int l_dk = l_gdp_h * cfg_.gdp_num_householder * cfg_.gdp_qk_head_dim;
@@ -3429,8 +3454,8 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
     const int max_act_k = std::max({2 * H, l_dense_I, l_sh_I, l_q_dim, l_dg, I});
     const size_t s8k_act_b = (size_t)6 * (size_t)max_act_k * 2u + (size_t)6 * (size_t)(max_act_k >> 7) * 4u + 256u;
     const size_t act_b = std::max((size_t)6 * nc_act_img_col_bytes(max_act_k), s8k_act_b);
-    const size_t q4_pf_b = (size_t)target_T * (size_t)max_act_k +
-                           (size_t)target_T * (size_t)(max_act_k >> 7) * 4u + 256u;
+    const size_t q4_pf_b = (size_t)eff_T * (size_t)max_act_k +
+                           (size_t)eff_T * (size_t)(max_act_k >> 7) * 4u + 256u;
     for (int r = 0; r < TP; ++r) {
         auto& g = impl_->gpus[(size_t)r];
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
@@ -3454,72 +3479,81 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
             return true;
         };
         // Wide residual / stream / token staging
-        if (!rp(g.d_streams, (size_t)target_T * R * H)) return false;
-        if (!rp(g.d_emb_in, (size_t)target_T * H)) return false;
-        if (!rp(g.d_normed, (size_t)target_T * H)) return false;
-        if (!rp(g.d_shortcut, (size_t)target_T * H)) return false;
-        if (!rp(g.d_mixer_out, (size_t)target_T * H)) return false;
-        if (!rp(g.d_ffn_in, (size_t)target_T * H)) return false;
-        if (!rp(g.d_ffn_out, (size_t)target_T * H)) return false;
-        if (!rp(g.d_shared_out, (size_t)target_T * H)) return false;
-        if (!rp(g.d_routed_out, (size_t)target_T * H)) return false;
+        if (!rp(g.d_streams, (size_t)eff_T * R * H)) return false;
+        if (!rp(g.d_emb_in, (size_t)eff_T * H)) return false;
+        if (!rp(g.d_normed, (size_t)eff_T * H)) return false;
+        if (!rp(g.d_shortcut, (size_t)eff_T * H)) return false;
+        if (!rp(g.d_mixer_out, (size_t)eff_T * H)) return false;
+        if (!rp(g.d_ffn_in, (size_t)eff_T * H)) return false;
+        if (!rp(g.d_ffn_out, (size_t)eff_T * H)) return false;
+        if (!rp(g.d_shared_out, (size_t)eff_T * H)) return false;
+        if (!rp(g.d_routed_out, (size_t)eff_T * H)) return false;
         // GDP per-token activation/scratch
-        if (!rp(g.d_gdp_fused, (size_t)target_T * gdp_fused_dim)) return false;
-        if (!rp(g.d_gdp_q, (size_t)target_T * l_dq)) return false;
-        if (!rp(g.d_gdp_k, (size_t)target_T * l_dk)) return false;
-        if (!rp(g.d_gdp_v, (size_t)target_T * l_dv)) return false;
-        if (!rp(g.d_gdp_q_c, (size_t)target_T * l_dq)) return false;
-        if (!rp(g.d_gdp_k_c, (size_t)target_T * l_dk)) return false;
-        if (!rp(g.d_gdp_v_c, (size_t)target_T * l_dv)) return false;
-        if (!rp(g.d_gdp_gate, (size_t)target_T * l_dg)) return false;
-        if (!rp(g.d_gdp_decay, (size_t)target_T * l_dg)) return false;
-        if (!rp(g.d_gdp_beta, (size_t)target_T * l_db)) return false;
-        if (!rp(g.d_gdp_o, (size_t)target_T * l_dg)) return false;
-        if (!rp(g.d_gdp_onorm, (size_t)target_T * l_dg)) return false;
+        if (!rp(g.d_gdp_fused, (size_t)eff_T * gdp_fused_dim)) return false;
+        if (!rp(g.d_gdp_q, (size_t)eff_T * l_dq)) return false;
+        if (!rp(g.d_gdp_k, (size_t)eff_T * l_dk)) return false;
+        if (!rp(g.d_gdp_v, (size_t)eff_T * l_dv)) return false;
+        if (!rp(g.d_gdp_q_c, (size_t)eff_T * l_dq)) return false;
+        if (!rp(g.d_gdp_k_c, (size_t)eff_T * l_dk)) return false;
+        if (!rp(g.d_gdp_v_c, (size_t)eff_T * l_dv)) return false;
+        if (!rp(g.d_gdp_gate, (size_t)eff_T * l_dg)) return false;
+        if (!rp(g.d_gdp_decay, (size_t)eff_T * l_dg)) return false;
+        if (!rp(g.d_gdp_beta, (size_t)eff_T * l_db)) return false;
+        if (!rp(g.d_gdp_o, (size_t)eff_T * l_dg)) return false;
+        if (!rp(g.d_gdp_onorm, (size_t)eff_T * l_dg)) return false;
         // DSA per-token projections / indexer scratch
-        if (!rp(g.d_dsa_fused, (size_t)target_T * dsa_fused_dim)) return false;
-        if (!rp(g.d_dsa_q, (size_t)target_T * l_q_dim)) return false;
-        if (!rp(g.d_dsa_k, (size_t)target_T * kv_dim)) return false;
-        if (!rp(g.d_dsa_v, (size_t)target_T * kv_dim)) return false;
-        if (!rp(g.d_dsa_o, (size_t)target_T * l_q_dim)) return false;
-        if (!rp(g.d_idx_qin, (size_t)target_T * H)) return false;
-        if (!rp(g.d_idx_q, (size_t)target_T * idx_w_d * idx_k_d)) return false;
-        if (!rp(g.d_idx_k, (size_t)target_T * idx_k_d)) return false;
-        if (!rp(g.d_idx_kn, (size_t)target_T * idx_k_d)) return false;
-        if (!rp(g.d_idx_w, (size_t)target_T * idx_w_d)) return false;
+        if (!rp(g.d_dsa_fused, (size_t)eff_T * dsa_fused_dim)) return false;
+        if (!rp(g.d_dsa_q, (size_t)eff_T * l_q_dim)) return false;
+        if (!rp(g.d_dsa_k, (size_t)eff_T * kv_dim)) return false;
+        if (!rp(g.d_dsa_v, (size_t)eff_T * kv_dim)) return false;
+        if (!rp(g.d_dsa_o, (size_t)eff_T * l_q_dim)) return false;
+        if (!rp(g.d_idx_qin, (size_t)eff_T * H)) return false;
+        if (!rp(g.d_idx_q, (size_t)eff_T * idx_w_d * idx_k_d)) return false;
+        if (!rp(g.d_idx_k, (size_t)eff_T * idx_k_d)) return false;
+        if (!rp(g.d_idx_kn, (size_t)eff_T * idx_k_d)) return false;
+        if (!rp(g.d_idx_w, (size_t)eff_T * idx_w_d)) return false;
         const bool compact_split = cfg_.head_dim == 256 &&
             (l_dsa_h == 4 || l_dsa_h == 8 || (l_dsa_h >= 16 && (l_dsa_h % 16) == 0)) &&
             !nc_kv_host_enabled();
-        const size_t max_split_slots = compact_split ? 256u : std::max<size_t>((size_t)target_T, 256u);
+        const size_t max_split_slots = compact_split ? 256u : std::max<size_t>((size_t)eff_T, 256u);
         if (!rp(g.d_attn_split_o, max_split_slots * l_dsa_h * cfg_.head_dim)) return false;
         if (!rp(g.d_attn_split_ml, max_split_slots * l_dsa_h * 2)) return false;
         // FFN / MoE per-token buffers
-        if (!rp(g.d_dense_inter, (size_t)target_T * l_dense_I)) return false;
-        if (!rp(g.d_shared_inter, (size_t)target_T * l_sh_I)) return false;
-        if (!rp(g.d_router_logits, (size_t)target_T * E)) return false;
-        if (!rp(g.d_topk_ids, (size_t)target_T * K)) return false;
-        if (!rp(g.d_topk_wts, (size_t)target_T * K)) return false;
-        if (!rp(g.d_latent_in, (size_t)target_T * L)) return false;
-        if (!rp(g.d_latent_accum, (size_t)target_T * L)) return false;
-        if (!rp(g.d_latent_normed, (size_t)target_T * L)) return false;
-        if (!rp(g.d_moe_inter, (size_t)target_T * K * I)) return false;
-        if (!rp(g.d_task_tok, (size_t)target_T * K)) return false;
-        if (!rp(g.d_task_wt, (size_t)target_T * K)) return false;
-        if (!rp(g.d_groups, (size_t)target_T * K)) return false;
+        if (!rp(g.d_dense_inter, (size_t)eff_T * l_dense_I)) return false;
+        if (!rp(g.d_shared_inter, (size_t)eff_T * l_sh_I)) return false;
+        if (!rp(g.d_router_logits, (size_t)eff_T * E)) return false;
+        if (!rp(g.d_topk_ids, (size_t)eff_T * K)) return false;
+        if (!rp(g.d_topk_wts, (size_t)eff_T * K)) return false;
+        if (!rp(g.d_latent_in, (size_t)eff_T * L)) return false;
+        if (!rp(g.d_latent_accum, (size_t)eff_T * L)) return false;
+        if (!rp(g.d_latent_normed, (size_t)eff_T * L)) return false;
+        if (!rp(g.d_moe_inter, (size_t)eff_T * K * I)) return false;
+        if (!rp(g.d_task_tok, (size_t)eff_T * K)) return false;
+        if (!rp(g.d_task_wt, (size_t)eff_T * K)) return false;
+        if (!rp(g.d_groups, (size_t)eff_T * K)) return false;
         if (!rp(g.d_act_q8, std::max(act_b, q4_pf_b))) return false;
-        if (!rp(g.d_final_h, (size_t)target_T * H)) return false;
+        if (!rp(g.d_final_h, (size_t)eff_T * H)) return false;
+        if (impl_->mtp.loaded) {
+            if (!rp(g.d_mtp_concat, (size_t)eff_T * 2 * H)) return false;
+            if (!rp(g.d_mtp_x, (size_t)eff_T * H)) return false;
+            if (!rp(g.d_mtp_res, (size_t)eff_T * H)) return false;
+            if (g.d_fuse_in) {
+                if (!rp(g.d_fuse_in, (size_t)eff_T * 3 * H)) return false;
+                if (!rp(g.d_fused_h, (size_t)eff_T * H)) return false;
+            }
+        }
         const bool phase_has_spill_groups = g.d_spill_groups[0] != nullptr;
         if (phase_has_spill_groups) {
             for (int b = 0; b < 2; ++b) {
-                if (!rp(g.d_spill_groups[b], (size_t)target_T * K)) return false;
-                if (!rp(g.d_spill_tok[b], (size_t)target_T * K)) return false;
-                if (!rp(g.d_spill_wt[b], (size_t)target_T * K)) return false;
+                if (!rp(g.d_spill_groups[b], (size_t)eff_T * K)) return false;
+                if (!rp(g.d_spill_tok[b], (size_t)eff_T * K)) return false;
+                if (!rp(g.d_spill_wt[b], (size_t)eff_T * K)) return false;
             }
         }
         // Phase 6 routing-plan scratch exists only for prefill chunks. Drop it
         // before the decode VMM extension (VRAM headroom is <1 slot), and
         // restore it when returning to prefill.
-        if (target_T <= 1) {
+        if (eff_T < 1024) {
             auto drop = [&](auto*& p) -> bool {
                 if (!p) return true;
                 return g.phase_free(p, err);
@@ -3533,18 +3567,18 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
                 !drop(g.d_plan_batch_slots[0]) || !drop(g.d_plan_batch_slots[1]) ||
                 !drop(g.d_plan_groups_spill[0]) || !drop(g.d_plan_groups_spill[1]))
                 return false;
-        } else if (!g.d_plan_counts && target_T >= 1024) {
+        } else if (!g.d_plan_counts && eff_T >= 1024) {
             pending_allocs.emplace_back([&]() -> bool {
                 const int local_E = g.plan_local_E;
-                const int chunks = ((int)target_T * K + 255) / 256;
+                const int chunks = ((int)eff_T * K + 255) / 256;
                 if (!(g.d_plan_counts = g.dev_alloc<int32_t>((size_t)local_E + 1, err))) return false;
                 if (!(g.d_plan_offsets = g.dev_alloc<int32_t>((size_t)local_E + 1, err))) return false;
-                if (!(g.d_plan_bucket_tok = g.dev_alloc<int32_t>((size_t)target_T * K, err))) return false;
-                if (!(g.d_plan_bucket_wt = g.dev_alloc<float>((size_t)target_T * K, err))) return false;
+                if (!(g.d_plan_bucket_tok = g.dev_alloc<int32_t>((size_t)eff_T * K, err))) return false;
+                if (!(g.d_plan_bucket_wt = g.dev_alloc<float>((size_t)eff_T * K, err))) return false;
                 if (!(g.d_plan_chunk_hist = g.dev_alloc<int32_t>(
                         (size_t)chunks * (size_t)local_E, err))) return false;
-                if (!(g.d_plan_route_pos = g.dev_alloc<int32_t>((size_t)target_T * K, err))) return false;
-                if (!(g.d_plan_bucket_to_task = g.dev_alloc<int32_t>((size_t)target_T * K, err))) return false;
+                if (!(g.d_plan_route_pos = g.dev_alloc<int32_t>((size_t)eff_T * K, err))) return false;
+                if (!(g.d_plan_bucket_to_task = g.dev_alloc<int32_t>((size_t)eff_T * K, err))) return false;
                 if (!(g.d_plan_meta = g.dev_alloc<int32_t>(16, err))) return false;
                 if (!(g.d_plan_groups_res = g.dev_alloc<GpuExpertGroup>(
                         (size_t)4 * g.plan_cap_groups, err))) return false;
@@ -3568,7 +3602,7 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
         for (auto& fn : pending_allocs) if (!fn()) return false;
         // Capacity/alias rebinding MUST run after every scratch reallocation.
         // d_moe_inter changes pointer AND byte capacity; d_gdp_wy may alias it.
-        g.moe_inter_bytes = (size_t)target_T * (size_t)K * (size_t)I * sizeof(__nv_bfloat16);
+        g.moe_inter_bytes = (size_t)eff_T * (size_t)K * (size_t)I * sizeof(__nv_bfloat16);
         if (g.gdp_wy_owner == 1) {
             g.d_gdp_wy = g.d_fp8_deq;
             g.gdp_wy_bytes = g.fp8_deq_elems * sizeof(__nv_bfloat16);
@@ -3581,8 +3615,8 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
         }
         size_t pf1 = 0, pt1 = 0;
         cudaMemGetInfo(&pf1, &pt1);
-        std::fprintf(stderr, "[nc-tp][phase] resize rank=%d dev=%d target_T=%d free %.3f -> free_all %.3f -> new %.3f GiB (reclaimed %.3f, new %.3f, net_expected %.3f)\n",
-                     r, g.dev_id, target_T, pf0 / 1073741824.0, pf_mid / 1073741824.0, pf1 / 1073741824.0,
+        std::fprintf(stderr, "[nc-tp][phase] resize rank=%d dev=%d eff_T=%d free %.3f -> free_all %.3f -> new %.3f GiB (reclaimed %.3f, new %.3f, net_expected %.3f)\n",
+                     r, g.dev_id, eff_T, pf0 / 1073741824.0, pf_mid / 1073741824.0, pf1 / 1073741824.0,
                      ((double)pf_mid - (double)pf0) / 1073741824.0,
                      ((double)pf_mid - (double)pf1) / 1073741824.0,
                      (double)((int64_t)g.phase_freed_bytes - (int64_t)g.phase_new_bytes) / 1073741824.0);
@@ -4178,6 +4212,11 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
     const bool pb       = cfg_.is_gguf;
 
     if (impl_->tp_phase_requested) {
+        // Verification is a decode-phase operation even though it batches
+        // T=2..6 target rows. Ordinary T>1 calls remain true prefill and still
+        // trigger the reverse transition.
+        const bool phase_verify = verify_lm_mode >= 2;
+        const bool phase_decode_op = (T == 1) || phase_verify;
         static const int reverse_test_after = [] {
             const char* e = std::getenv("STRATA_NC_TP_PHASE_TEST_REVERSE_AFTER");
             return e && *e ? std::atoi(e) : 0;
@@ -4186,17 +4225,23 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
             impl_->tp_phase_decode_tokens >= reverse_test_after) {
             if (!tp_phase_enter_prefill(err)) return false;
         }
-        if (T == 1 && impl_->tp_phase_decode_active && impl_->tp_phase_krater_requested &&
-            impl_->tp_phase_decode_tokens > 0 &&
-            (impl_->tp_phase_decode_tokens % impl_->tp_phase_krater_interval) == 0) {
-            if (!tp_phase_policy_step(err)) return false;
+        if (phase_decode_op && impl_->tp_phase_decode_active && impl_->tp_phase_krater_requested &&
+            impl_->tp_phase_decode_tokens > 0) {
+            const int iv = std::max(1, impl_->tp_phase_krater_interval);
+            const int before = impl_->tp_phase_decode_tokens / iv;
+            const int after = (impl_->tp_phase_decode_tokens + T - 1) / iv;
+            const bool bucket_hit = T == 1
+                ? (impl_->tp_phase_decode_tokens % iv) == 0
+                : after > before;
+            if (bucket_hit && !tp_phase_policy_step(err)) return false;
         }
-        if (T == 1 && !impl_->tp_phase_decode_active) {
+        if (phase_decode_op && !impl_->tp_phase_decode_active) {
             if (!tp_phase_enter_decode(err)) return false;
-        } else if (T > 1 && impl_->tp_phase_decode_active) {
+        } else if (!phase_decode_op && T > 1 && impl_->tp_phase_decode_active) {
             if (!tp_phase_enter_prefill(err)) return false;
         }
-        if (T == 1 && impl_->tp_phase_decode_active) impl_->tp_phase_decode_tokens++;
+        if (phase_decode_op && impl_->tp_phase_decode_active)
+            impl_->tp_phase_decode_tokens += T;
     }
 
     cudaStream_t streams[4] = {};
@@ -5187,6 +5232,204 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
     return true;
 }
 
+bool NcEngine::mtp_probe_sequence(const std::vector<int>& token_ids, int max_depth,
+                                  const std::string& csv_path, std::string& err) {
+    if (!impl_->mtp.loaded || impl_->tp_mtp.empty()) {
+        err = "mtp_probe_sequence requires a loaded MTP/EAGLE-3 head";
+        return false;
+    }
+    const int L = (int)token_ids.size();
+    if (L < 3) { err = "mtp_probe_sequence needs at least 3 tokens"; return false; }
+    max_depth = std::clamp(max_depth, 1, 5);
+    const int TP = impl_->tp_size;
+    const int V = cfg_.vocab_size;
+    const int l_V = impl_->tp_local_V;
+    const int H = cfg_.dim;
+    const int K = cfg_.num_experts_per_tok;
+    const bool three_taps = impl_->tp_mtp[0].has_fuse;
+
+    // Per prefix position p (token p is the anchor, target state holds 0..p-1):
+    // draft 0 predicts token p+1 and is compared with target logits at p.
+    // Draft d predicts p+d+1 and is compared with target logits at p+d.
+    std::vector<std::vector<float>> target_logits((size_t)L);
+    std::vector<std::vector<float>> draft_logits((size_t)L * (size_t)max_depth);
+    std::vector<int> draft_pred((size_t)L * (size_t)max_depth, -1);
+
+    reset_state();
+    for (int p = 0; p <= L - 2; ++p) {
+        if (p >= 2 && p < L - 1) {
+            const int saved_mtp_pos = impl_->mtp.pos;
+            if (saved_mtp_pos < 0) { err = "unexpected negative MTP position in probe"; return false; }
+            int cur_tok = token_ids[(size_t)p];
+            for (int d = 0; d < max_depth; ++d) {
+                int pred = 0;
+                if (!tp_run_mtp_batch(&cur_tok, (d == 0) ? 0 : 1, 1, true, &pred, d > 0, err))
+                    return false;
+                std::vector<float> full((size_t)V, 0.0f);
+                for (int r = 0; r < TP; ++r) {
+                    auto& g = impl_->gpus[(size_t)r];
+                    NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                    cudaError_t ce = cudaMemcpy(full.data() + (size_t)r * l_V, g.d_logits,
+                                                (size_t)l_V * sizeof(float), cudaMemcpyDeviceToHost);
+                    if (ce != cudaSuccess) { err = std::string("probe draft logits copy: ") + cudaGetErrorString(ce); return false; }
+                }
+                draft_logits[(size_t)p * (size_t)max_depth + (size_t)d] = std::move(full);
+                draft_pred[(size_t)p * (size_t)max_depth + (size_t)d] = pred;
+                const char* dd_env = std::getenv("STRATA_NC_MTP_DUMP_DRAFT_DIR");
+                static const int dd_pos = [] { const char* e = std::getenv("STRATA_NC_MTP_DUMP_DRAFT_POS"); return (e && *e) ? std::atoi(e) : 2; }();
+                static const int dd_depth = [] { const char* e = std::getenv("STRATA_NC_MTP_DUMP_DRAFT_DEPTH"); return (e && *e) ? std::atoi(e) : 1; }();
+                if (dd_env && *dd_env && p == dd_pos && d == dd_depth - 1) {
+                    auto& g = impl_->gpus[0];
+                    NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                    auto dumpv = [&](const char* name, const void* src, size_t bytes) -> bool {
+                        if (bytes > 3u * 3072u * 2u) return true;
+                        uint8_t host[3u * 3072u * 2u];
+                        NC_CUDA_CHECK(cudaMemcpy(host, src, bytes, cudaMemcpyDeviceToHost));
+                        std::string path = std::string(dd_env) + "/" + name;
+                        std::FILE* df = std::fopen(path.c_str(), "wb");
+                        if (df) { std::fwrite(host, 1u, bytes, df); std::fclose(df); }
+                        return true;
+                    };
+                    dumpv("draft_emb.bin", g.d_emb_in, (size_t)H * 2u);
+                    dumpv("draft_attn_norm_in.bin", g.d_normed, (size_t)H * 2u);
+                    dumpv("draft_ffn_norm_in.bin", g.d_ffn_in, (size_t)H * 2u);
+                    dumpv("draft_concat.bin", g.d_mtp_concat, (size_t)2 * H * 2u);
+                    dumpv("draft_x.bin", g.d_mtp_x, (size_t)H * 2u);
+                    dumpv("draft_res.bin", g.d_mtp_res, (size_t)H * 2u);
+                    dumpv("draft_mixer_out.bin", g.d_mixer_out, (size_t)H * 2u);
+                    dumpv("draft_shortcut.bin", g.d_shortcut, (size_t)H * 2u);
+                    dumpv("draft_shared_inter.bin", g.d_shared_inter, (size_t)impl_->tp_local_sh_I * 2u);
+                    dumpv("draft_shared_out.bin", g.d_shared_out, (size_t)H * 2u);
+                    dumpv("draft_routed_out.bin", g.d_routed_out, (size_t)H * 2u);
+                    dumpv("draft_latent_accum.bin", g.d_latent_accum, (size_t)cfg_.expert_latent_dim * 4u);
+                    dumpv("draft_final_h.bin", g.d_final_h, (size_t)H * 2u);
+                    dumpv("draft_topk_ids.bin", g.d_topk_ids, (size_t)K * 4u);
+                    dumpv("draft_topk_wts.bin", g.d_topk_wts, (size_t)K * 4u);
+                    std::vector<float> lg0((size_t)l_V);
+                    NC_CUDA_CHECK(cudaMemcpy(lg0.data(), g.d_logits, (size_t)l_V * 4u, cudaMemcpyDeviceToHost));
+                    std::FILE* df = std::fopen((std::string(dd_env) + "/draft_logits_rank0.bin").c_str(), "wb");
+                    if (df) { std::fwrite(lg0.data(), 4u, lg0.size(), df); std::fclose(df); }
+                    std::FILE* mf = std::fopen((std::string(dd_env) + "/draft_meta.txt").c_str(), "w");
+                    if (mf) { std::fprintf(mf, "pos=%d depth=%d pred=%d requested_depth=%d three_taps=%d\n", p, d + 1, pred, max_depth, (int)three_taps); std::fclose(mf); }
+                }
+                cur_tok = pred;
+            }
+            impl_->mtp.pos = saved_mtp_pos;
+            for (auto& m : impl_->tp_mtp) m.pos = saved_mtp_pos;
+            if ((int)impl_->prefix_kv.mtp_kv_tokens.size() > saved_mtp_pos)
+                impl_->prefix_kv.mtp_kv_tokens.resize((size_t)saved_mtp_pos);
+        } else if (p == 1) {
+            const int saved_mtp_pos = impl_->mtp.pos;
+            int cur_tok = token_ids[(size_t)p];
+            for (int d = 0; d < max_depth; ++d) {
+                int pred = 0;
+                if (!tp_run_mtp_batch(&cur_tok, (d == 0) ? 0 : 1, 1, true, &pred, d > 0, err))
+                    return false;
+                std::vector<float> full((size_t)V, 0.0f);
+                for (int r = 0; r < TP; ++r) {
+                    auto& g = impl_->gpus[(size_t)r];
+                    NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                    cudaError_t ce = cudaMemcpy(full.data() + (size_t)r * l_V, g.d_logits,
+                                                (size_t)l_V * sizeof(float), cudaMemcpyDeviceToHost);
+                    if (ce != cudaSuccess) { err = std::string("probe draft logits copy: ") + cudaGetErrorString(ce); return false; }
+                }
+                draft_logits[(size_t)p * (size_t)max_depth + (size_t)d] = std::move(full);
+                draft_pred[(size_t)p * (size_t)max_depth + (size_t)d] = pred;
+                cur_tok = pred;
+            }
+            impl_->mtp.pos = saved_mtp_pos;
+            for (auto& m : impl_->tp_mtp) m.pos = saved_mtp_pos;
+            if ((int)impl_->prefix_kv.mtp_kv_tokens.size() > saved_mtp_pos)
+                impl_->prefix_kv.mtp_kv_tokens.resize((size_t)saved_mtp_pos);
+        }
+        std::vector<float> lg;
+        if (!tp_forward_input_impl(&token_ids[(size_t)p], nullptr, 1, true, &lg, nullptr, 0, err))
+            return false;
+        target_logits[(size_t)p] = std::move(lg);
+
+        const char* dump_dir = std::getenv("STRATA_NC_MTP_DUMP_DIR");
+        if (dump_dir && *dump_dir) {
+            auto& g = impl_->gpus[0];
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            auto dump_vec = [&](const std::string& suffix, const void* src, size_t bytes) -> bool {
+                if (bytes > 3u * 3072u * 2u) return true;
+                uint8_t host[3u * 3072u * 2u];
+                NC_CUDA_CHECK(cudaMemcpy(host, src, bytes, cudaMemcpyDeviceToHost));
+                char path[1024];
+                std::snprintf(path, sizeof(path), "%s/p%03d_%s.bin", dump_dir, p, suffix.c_str());
+                std::FILE* df = std::fopen(path, "wb");
+                if (df) { std::fwrite(host, 1u, bytes, df); std::fclose(df); }
+                return true;
+            };
+            dump_vec("final_h", g.d_final_h, (size_t)H * 2u);
+            if (three_taps) {
+                dump_vec("fused_h", g.d_fused_h, (size_t)H * 2u);
+                dump_vec("taps", g.d_fuse_in, (size_t)3 * H * 2u);
+            }
+        }
+    }
+
+    auto topn = [&](const std::vector<float>& x, int n) {
+        std::vector<int> idx((size_t)x.size());
+        for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
+        std::partial_sort(idx.begin(), idx.begin() + std::min<int>(n, (int)idx.size()), idx.end(),
+                          [&](int a, int b) { return x[(size_t)a] != x[(size_t)b] ? x[(size_t)a] > x[(size_t)b] : a < b; });
+        idx.resize((size_t)std::min<int>(n, (int)idx.size()));
+        return idx;
+    };
+    auto logsumexp = [&](const std::vector<float>& x) -> double {
+        double mx = -1e300;
+        for (float v : x) if (v > mx) mx = v;
+        double s = 0.0;
+        for (float v : x) s += std::exp((double)v - mx);
+        return mx + std::log(s);
+    };
+    std::FILE* f = std::fopen(csv_path.c_str(), "w");
+    if (!f) { err = "cannot write mtp probe CSV: " + csv_path; return false; }
+    std::fprintf(f, "pos,depth,target_top1,target_top2,target_margin,target_top1_logit,draft_top1,draft_top2,draft_margin,draft_top1_logit,actual_token,target_eq_actual,draft_eq_actual,draft_eq_target,top5_overlap,top10_overlap,kl_t_d,kl_d_t,logit_mae,logit_maxabs,target_top5,draft_top5\n");
+    for (int p = 2; p <= L - 2; ++p) {
+        if (target_logits[(size_t)p].empty()) continue;
+        for (int d = 0; d < max_depth; ++d) {
+            const int tpos = p + d;
+            if (tpos + 1 >= L || target_logits[(size_t)tpos].empty()) continue;
+            const auto& tl = target_logits[(size_t)tpos];
+            const auto& dl = draft_logits[(size_t)p * (size_t)max_depth + (size_t)d];
+            const auto tt = topn(tl, 10), dt = topn(dl, 10);
+            const int actual = token_ids[(size_t)tpos + 1];
+            const double lse_t = logsumexp(tl), lse_d = logsumexp(dl);
+            double kld_td = 0.0, kld_dt = 0.0, mae = 0.0, mx = 0.0;
+            for (int v = 0; v < V; ++v) {
+                const double t = (double)tl[(size_t)v], dd = (double)dl[(size_t)v];
+                const double pt = std::exp(t - lse_t), pd = std::exp(dd - lse_d);
+                if (pt > 0.0) kld_td += pt * (t - lse_t - (dd - lse_d));
+                if (pd > 0.0) kld_dt += pd * (dd - lse_d - (t - lse_t));
+                const double a = std::fabs(t - dd);
+                mae += a; if (a > mx) mx = a;
+            }
+            mae /= (double)V;
+            auto overlap = [&](int n) { int c = 0; for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) if (tt[(size_t)i] == dt[(size_t)j]) ++c; return c; };
+            auto ids_str = [&](const std::vector<int>& v, int n) {
+                std::string s;
+                for (int i = 0; i < n; ++i) { if (i) s += "|"; s += std::to_string(v[(size_t)i]); }
+                return s;
+            };
+            std::fprintf(f,
+                "%d,%d,%d,%d,%.6g,%.6g,%d,%d,%.6g,%.6g,%d,%d,%d,%d,%d,%d,%.9g,%.9g,%.9g,%.9g,%s,%s\n",
+                p, d + 1, tt[0], tt[1], tl[(size_t)tt[0]] - tl[(size_t)tt[1]], tl[(size_t)tt[0]],
+                dt[0], dt[1], dl[(size_t)dt[0]] - dl[(size_t)dt[1]], dl[(size_t)dt[0]], actual,
+                (int)(tt[0] == actual), (int)(dt[0] == actual), (int)(dt[0] == tt[0]),
+                overlap(5), overlap(10), kld_td, kld_dt, mae, mx,
+                ids_str(tt, 5).c_str(), ids_str(dt, 5).c_str());
+        }
+    }
+    std::fclose(f);
+    int rows = 0;
+    for (int p = 2; p <= L - 2; ++p) for (int d = 0; d < max_depth; ++d) if (p + d + 1 < L) ++rows;
+    std::fprintf(stderr, "[nc][mtp-probe] tokens=%d depth=%d rows=%d mode=%s csv=%s\n",
+                 L, max_depth, rows, three_taps ? "eagle3-3tap" : "plain-mtp", csv_path.c_str());
+    return true;
+}
+
 bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                                 std::vector<int>& out_tokens, std::string& err) {
     out_tokens.clear();
@@ -5364,11 +5607,15 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         }
     }
 
-    // Refresh accepted draft KV from the target taps, including full acceptance.
-    if (three_taps && accepted > 0) {
-        impl_->mtp.pos = saved_mtp_pos + 1;
-        for (auto& m : impl_->tp_mtp) m.pos = impl_->mtp.pos;
-        if (!tp_run_mtp_batch(draft_ids.data(), 3, accepted, false, nullptr, false, err)) return false;
+    // Save the last committed target hidden before any MTP catch-up overwrites
+    // g.d_final_h. Full acceptance already left the target's last row here.
+    if (accepted < (int)draft_ids.size()) {
+        cudaError_t sh_errs[4] = {};
+        impl_->tp_pool.run([&](int r) {
+            auto& g = impl_->gpus[(size_t)r];
+            sh_errs[r] = cudaMemcpyAsync(g.d_saved_last_h, (three_taps ? g.d_fused_h : g.d_final_h) + (size_t)accepted * H, (size_t)H * 2u, cudaMemcpyDeviceToDevice, g.stream);
+        });
+        for (int r = 0; r < TP; ++r) { NC_CUDA_CHECK(sh_errs[r]); }
     }
 
     // 4. Zero-replay on-device GDP state rollback on ALL TP ranks
@@ -5412,28 +5659,7 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         });
         cur_pos_ = saved_pos + accepted + 1;
         active_tokens_.resize((size_t)cur_pos_);
-        if (impl_->mtp.loaded) {
-            if (used_lookup) {
-                if (impl_->mtp.pos < opts_.max_ctx) {
-                    if (!tp_run_mtp_batch(&last_token, 2 /*d_mtp_x*/, 1, false, nullptr, false, err)) return false;
-                }
-                if (accepted > 0 && impl_->mtp.pos < opts_.max_ctx) {
-                    const int catchup = std::min(accepted, opts_.max_ctx - impl_->mtp.pos);
-                    if (!tp_run_mtp_batch(draft_ids.data(), 1 /*d_final_h*/, catchup, false, nullptr, false, err)) return false;
-                }
-            } else {
-                impl_->mtp.pos = saved_mtp_pos + accepted + 1;
-                for (int r = 0; r < TP; ++r) impl_->tp_mtp[(size_t)r].pos = impl_->mtp.pos;
-            }
-        }
-        cudaError_t sh_errs[4] = {};
-        impl_->tp_pool.run([&](int r) {
-            auto& g = impl_->gpus[(size_t)r];
-            sh_errs[r] = cudaMemcpyAsync(g.d_saved_last_h, (three_taps ? g.d_fused_h : g.d_final_h) + (size_t)accepted * H, (size_t)H * 2u, cudaMemcpyDeviceToDevice, g.stream);
-        });
-        for (int r = 0; r < TP; ++r) { NC_CUDA_CHECK(sh_errs[r]); }
-    } else if (impl_->mtp.loaded && !three_taps) {
-        if (used_lookup) {
+        if (impl_->mtp.loaded && used_lookup) {
             if (impl_->mtp.pos < opts_.max_ctx) {
                 if (!tp_run_mtp_batch(&last_token, 2 /*d_mtp_x*/, 1, false, nullptr, false, err)) return false;
             }
@@ -5441,13 +5667,44 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
                 const int catchup = std::min(accepted, opts_.max_ctx - impl_->mtp.pos);
                 if (!tp_run_mtp_batch(draft_ids.data(), 1 /*d_final_h*/, catchup, false, nullptr, false, err)) return false;
             }
-        } else {
-            impl_->mtp.pos = saved_mtp_pos + accepted;
-            for (int r = 0; r < TP; ++r) impl_->tp_mtp[(size_t)r].pos = impl_->mtp.pos;
-            if (impl_->mtp.pos < opts_.max_ctx && accepted > 0) {
-                if (!tp_run_mtp_batch(&draft_ids.back(), 1 /*d_final_h*/, 1, false, nullptr, false, err, accepted - 1)) return false;
-            }
         }
+    } else if (impl_->mtp.loaded && !three_taps && used_lookup) {
+        if (impl_->mtp.pos < opts_.max_ctx) {
+            if (!tp_run_mtp_batch(&last_token, 2 /*d_mtp_x*/, 1, false, nullptr, false, err)) return false;
+        }
+        if (accepted > 0 && impl_->mtp.pos < opts_.max_ctx) {
+            const int catchup = std::min(accepted, opts_.max_ctx - impl_->mtp.pos);
+            if (!tp_run_mtp_batch(draft_ids.data(), 1 /*d_final_h*/, catchup, false, nullptr, false, err)) return false;
+        }
+    }
+
+    // Refresh every committed MTP cache slot from the verified target rows.
+    // The draft chain computes later slots from draft-side hidden states; those
+    // are valid only for this proposal and must be replaced before the next
+    // round. Position saved_mtp_pos+1 pairs target row 0 (anchor) with draft 0.
+    // Both fused EAGLE-3 taps and plain MTP need the full accepted-length batch.
+    if (impl_->mtp.loaded && !used_lookup) {
+        impl_->mtp.pos = saved_mtp_pos + 1;
+        for (auto& m : impl_->tp_mtp) m.pos = impl_->mtp.pos;
+        if (accepted > 0) {
+            if (!tp_run_mtp_batch(draft_ids.data(), three_taps ? 3 : 1, accepted,
+                                  false, nullptr, false, err))
+                return false;
+        }
+    }
+
+    static const bool mtp_trace = [] {
+        const char* e = std::getenv("STRATA_NC_MTP_TRACE");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    if (mtp_trace) {
+        std::fprintf(stderr, "[nc-tp][mtp-trace] saved_pos=%d saved_mtp_pos=%d depth=%d req_depth=%d vlen=%d accepted=%d lookup=%d drafts=",
+                     saved_pos, saved_mtp_pos, depth, req_depth, (int)draft_ids.size() + 1, accepted,
+                     (int)used_lookup);
+        for (size_t i = 0; i < draft_ids.size(); ++i) std::fprintf(stderr, "%s%d", i ? "," : "", draft_ids[i]);
+        std::fprintf(stderr, " out=");
+        for (size_t i = 0; i < out_tokens.size(); ++i) std::fprintf(stderr, "%s%d", i ? "," : "", out_tokens[i]);
+        std::fprintf(stderr, "\n");
     }
     return true;
 }

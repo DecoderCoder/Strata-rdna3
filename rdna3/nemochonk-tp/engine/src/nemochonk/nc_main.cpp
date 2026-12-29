@@ -130,6 +130,8 @@ void print_usage() {
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
         "  --prompt TEXT          Raw text prompt (BOS + BPE, no chat tags)\n"
+        "  --prompt-file F        Raw text prompt read from file (BOS + BPE)\n"
+        "  --chat-turns-file F    Multi-turn chat: one role<TAB>content line per message\n"
         "  --ids CSV              Comma-separated token IDs\n"
         "  --ids-file PATH        Whitespace-separated token IDs (one or more per line)\n"
         "  --gen N                Max tokens to generate (default: 128)\n"
@@ -175,6 +177,9 @@ void print_usage() {
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --teacher-force-file F Score prompt lines teacher-forced (capture logits per position)\n"
+        "  --mtp-probe-out F      Teacher-forced one-step draft diagnostic CSV (requires --mtp 1)\n"
+        "  --mtp-probe-depth N    Draft depths 1..5 to probe (default: 5)\n"
+        "  --ids-out F            Write prompt+generated token IDs after normal generation\n"
         "  --prefill-prefix N     Prefix tokens prefilled before teacher forcing (default 0)\n"
         "  --batch-generate-file F Generate --gen tokens for each prompt line and print token IDs\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
@@ -760,6 +765,11 @@ int main(int argc, char** argv) {
     const auto cli_start = std::chrono::steady_clock::now();
     NcEngineOpts opts;
     std::string runtime_profile;
+    std::string mtp_probe_out;
+    int mtp_probe_depth = 5;
+    std::string ids_out;
+    std::string prompt_file;
+    std::string chat_turns_file;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, ids_file, image_path;
     std::string teacher_file, generate_file;
     int prefill_prefix = 0;
@@ -857,6 +867,11 @@ int main(int argc, char** argv) {
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--teacher-force-file") teacher_file = nx();
+        else if (a == "--mtp-probe-out") mtp_probe_out = nx();
+        else if (a == "--mtp-probe-depth") mtp_probe_depth = std::atoi(nx().c_str());
+        else if (a == "--ids-out") ids_out = nx();
+        else if (a == "--prompt-file") prompt_file = nx();
+        else if (a == "--chat-turns-file") chat_turns_file = nx();
         else if (a == "--prefill-prefix") prefill_prefix = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--batch-generate-file") generate_file = nx();
         else if (a == "--pp") pp_csv = nx();
@@ -1258,8 +1273,33 @@ int main(int argc, char** argv) {
         if (prompt_ids.empty()) { std::fprintf(stderr, "ERROR: --ids-file has no token ids\n"); return 2; }
     } else if (!ids_csv.empty()) {
         prompt_ids = parse_csv_ints(ids_csv);
+    } else if (!chat_turns_file.empty()) {
+        std::ifstream tf(chat_turns_file);
+        if (!tf) { std::fprintf(stderr, "ERROR: cannot open --chat-turns-file %s\n", chat_turns_file.c_str()); return 2; }
+        std::vector<TekkenTokenizer::ChatMessage> msgs;
+        std::string line;
+        while (std::getline(tf, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos) { std::fprintf(stderr, "ERROR: chat turns need role<TAB>content\n"); return 2; }
+            TekkenTokenizer::ChatMessage m;
+            m.role = line.substr(0, tab);
+            m.content = line.substr(tab + 1);
+            for (size_t at = m.content.find("\\n"); at != std::string::npos; at = m.content.find("\\n", at + 1))
+                m.content.replace(at, 2, "\n");
+            msgs.push_back(std::move(m));
+        }
+        prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort);
     } else if (!chat_msg.empty()) {
         prompt_ids = tok.encode_chat_v15(chat_msg, system_msg, reasoning_effort);
+    } else if (!prompt_file.empty()) {
+        std::ifstream pf(prompt_file, std::ios::binary);
+        if (!pf) { std::fprintf(stderr, "ERROR: cannot open --prompt-file %s\n", prompt_file.c_str()); return 2; }
+        std::string text((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+        prompt_ids.push_back(TekkenTokenizer::ID_BOS);
+        auto e = tok.encode_plain(text);
+        prompt_ids.insert(prompt_ids.end(), e.begin(), e.end());
     } else if (!prompt_txt.empty()) {
         prompt_ids.push_back(TekkenTokenizer::ID_BOS);
         auto e = tok.encode_plain(prompt_txt);
@@ -1271,6 +1311,13 @@ int main(int argc, char** argv) {
     const double tokenization_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_tok0).count();
 
+    if (!mtp_probe_out.empty()) {
+        if (!eng.mtp_probe_sequence(prompt_ids, mtp_probe_depth, mtp_probe_out, err)) {
+            std::fprintf(stderr, "ERROR in MTP probe: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
+    }
     std::fprintf(stderr, "[nc] Prompt tokens (%zu):", prompt_ids.size());
     for (size_t i = 0; i < std::min<size_t>(24, prompt_ids.size()); ++i) std::fprintf(stderr, " %d", prompt_ids[i]);
     if (prompt_ids.size() > 24) std::fprintf(stderr, " ...");
@@ -1405,6 +1452,17 @@ int main(int argc, char** argv) {
                              step_ms.size() - 1, ms, phase_in_step, phase_ms_delta);
             }
         }
+    }
+    if (!ids_out.empty()) {
+        std::ofstream ofs(ids_out);
+        if (!ofs) {
+            std::fprintf(stderr, "ERROR: cannot write --ids-out %s\n", ids_out.c_str());
+            return 1;
+        }
+        bool first = true;
+        for (int id : prompt_ids) { if (!first) ofs << ' '; ofs << id; first = false; }
+        for (int id : gen_ids) { if (!first) ofs << ' '; ofs << id; first = false; }
+        ofs << '\n';
     }
     auto t_tg1 = std::chrono::steady_clock::now();
     double tg_s = std::chrono::duration<double>(t_tg1 - t_tg0).count();

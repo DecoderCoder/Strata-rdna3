@@ -325,6 +325,11 @@ public:
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
                           int& out_tokens, std::string& err) const;
 
+    // Teacher-forced one-step draft diagnostic on identical target prefixes.
+    // Writes per-position/per-depth agreement, margin, top-k overlap and KL rows.
+    bool mtp_probe_sequence(const std::vector<int>& token_ids, int max_depth,
+                            const std::string& csv_path, std::string& err);
+
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
     // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,

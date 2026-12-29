@@ -9585,6 +9585,20 @@ void nc_mxfp4_experts_gpu_grouped(
     int p5_stage_mask, bool w2_col) {
     if (n_groups <= 0) return;
     if (deterministic) {
+#if defined(STRATA_USE_HIP)
+        // Column-cell W2 is a different byte layout; the row-major reference
+        // accumulators below would silently read garbage. Keep the column path.
+        if (w2_col) {
+            if (nc_mxfp4_gfx11_wmma_available() && (latent_dim & 63) == 0 && (inter_dim & 63) == 0) {
+                launch_mxfp4_wmma_grouped<1>(latent_in, d_groups, n_groups, d_group_tok_ids,
+                                             d_group_weights, inter_scratch, latent_accum,
+                                             latent_dim, inter_dim, clamp_scale, stream,
+                                             w2_partials, token_task_ids, topk, n_tokens,
+                                             p5_mode, p5_stage_mask, true);
+                return;
+            }
+        }
+#endif
         // Validation mode: one expert group at a time, fixed launch order, no atomics
         // so resident and host-spilled tiers have the same FP32 accumulation order.
         use_tc = false;
@@ -9602,7 +9616,8 @@ void nc_mxfp4_experts_gpu_grouped(
         return;
     }
 #if defined(STRATA_USE_HIP)
-    if (wmma_mtiles > 0 && nc_mxfp4_gfx11_wmma_available() && (latent_dim & 63) == 0 && (inter_dim & 63) == 0) {
+    if ((wmma_mtiles > 0 || w2_col) && nc_mxfp4_gfx11_wmma_available() &&
+        (latent_dim & 63) == 0 && (inter_dim & 63) == 0) {
         const int mt = wmma_mtiles >= 8 ? 8 : (wmma_mtiles >= 4 ? 4 : 1);
         if (mt == 8) launch_mxfp4_wmma_grouped<8>(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
                                                   inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream,
