@@ -164,3 +164,37 @@ The bundle hashes and the nonprivileged check passed. At the next planned
 maintenance window, capture the full installation output and exit status.
 Before rebooting, verify that `modinfo -F srcversion amdgpu` on disk reports
 `F7075501F3E1157C040AC50`. The running module should change only after reboot.
+
+## Dec 29 recurrence on the original driver
+
+The same boot (2512a8de) first logged a PowerColor bus loss at 14:11:15 UTC
+(15:11:15 Berlin), 70,302.85 seconds into the boot. The original AMDGPU
+source version was still loaded. The first reset returned -19 at 14:15:54,
+followed by an SDMA timeout at 14:17:01 and failed recovery at 14:17:02.
+At 15:42 UTC 16 TTM workers were in uninterruptible sleep. A blocked worker
+trace showed a DMA fence wait in buffer deletion.
+
+PCI configuration reads after the failed recovery gave the following
+vendor and device IDs. A second read confirmed the split. These are live
+configuration bytes, distinct from the identifiers cached at discovery.
+
+| Level | PowerColor path | Sapphire path |
+| --- | --- | --- |
+| Root port | 20:03.1 1022:1483 | 40:03.1 1022:1483 |
+| Upstream bridge | 21:00.0 ffff:ffff | 48:00.0 1002:1478 |
+| Downstream bridge | 22:00.0 ffff:ffff | 49:00.0 1002:1479 |
+| GPU | 23:00.0 ffff:ffff | 4a:00.0 1002:744c |
+
+Both root ports still reported 16 GT/s x16, zero AER counts, bridge control
+0x0012 and their expected bus ranges. [Linux PCI recovery documentation](https://docs.kernel.org/PCI/pci-error-recovery.html)
+describes all-ones reads on inaccessible devices. The first inaccessible
+device on the PowerColor branch was its upstream bridge. There is no
+configuration snapshot from before the failed reset. The observations
+cannot establish what first went wrong or exclude power, signaling,
+platform or driver faults. No temperature or supply trace covered the loss.
+
+Prioritize isolating the board and its PCIe path. With power disconnected,
+check seating and power feeds. Compare one board at a time in the same slot
+and track subsystem IDs. If the problem follows the slot, test a lower link
+generation independently. A short run is insufficient given this delay.
+Keep the VFCT change a separate experiment.
