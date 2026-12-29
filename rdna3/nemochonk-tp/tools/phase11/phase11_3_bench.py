@@ -89,7 +89,10 @@ def run_one(tag, variant, parity, env_spec, args, out_dir, pair, order):
     elif args.workload == "multi":
         cmd += ["--chat-turns-file", DIAG + "/workloads/multi.tsv", "--gen", str(args.gen)]
     elif pathlib.Path(args.workload).is_file():
-        cmd += ["--prompt-file", args.workload, "--gen", str(args.gen)]
+        if args.prompt_format == "raw":
+            cmd += ["--prompt-file", args.workload, "--gen", str(args.gen)]
+        else:
+            cmd += ["--chat", pathlib.Path(args.workload).read_text(encoding="utf-8"), "--gen", str(args.gen)]
     else:
         txt = pathlib.Path(DIAG + f"/workloads/{args.workload}.txt")
         cmd += ["--chat", txt.read_text(encoding="utf-8").strip(), "--gen", str(args.gen)]
@@ -174,6 +177,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--workload", default="english")
+    ap.add_argument("--prompt-format", choices=("chat", "raw"), default="chat")
     ap.add_argument("--gen", type=int, default=128)
     ap.add_argument("--profile", default="C")
     ap.add_argument("--seed", type=int, default=42)

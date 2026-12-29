@@ -18,7 +18,12 @@ CTX=${CTX:-8192}
 CHUNK=${CHUNK:-192}
 PROFILE=${PROFILE:-C}
 KV=${KV:-bf16}
-REASONING=${REASONING:-none}
+# Do not leak generic TEMP/TOP_P/REASONING names into the engine/ROCm
+# environment; keep CLI controls in task-specific variables.
+CLI_TEMP=${TEMP:-0}
+CLI_TOP_P=${TOP_P:-1.0}
+CLI_REASONING=${REASONING:-none}
+unset TEMP TOP_P REASONING
 if [ "$VARIANT" = "off" ]; then
   DEPTH=0
 fi
@@ -33,7 +38,7 @@ for kv in "$@"; do
   k=${kv%%=*}; v=${kv#*=}
   if [ "$v" = "__UNSET__" ]; then unset "$k"; else export "$k=$v"; fi
 done
-CMD=("$BIN" --model "$MODEL" --gpus 2 --tp 2 --ctx "$CTX" --chunk "$CHUNK" --kv "$KV" --profile "$PROFILE" --reasoning "$REASONING" --temp 0 --seed 42 --cuda-graph 0 --cpu-threads 32 --expert-profile "$EPROF" --gen "$GEN")
+CMD=("$BIN" --model "$MODEL" --gpus 2 --tp 2 --ctx "$CTX" --chunk "$CHUNK" --kv "$KV" --profile "$PROFILE" --reasoning "$CLI_REASONING" --temp "$CLI_TEMP" --top-p "$CLI_TOP_P" --seed 42 --cuda-graph 0 --cpu-threads 32 --expert-profile "$EPROF" --gen "$GEN")
 if [ -n "${FIXED_IDS:-}" ]; then
   CMD+=(--ids "$FIXED_IDS")
 elif [ "$WORKLOAD" = "multi" ]; then
