@@ -909,6 +909,15 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
             impl_->mtp.loaded = true; // flag used by caller checks
             placement_.mtp_loaded = true;
             force_mtp_bf16 = false;
+            impl_->mtp_scratch_rows = Tmax;
+            const char* defer_env = std::getenv("STRATA_NC_MTP_DEFER_OFF");
+            if (defer_env && *defer_env && std::atoi(defer_env) != 0 && impl_->tp_mtp[0].has_fuse) {
+                impl_->mtp_defer_off_enabled = true;
+                const char* lim_env = std::getenv("STRATA_NC_MTP_DEFER_OFF_LIMIT");
+                impl_->mtp_defer_limit = std::max(1, std::min(64, (lim_env && *lim_env) ? std::atoi(lim_env) : 16));
+                std::fprintf(stderr, "[nc-tp][mtp-defer] enabled limit=%d capture_rows=%d\n",
+                             impl_->mtp_defer_limit, impl_->mtp_scratch_rows);
+            }
         }
         impl_->quant_cur_s8k = impl_->dense_q8;
     }
@@ -1461,6 +1470,9 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
 }
 
 void NcEngine::tp_reset_state() {
+    impl_->mtp_defer_capture = false;
+    impl_->mtp_deferred_tokens.clear();
+    for (auto& hv : impl_->mtp_deferred_h) hv.clear();
     const int TP = impl_->tp_size;
     const int l_gdp_h = impl_->tp_local_gdp_h;
     const size_t q_b = (size_t)l_gdp_h * cfg_.gdp_qk_head_dim * 3 * 2;
@@ -1477,6 +1489,19 @@ void NcEngine::tp_reset_state() {
             if (gs.v_conv) cudaMemsetAsync(gs.v_conv, 0, v_b, g.stream);
             if (gs.ssm)    cudaMemsetAsync(gs.ssm,    0, s_b, g.stream);
         }
+        // Request boundaries must also invalidate persistent decode spill-ring
+        // residency state; otherwise an independent request can inherit expert
+        // slot metadata from the previous request.
+        for (int b = 0; b < cfg_.num_blocks(); ++b) {
+            auto& m = impl_->tp_blocks[(size_t)r][(size_t)b].moe;
+            if (m.d_tp_ring_expert && m.tp_spill_stage > 0) {
+                const size_t stage_slots = (size_t)m.tp_spill_stage;
+                cudaMemsetAsync(m.d_tp_ring_expert, 0xFF, stage_slots * sizeof(int32_t), g.stream);
+                cudaMemsetAsync(m.d_tp_ring_last_use, 0, stage_slots * sizeof(uint64_t), g.stream);
+                cudaMemsetAsync(m.d_tp_ring_seq, 0, sizeof(uint64_t), g.stream);
+                cudaMemsetAsync(m.d_tp_ring_stats, 0, 4 * sizeof(uint64_t), g.stream);
+            }
+        }
         if (impl_->mtp.loaded) impl_->tp_mtp[(size_t)r].pos = 0;
     }
     if (impl_->mtp.loaded) impl_->mtp.pos = 0;
@@ -1488,6 +1513,9 @@ void NcEngine::tp_reset_state() {
 
 bool NcEngine::tp_save_prefix_checkpoint() {
     std::string err;
+    if (!impl_->mtp_deferred_tokens.empty()) {
+        if (!tp_flush_deferred_mtp(err)) return false;
+    }
     if (cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return false;
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
     for (int i = 0; i < cur_pos_; ++i) {
@@ -1547,6 +1575,9 @@ bool NcEngine::tp_save_prefix_checkpoint() {
 
 int NcEngine::tp_reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
     if (!token_ids || prompt_len <= 1) { reset_state(); return 0; }
+    if (!impl_->mtp_deferred_tokens.empty()) {
+        if (!tp_flush_deferred_mtp(err)) { reset_state(); return -1; }
+    }
     // Each request starts with fresh controller evidence/cooldowns; prefix
     // reuse only touches KV/GDP/MTP state, not the policy statistics.
     impl_->mtp_controller.reset();
@@ -3481,6 +3512,7 @@ bool NcEngine::tp_phase_resize_scratch(int target_T, std::string& err) {
     // the durable condition for reserving verify rows and MTP scratch.
     const bool mtp_scratch = !impl_->tp_mtp.empty();
     const int eff_T = (mtp_scratch && target_T < verify_cap) ? verify_cap : target_T;
+    impl_->mtp_scratch_rows = eff_T;
     const int l_gdp_h = cfg_.gdp_n_v_heads / TP;
     const int l_dq = l_gdp_h * cfg_.gdp_qk_head_dim;
     const int l_dk = l_gdp_h * cfg_.gdp_num_householder * cfg_.gdp_qk_head_dim;
@@ -5041,7 +5073,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
         cur_pos_ += chunk;
 
         // MTP KV cache catchup during prefill / plain forward (when MTP is loaded & not inside verify!)
-        if (token_ids && impl_->mtp.loaded) {
+        if (token_ids && impl_->mtp.loaded && !impl_->mtp_defer_capture) {
             if ((done > 0 || had_prev) && impl_->mtp.pos < opts_.max_ctx) {
                 if (!tp_run_mtp_batch(token_ids + done, 0 /*d_saved_last_h*/, 1, false, nullptr, false, err)) return false;
             }
@@ -5556,6 +5588,67 @@ bool NcEngine::mtp_probe_sequence(const std::vector<int>& token_ids, int max_dep
     return true;
 }
 
+bool NcEngine::tp_forward_off_deferred(int token, bool need_logits, std::vector<float>* logits,
+                                       int* out_greedy, std::string& err) {
+    const int TP = impl_->tp_size;
+    const int H = cfg_.dim;
+    // The draft KV catch-up for this target token pairs it with the hidden state
+    // from BEFORE this forward (d_saved_last_h), exactly like the normal T=1
+    // boundary catch-up. Capture that previous hidden first, then skip catch-up.
+    if ((int)impl_->mtp_deferred_h.size() < TP) impl_->mtp_deferred_h.resize((size_t)TP);
+    for (int r = 0; r < TP; ++r) {
+        auto& g = impl_->gpus[(size_t)r];
+        if (cudaSetDevice(g.dev_id) != cudaSuccess) { err = "defer capture cudaSetDevice"; return false; }
+        if (cudaStreamSynchronize(g.stream) != cudaSuccess) { err = "defer capture stream sync"; return false; }
+        auto& hv = impl_->mtp_deferred_h[(size_t)r];
+        const size_t old = hv.size();
+        hv.resize(old + (size_t)H);
+        if (cudaMemcpy(hv.data() + old, g.d_saved_last_h, (size_t)H * 2u, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "defer capture saved_last_h copy failed";
+            return false;
+        }
+    }
+    impl_->mtp_defer_capture = true;
+    const bool ok = tp_forward_input_impl(&token, nullptr, 1, need_logits, logits, out_greedy, 0, err);
+    impl_->mtp_defer_capture = false;
+    if (!ok) return false;
+    impl_->mtp_deferred_tokens.push_back(token);
+    return true;
+}
+
+bool NcEngine::tp_flush_deferred_mtp(std::string& err) {
+    const size_t n = impl_->mtp_deferred_tokens.size();
+    if (n == 0) return true;
+    if (!impl_->mtp.loaded || impl_->tp_mtp.empty() || !impl_->tp_mtp[0].has_fuse) {
+        impl_->mtp_deferred_tokens.clear();
+        for (auto& hv : impl_->mtp_deferred_h) hv.clear();
+        return true;
+    }
+    const int TP = impl_->tp_size;
+    const int H = cfg_.dim;
+    const int cap = std::max(1, std::min(6, impl_->mtp_scratch_rows > 0 ? impl_->mtp_scratch_rows : 1));
+    size_t off = 0;
+    while (off < n) {
+        const int chunk = (int)std::min<size_t>(n - off, (size_t)cap);
+        for (int r = 0; r < TP; ++r) {
+            auto& g = impl_->gpus[(size_t)r];
+            if (cudaSetDevice(g.dev_id) != cudaSuccess) { err = "defer flush cudaSetDevice"; return false; }
+            auto& hv = impl_->mtp_deferred_h[(size_t)r];
+            if (cudaMemcpyAsync(g.d_fused_h, hv.data() + off * (size_t)H,
+                                (size_t)chunk * (size_t)H * 2u, cudaMemcpyHostToDevice, g.stream) != cudaSuccess) {
+                err = "defer flush fused_h upload failed";
+                return false;
+            }
+        }
+        if (!tp_run_mtp_batch(impl_->mtp_deferred_tokens.data() + off, 3, chunk, false, nullptr, false, err))
+            return false;
+        off += (size_t)chunk;
+    }
+    impl_->mtp_deferred_tokens.clear();
+    for (auto& hv : impl_->mtp_deferred_h) hv.clear();
+    return true;
+}
+
 bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                                 std::vector<int>& out_tokens, std::string& err) {
     using RoundClock = std::chrono::steady_clock;
@@ -5658,8 +5751,10 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         }
 
         if (auto_dec.action == NcMtpPolicyDecision::Action::Neural) {
+            if (!impl_->mtp_deferred_tokens.empty() && !tp_flush_deferred_mtp(err)) return false;
             req_depth = auto_dec.planned_depth;
         } else if (auto_dec.action == NcMtpPolicyDecision::Action::Suffix) {
+            if (!impl_->mtp_deferred_tokens.empty() && !tp_flush_deferred_mtp(err)) return false;
             draft_ids.reserve((size_t)auto_dec.planned_depth);
             for (int i = 0; i < auto_dec.planned_depth; ++i) draft_ids.push_back((int)lbuf[i]);
             used_lookup = true;
@@ -5667,15 +5762,23 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         } else {
             // Loaded-zero action: one ordinary target token, keeping the loaded drafter's
             // hidden taps / KV catch-up current so a later switch back is valid.
+            const bool defer_off = impl_->mtp_defer_off_enabled && impl_->mtp.loaded &&
+                                   !impl_->tp_mtp.empty() && impl_->tp_mtp[0].has_fuse;
+            if (defer_off && (int)impl_->mtp_deferred_tokens.size() >= impl_->mtp_defer_limit &&
+                !tp_flush_deferred_mtp(err)) return false;
             int nxt = 0;
             if (sp) {
                 std::vector<float> lg;
-                if (!tp_forward_input_impl(&last_token, nullptr, 1, true, &lg, nullptr, 0, err)) return false;
+                if (defer_off) {
+                    if (!tp_forward_off_deferred(last_token, true, &lg, nullptr, err)) return false;
+                } else if (!tp_forward_input_impl(&last_token, nullptr, 1, true, &lg, nullptr, 0, err)) return false;
                 nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
-            } else if (!tp_forward_input_impl(&last_token, nullptr, 1, false, nullptr, &nxt, 0, err)) {
-                return false;
+            } else {
+                if (defer_off) {
+                    if (!tp_forward_off_deferred(last_token, false, nullptr, &nxt, err)) return false;
+                } else if (!tp_forward_input_impl(&last_token, nullptr, 1, false, nullptr, &nxt, 0, err)) return false;
             }
-            for (int r = 0; r < TP; ++r) {
+            if (!defer_off) for (int r = 0; r < TP; ++r) {
                 auto& g = impl_->gpus[(size_t)r];
                 NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
                 NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
@@ -5710,14 +5813,24 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
     }
 
     // Legacy historical behavior (policy flag absent) is preserved exactly here.
+    if (!auto_policy && req_depth > 0 && !impl_->mtp_deferred_tokens.empty() && !tp_flush_deferred_mtp(err))
+        return false;
     if (!auto_policy && (!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
+        const bool defer_off = impl_->mtp_defer_off_enabled && impl_->mtp.loaded &&
+                               !impl_->tp_mtp.empty() && impl_->tp_mtp[0].has_fuse;
+        if (defer_off && (int)impl_->mtp_deferred_tokens.size() >= impl_->mtp_defer_limit &&
+            !tp_flush_deferred_mtp(err)) return false;
         int nxt = 0;
         if (sp) {
             std::vector<float> lg;
-            if (!tp_forward_input_impl(&last_token, nullptr, 1, true, &lg, nullptr, 0, err)) return false;
+            if (defer_off) {
+                if (!tp_forward_off_deferred(last_token, true, &lg, nullptr, err)) return false;
+            } else if (!tp_forward_input_impl(&last_token, nullptr, 1, true, &lg, nullptr, 0, err)) return false;
             nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
-        } else if (!tp_forward_input_impl(&last_token, nullptr, 1, false, nullptr, &nxt, 0, err)) {
-            return false;
+        } else {
+            if (defer_off) {
+                if (!tp_forward_off_deferred(last_token, false, nullptr, &nxt, err)) return false;
+            } else if (!tp_forward_input_impl(&last_token, nullptr, 1, false, nullptr, &nxt, 0, err)) return false;
         }
         out_tokens.push_back(nxt);
         return true;

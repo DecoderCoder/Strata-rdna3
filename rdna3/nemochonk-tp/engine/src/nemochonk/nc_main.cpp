@@ -325,6 +325,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         const std::string& line = cmd.line;
         if (line.empty()) continue;
         if (line == "QUIT" || line == "EXIT") break;
+        if (line == "RESET") {
+            eng.reset_request_state();
+            eng.reset_stats();
+            std::printf("OK RESET\n");
+            std::fflush(stdout);
+            continue;
+        }
 
         if (line.rfind("GEN ", 0) == 0) {
             const uint64_t my_seq = cmd.seq;
@@ -350,6 +357,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             int top_k = 0;
             uint64_t seed = 42;
             bool prefill_only = false;
+            bool fresh_request = false;
+            bool emit_stats = false;
             std::vector<std::string> image_paths;
             std::string tok_csv;
             std::string tok;
@@ -376,6 +385,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     } else if (k == "prefill") {
                         int iv = 0;
                         if (parse_i32_safe(v, iv) && iv != 0) prefill_only = true;
+                    } else if (k == "fresh") {
+                        int iv = 0;
+                        if (parse_i32_safe(v, iv)) fresh_request = iv != 0;
+                    } else if (k == "stats") {
+                        int iv = 0;
+                        if (parse_i32_safe(v, iv)) emit_stats = iv != 0;
                     } else if (k == "image") {
                         image_paths.push_back(nc_decode_serve_path(v));
                     }
@@ -404,6 +419,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 continue;
             }
 
+            if (fresh_request) eng.reset_request_state();
+            int sampled_initial = 0;
+            int sampled_decode_calls = 0;
+            int mtp_greedy_calls = 0;
+            int mtp_sample_calls = 0;
             std::string err;
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
@@ -481,7 +501,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
 
                 const int first_img_pos = replace_placeholders ? img_pos[0] : fallback_pos;
-                if (first_img_pos > 0) {
+                if (first_img_pos > 0 && !fresh_request) {
                     const int reuse_lim = std::min<int>(first_img_pos + 1, (int)ids.size());
                     reused = eng.reuse_prefix(ids.data(), reuse_lim, err);
                     if (reused < 0) {
@@ -581,19 +601,25 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 pp_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
             } else {
-                reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
-                if (reused < 0) {
-                    std::printf("ERR %s\n", err.c_str());
-                    std::fflush(stdout);
-                    continue;
-                }
-                if (reused > 0) {
-                    std::printf("RESUME %d\n", reused);
-                    std::fflush(stdout);
+                if (fresh_request) {
+                    reused = 0;
+                } else {
+                    reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
+                    if (reused < 0) {
+                        std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    if (reused > 0) {
+                        std::printf("RESUME %d\n", reused);
+                        std::fflush(stdout);
+                    }
                 }
 
                 const int delta = (int)ids.size() - reused;
-                const int split_pos = nc_prefix_split_pos(
+                // Independent fresh requests mirror the CLI's single prefill call;
+                // prefix-checkpoint splits would otherwise change chunk boundaries.
+                const int split_pos = fresh_request ? 0 : nc_prefix_split_pos(
                     ids.data(), (int)ids.size(), reused,
                     TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
 
@@ -620,7 +646,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         break;
                     }
                     off += chunk;
-                    if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
+                    if (!fresh_request && split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
                         eng.save_prefix_checkpoint();
                     }
                     const double cur_pp_ms = std::chrono::duration<double, std::milli>(
@@ -635,7 +661,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::chrono::steady_clock::now() - t0).count();
             }
 
-            if (!stopped_prefill && image_paths.empty() && eng.cur_pos() >= 16) {
+            if (!fresh_request && !stopped_prefill && image_paths.empty() && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
             }
             if (stopped_prefill) {
@@ -658,6 +684,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             }
             if (temp > 0.0f) {
                 next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+                sampled_initial = 1;
             }
             const NcSamplingParams sp{temp, top_p, min_p, top_k};
 
@@ -698,6 +725,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     const bool step_ok = temp <= 0.0f
                         ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
                         : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err);
+                    if (temp <= 0.0f) mtp_greedy_calls++; else mtp_sample_calls++;
                     if (!step_ok) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
@@ -741,6 +769,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     eng.note_mtp_emitted(emitted_round);
                     if (stop_loop) break;
                 } else {
+                    if (temp > 0.0f) sampled_decode_calls++;
                     if (!eng.forward_and_sample(&next_id, 1, temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
@@ -753,7 +782,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();
-            if (gen_cnt > 0 && image_paths.empty() && eng.cur_pos() >= 16) {
+            if (!fresh_request && gen_cnt > 0 && image_paths.empty() && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
             }
             const auto& st = eng.stats();
@@ -764,6 +793,28 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         reused,
                         (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
                         (unsigned long long)st.total_expert_lookups);
+            if (emit_stats) {
+                std::printf("STATS fresh=%d reused=%d temp=%.9g seed=%llu sampled_initial=%d "
+                            "sampled_decode_calls=%d mtp_greedy_calls=%d mtp_sample_calls=%d "
+                            "mtp_steps=%llu mtp_accepted=%llu mtp_drafted=%llu "
+                            "lookup_steps=%llu lookup_accepted=%llu lookup_drafted=%llu "
+                            "expert_hits=%llu expert_lookups=%llu tp_phase_transitions=%llu "
+                            "cur_pos=%d max_ctx=%d mtp_loaded=%d mtp_depth=%d lookup_min_match=%d "
+                            "mtp_policy=%s\n",
+                            (int)fresh_request, reused, (double)temp, (unsigned long long)seed,
+                            sampled_initial, sampled_decode_calls, mtp_greedy_calls, mtp_sample_calls,
+                            (unsigned long long)st.mtp_steps,
+                            (unsigned long long)st.mtp_accepted,
+                            (unsigned long long)st.mtp_drafted,
+                            (unsigned long long)st.lookup_steps,
+                            (unsigned long long)st.lookup_accepted,
+                            (unsigned long long)st.lookup_drafted,
+                            (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
+                            (unsigned long long)st.total_expert_lookups,
+                            (unsigned long long)st.tp_phase_transitions,
+                            eng.cur_pos(), opts.max_ctx, (int)pl.mtp_loaded, opts.mtp_depth,
+                            opts.lookup_min_match, opts.mtp_policy.c_str());
+            }
             std::fflush(stdout);
         }
     }

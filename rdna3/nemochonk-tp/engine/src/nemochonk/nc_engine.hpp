@@ -289,6 +289,9 @@ public:
 
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
+    // Hard reset for an independent request in a long-lived process: sequence state
+    // plus every possible prefix-reuse checkpoint and physical KV tracker.
+    void reset_request_state();
 
     // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
     bool save_prefix_checkpoint();
@@ -360,6 +363,12 @@ public:
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err);
+    // Experimental opt-in execution-cost improvement: auto/legacy loaded-zero rounds
+    // defer the draft-layer KV catch-up for ordinary target tokens and replay it in
+    // bounded batches before the next speculative round / checkpoint.
+    bool tp_forward_off_deferred(int token, bool need_logits, std::vector<float>* logits,
+                                 int* out_greedy, std::string& err);
+    bool tp_flush_deferred_mtp(std::string& err);
     bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,

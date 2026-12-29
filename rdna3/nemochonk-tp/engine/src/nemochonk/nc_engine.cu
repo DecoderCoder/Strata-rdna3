@@ -1570,6 +1570,13 @@ struct NcEngine::Impl {
     int mtp_cooldown = 0;
     NcMtpPolicy mtp_controller;
     int mtp_output_budget = -1;
+    // Opt-in Phase 11.6 deferred MTP catch-up on loaded-zero/ordinary target rounds.
+    bool mtp_defer_off_enabled = false;
+    bool mtp_defer_capture = false;
+    int mtp_defer_limit = 16;
+    int mtp_scratch_rows = 0;
+    std::vector<int> mtp_deferred_tokens;
+    std::vector<std::vector<uint16_t>> mtp_deferred_h;
 
     void sync_suffix_and_append(const std::vector<int>& committed, int pending_token) {
         if (!suffix_drafter) return;
@@ -5176,6 +5183,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      total_peer_exp, placement_.expert_ram_gib);
     }
     return true;
+}
+
+void NcEngine::reset_request_state() {
+    reset_state();
+    impl_->checkpoints.clear();
+    impl_->prefix_kv.clear();
 }
 
 void NcEngine::reset_state() {
