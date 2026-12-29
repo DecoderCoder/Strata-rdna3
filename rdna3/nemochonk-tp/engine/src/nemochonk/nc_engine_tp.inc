@@ -5477,6 +5477,48 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
     const int l_V = impl_->tp_local_V;
     const int saved_pos = cur_pos_;
     const int saved_mtp_pos = impl_->mtp.pos;
+    // Diagnostic round timing; enabled only by env. With it on, boundaries are
+    // synchronized so draft / target-submit / verify-wait / rollback-refresh are
+    // separable. It is not used for headline unprofiled throughput.
+    static const bool round_timing = [] {
+        const char* e = std::getenv("STRATA_NC_MTP_ROUND_TIMING");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    // Oracle-drafter diagnostic: replay prerecorded target tokens as proposals.
+    // target_only skips draft computation and MTP cache refresh (O1); full runs
+    // the real draft chain/refresh then discards its proposals (O2). Mutating
+    // positions with probability 1-pct gives controlled acceptance (O3).
+    struct OracleState {
+        bool enabled = false;
+        bool full = false;
+        int pct = 100;
+        std::vector<int> toks;
+        std::mt19937_64 rng{4242};
+    };
+    static OracleState oracle_state = [] {
+        OracleState o;
+        const char* path = std::getenv("STRATA_NC_SPEC_ORACLE_FILE");
+        if (!path || !*path) return o;
+        std::ifstream f(path);
+        if (!f) return o;
+        int tok = 0;
+        while (f >> tok) o.toks.push_back(tok);
+        if (o.toks.empty()) return o;
+        o.enabled = true;
+        const char* mode = std::getenv("STRATA_NC_SPEC_ORACLE_MODE");
+        o.full = mode && std::string(mode) == "full";
+        const char* pct = std::getenv("STRATA_NC_SPEC_ORACLE_ACCEPT_PCT");
+        if (pct && *pct) o.pct = std::clamp(std::atoi(pct), 0, 100);
+        const char* seed = std::getenv("STRATA_NC_SPEC_ORACLE_SEED");
+        if (seed && *seed) o.rng.seed((uint64_t)std::strtoull(seed, nullptr, 10));
+        return o;
+    }();
+    using RoundClock = std::chrono::steady_clock;
+    const auto t_round0 = RoundClock::now();
+    const auto t_draft0 = t_round0;
+    auto t_draft1 = t_draft0;
+    auto t_verify0 = t_draft0;
+    auto t_submit1 = t_draft0;
 
     std::vector<int> draft_ids;
     bool used_lookup = false;
@@ -5507,15 +5549,33 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
             return true;
         }
         draft_ids.reserve((size_t)req_depth);
-        int cur_tok = last_token;
-        for (int d = 0; d < req_depth; ++d) {
-            if (impl_->mtp.pos >= opts_.max_ctx) break;
-            int pred = 0;
-            if (!tp_run_mtp_batch(&cur_tok, (d == 0) ? 0 : 1, 1, true, &pred, d > 0, err)) return false;
-            draft_ids.push_back(pred);
-            cur_tok = pred;
+        const bool oracle_can = oracle_state.enabled && (size_t)(cur_pos_ + 1) < oracle_state.toks.size();
+        if (!(oracle_can && !oracle_state.full)) {
+            int cur_tok = last_token;
+            for (int d = 0; d < req_depth; ++d) {
+                if (impl_->mtp.pos >= opts_.max_ctx) break;
+                int pred = 0;
+                if (!tp_run_mtp_batch(&cur_tok, (d == 0) ? 0 : 1, 1, true, &pred, d > 0, err)) return false;
+                draft_ids.push_back(pred);
+                cur_tok = pred;
+            }
+        }
+        if (oracle_can) {
+            draft_ids.clear();
+            const int start = cur_pos_ + 1;
+            const int n = std::min(req_depth, (int)oracle_state.toks.size() - start);
+            for (int d = 0; d < n; ++d) {
+                int tok = oracle_state.toks[(size_t)start + (size_t)d];
+                if (oracle_state.pct < 100) {
+                    std::uniform_int_distribution<int> roll(0, 99);
+                    if (roll(oracle_state.rng) >= oracle_state.pct) tok = (tok + 1) % cfg_.vocab_size;
+                }
+                draft_ids.push_back(tok);
+            }
         }
     }
+    const bool oracle_active = oracle_state.enabled && !used_lookup && (size_t)(cur_pos_ + 1) < oracle_state.toks.size();
+    const bool oracle_skip_mtp_state = oracle_active && !oracle_state.full;
 
     // Save d_saved_last_h into d_mtp_x on all ranks before lookup verify overwrites it
     if (used_lookup && impl_->mtp.loaded) {
@@ -5527,6 +5587,8 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         for (int r = 0; r < TP; ++r) { NC_CUDA_CHECK(r_errs[r]); }
     }
 
+    t_draft1 = RoundClock::now();
+    t_verify0 = t_draft1;
     // 2. SINGLE Whole-Pass CUDA Graph verify of [last_token, draft_0..k-1] + sharded LM head (+ argmax if greedy)!
     bool old_mtp_flag = impl_->mtp.loaded;
     impl_->mtp.loaded = false;
@@ -5542,6 +5604,7 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
     impl_->record_gdp_hist = false;
     impl_->mtp.loaded = old_mtp_flag;
     if (!ok) return false;
+    t_submit1 = RoundClock::now();
 
     // 3. Exact greedy or speculative sampling verification across sharded vocab
     int accepted = 0;
@@ -5603,6 +5666,7 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         }
     }
 
+    const auto t_accept1 = RoundClock::now();
     if (used_lookup) {
         impl_->suffix_drafter->observe((int)draft_ids.size(), accepted);
         stats_.lookup_drafted += (uint64_t)draft_ids.size();
@@ -5697,7 +5761,7 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
     // are valid only for this proposal and must be replaced before the next
     // round. Position saved_mtp_pos+1 pairs target row 0 (anchor) with draft 0.
     // Both fused EAGLE-3 taps and plain MTP need the full accepted-length batch.
-    if (impl_->mtp.loaded && !used_lookup) {
+    if (impl_->mtp.loaded && !used_lookup && !oracle_skip_mtp_state) {
         impl_->mtp.pos = saved_mtp_pos + 1;
         for (auto& m : impl_->tp_mtp) m.pos = impl_->mtp.pos;
         if (accepted > 0) {
@@ -5707,14 +5771,33 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         }
     }
 
+    const auto t_rollback_submit = RoundClock::now();
+    if (round_timing) {
+        for (int r = 0; r < TP; ++r) {
+            auto& g = impl_->gpus[(size_t)r];
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+        }
+    }
+    const auto t_round1 = RoundClock::now();
+    auto ms = [](RoundClock::time_point a, RoundClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    if (round_timing) {
+        std::fprintf(stderr,
+                     "[nc-tp][mtp-time] vlen=%d accepted=%d lookup=%d depth=%d draft_ms=%.3f target_submit_ms=%.3f verify_wait_ms=%.3f rollback_refresh_ms=%.3f round_ms=%.3f\n",
+                     Vlen, accepted, (int)used_lookup, (int)draft_ids.size(),
+                     ms(t_draft0, t_draft1), ms(t_verify0, t_submit1), ms(t_submit1, t_accept1),
+                     ms(t_accept1, t_round1), ms(t_round0, t_round1));
+    }
     static const bool mtp_trace = [] {
         const char* e = std::getenv("STRATA_NC_MTP_TRACE");
         return e && *e && std::atoi(e) != 0;
     }();
     if (mtp_trace) {
-        std::fprintf(stderr, "[nc-tp][mtp-trace] saved_pos=%d saved_mtp_pos=%d depth=%d req_depth=%d vlen=%d accepted=%d lookup=%d drafts=",
+        std::fprintf(stderr, "[nc-tp][mtp-trace] saved_pos=%d saved_mtp_pos=%d depth=%d req_depth=%d vlen=%d accepted=%d lookup=%d oracle=%d drafts=",
                      saved_pos, saved_mtp_pos, depth, req_depth, (int)draft_ids.size() + 1, accepted,
-                     (int)used_lookup);
+                     (int)used_lookup, (int)oracle_active);
         for (size_t i = 0; i < draft_ids.size(); ++i) std::fprintf(stderr, "%s%d", i ? "," : "", draft_ids[i]);
         std::fprintf(stderr, " out=");
         for (size_t i = 0; i < out_tokens.size(); ++i) std::fprintf(stderr, "%s%d", i ? "," : "", out_tokens[i]);
