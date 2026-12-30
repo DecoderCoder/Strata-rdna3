@@ -709,6 +709,7 @@ struct GpuCtx {
     GpuGroupPacket* h_group_pkt = nullptr;
     int             group_pkt_cur = 0;
     cudaEvent_t     ev_router = nullptr;
+    cudaEvent_t     ev_mtp_emb_read = nullptr;
     cudaEvent_t     ev_handoff = nullptr;
     cudaEvent_t     ev_aux_start = nullptr;
     cudaEvent_t     ev_aux_read_done = nullptr;
@@ -946,6 +947,7 @@ struct GpuCtx {
         d_pos = nullptr;
         d_mtp_pos = nullptr;
         if (ev_router) { cudaEventDestroy(ev_router); ev_router = nullptr; }
+        if (ev_mtp_emb_read) { cudaEventDestroy(ev_mtp_emb_read); ev_mtp_emb_read = nullptr; }
         if (ev_handoff) { cudaEventDestroy(ev_handoff); ev_handoff = nullptr; }
         if (ev_aux_start) { cudaEventDestroy(ev_aux_start); ev_aux_start = nullptr; }
         if (ev_aux_read_done) { cudaEventDestroy(ev_aux_read_done); ev_aux_read_done = nullptr; }

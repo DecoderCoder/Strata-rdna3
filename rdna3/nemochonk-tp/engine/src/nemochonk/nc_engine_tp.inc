@@ -369,6 +369,7 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
         NC_CUDA_CHECK(cudaMallocHost(&g.h_token_task_ids[2], (size_t)Tmax * K * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_groups,   (size_t)Tmax * K * sizeof(GpuExpertGroup)));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_mtp_emb_read, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_handoff, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_aux_start, cudaEventDisableTiming));
@@ -3387,6 +3388,10 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
                                       prev_h_mode == 3 ? g.d_fused_h + row : g.d_mtp_x;
         cudaError_t ce = cudaMemcpyAsync(g.d_emb_in, emb_dst, (size_t)T * H * 2u, cudaMemcpyHostToDevice, g.stream);
         if (ce != cudaSuccess) return ce;
+        if (!run_draft_argmax) {
+            ce = cudaEventRecord(g.ev_mtp_emb_read, g.stream);
+            if (ce != cudaSuccess) return ce;
+        }
         nc_rmsnorm_bf16(g.d_emb_in, m.norm_e, g.d_normed, T, H, cfg_.norm_eps, g.stream);
         nc_rmsnorm_bf16(prev_h, m.norm_h, g.d_ffn_in, T, H, cfg_.norm_eps, g.stream);
         nc_concat_bf16(g.d_normed, g.d_ffn_in, g.d_mtp_concat, T, H, g.stream);
@@ -3519,6 +3524,17 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
                 NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
                 NC_CUDA_CHECK(enqueue_head(r));
             }
+        }
+    }
+    // Eager catch-up does not consume an argmax. Its asynchronous H2D
+    // reads still own emb_dst until BOTH copies finish. The next draft
+    // can reuse that host slot immediately (especially with fixed depth).
+    // Only wait through the uploads, allowing the rest to remain in flight.
+    if (!run_draft_argmax) {
+        for (int r = 0; r < TP; ++r) {
+            auto& g = impl_->gpus[(size_t)r];
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            NC_CUDA_CHECK(cudaEventSynchronize(g.ev_mtp_emb_read));
         }
     }
     impl_->mtp.pos += T;
