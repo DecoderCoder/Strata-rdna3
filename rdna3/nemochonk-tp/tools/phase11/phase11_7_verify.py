@@ -39,9 +39,10 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     binary = str(Path(args.binary).resolve())
     overrides = dict(pair.split("=", 1) for pair in args.env)
-    if any(not k.startswith("STRATA_NC_VERIFY_") and k not in ("STRATA_NC_PREFILL_STAGE_CACHE", "STRATA_NC_DRAFT_TP")
+    if any(not k.startswith("STRATA_NC_VERIFY_") and k not in (
+            "STRATA_NC_PREFILL_STAGE_CACHE", "STRATA_NC_DRAFT_TP", "STRATA_NC_FUSED_AR_VERIFY")
            for k in overrides):
-        parser.error("Only verify, draft TP and prefill stage cache overrides are supported")
+        parser.error("Only verify, draft TP, fused verify AR and prefill stage cache overrides are supported")
     if oracle:
         path = args.trajectory.resolve() if args.trajectory else (
             Path(p.BUILD) / "results-opt/phase11_3/oracle_C/english_fast_C_320.ids")
