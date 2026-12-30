@@ -194,6 +194,8 @@ bool NcEngine::tp_load(const NcEngineOpts& opts, int Tmax, int64_t t0_ns, std::s
     opts_.max_chunk = Tmax;
 
     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_emb_stage, (size_t)Tmax * H * sizeof(uint16_t)));
+    NC_CUDA_CHECK(cudaMallocHost(&impl_->h_spec_logits_pinned,
+                                 (size_t)6 * (size_t)cfg_.vocab_size * sizeof(float)));
     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_pos_ring, 32u * sizeof(int32_t)));
     std::memset(impl_->h_pos_ring, 0, 32u * sizeof(int32_t));
     impl_->pos_ring_cur = 0;
@@ -4604,7 +4606,49 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                     }
                 }
             }
-            const bool fused_ar_on = !t1_consistent && !det_validate && (chunk == 1) && use_fast_ar && direct_moe && impl_->tp_ar.producer_supported();
+            const bool fused_ar_t1 = !t1_consistent && !det_validate && (chunk == 1) &&
+                                     use_fast_ar && direct_moe && impl_->tp_ar.producer_supported();
+            // Optional Phase 11.9 experiment: enable producer-fused AR for
+            // T=2..6 direct verification as well as the established T=1 path.
+            // Default off keeps the Phase 11.8 execution byte-identical.
+            static const bool fused_ar_verify_env = [] {
+                const char* e = std::getenv("STRATA_NC_FUSED_AR_VERIFY");
+                return e && *e && std::atoi(e) != 0;
+            }();
+            const char* q4w_env = std::getenv("STRATA_NC_Q4_WMMA_DECODE");
+            const bool q4w_decode_on = q4w_env != nullptr && std::atoi(q4w_env) != 0;
+            auto producer_q4 = [](const NcLinearWeight& w) -> bool {
+                return w.is_q4 && w.q4_q != nullptr && w.q4_sc != nullptr &&
+                       w.N > 0 && w.K > 0 && (w.K & 255) == 0;
+            };
+            bool fused_ar_verify = false;
+            if (fused_ar_verify_env && verify_direct_req && direct_moe && use_fast_ar &&
+                chunk >= 2 && chunk <= 6 && !q4w_decode_on &&
+                cfg_.num_residuals == 3 && H <= 6144 && (H & 127) == 0 &&
+                impl_->tp_ar.producer_supported() &&
+                ((int64_t)chunk * L & 3) == 0 && ((int64_t)chunk * H & 7) == 0 &&
+                NcTpAllReduce::packed_fast_bytes(0, (int64_t)chunk * H) <= NcTpAllReduce::FAST_MAX_BYTES &&
+                NcTpAllReduce::packed_fast_bytes((int64_t)chunk * L, (int64_t)chunk * H) <= NcTpAllReduce::FAST_MAX_BYTES) {
+                fused_ar_verify = true;
+                for (int rr = 0; rr < TP && fused_ar_verify; ++rr) {
+                    for (int bb = 0; bb < cfg_.num_blocks(); ++bb) {
+                        const auto& sp = cfg_.blocks[(size_t)bb];
+                        const auto& bw = impl_->tp_blocks[(size_t)rr][(size_t)bb];
+                        const NcLinearWeight& wo = (sp.mixer == MixerKind::GDP) ? bw.gdp.wo : bw.dsa.wo;
+                        if (!producer_q4(wo)) { fused_ar_verify = false; break; }
+                        if (sp.ffn == FfnKind::DENSE) {
+                            if (!producer_q4(bw.dense.w2)) { fused_ar_verify = false; break; }
+                        } else if (sp.ffn == FfnKind::MOE) {
+                            const auto& mm = bw.moe;
+                            if (!producer_q4(mm.shared_w2) || !verify_direct_for(mm) ||
+                                !(mm.tp_spill_count == 0 || spill_zc || spill_ring)) {
+                                fused_ar_verify = false; break;
+                            }
+                        }
+                    }
+                }
+            }
+            const bool fused_ar_on = fused_ar_t1 || fused_ar_verify;
             // Both producer epilogues can emit the same [T,K] signed bytes and
             // trailing [T,K/128] scales as k_s8k_act_prep for direct verify.
             // The producer and its Q4 consumer share g.stream and d_act_q8.
@@ -4655,7 +4699,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                     NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
 
                     if (spec.ffn == FfnKind::MOE) {
-                        if (fused_ar_on && (bw.moe.tp_spill_count == 0 || spill_zc || spill_ring)) {
+                        if (fused_ar_t1 && (bw.moe.tp_spill_count == 0 || spill_zc || spill_ring)) {
                             // T=1 decode: run shortcut router + routed experts on the auxiliary
                             // stream while the main stream runs attention/mixer, then shared FFN.
                             // For spill_ring the GPU stages selected spilled experts into tagged
@@ -4697,7 +4741,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                                     (void)cudaEventRecord(m.ev_ring_copy_end, g.copy_stream);
                                     m.ring_timing_pending = true;
                                 }
-                                if (m.h_tp_ring_stats) {
+                                if (m.h_tp_ring_stats && nc_export_spill_stats_enabled()) {
                                     (void)cudaMemcpyAsync(m.h_tp_ring_stats, m.d_tp_ring_stats,
                                                           4 * sizeof(uint64_t), cudaMemcpyDeviceToHost,
                                                           g.copy_stream);
@@ -4863,7 +4907,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                     auto& g = impl_->gpus[(size_t)r];
                     auto& bw = impl_->tp_blocks[(size_t)r][(size_t)b];
                     NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-                    if (fused_ar_on && spec.ffn == FfnKind::MOE && (bw.moe.tp_spill_count == 0 || spill_zc || spill_ring))
+                    if (fused_ar_t1 && spec.ffn == FfnKind::MOE && (bw.moe.tp_spill_count == 0 || spill_zc || spill_ring))
                         NC_CUDA_CHECK(cudaStreamWaitEvent(g.stream, g.ev_aux_read_done, 0));
                     const bool wide_fuse_here = wide_fuse_wr_on && (fused_ar_on || verify_prep) &&
                         R == 3 && (H & 3) == 0 && H <= 6144 &&
@@ -6077,18 +6121,23 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         }
         if (accepted == (int)draft_ids.size()) out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
     } else {
+        // The complete bounded verify window is copied once per rank into pinned
+        // staging, then each row reached by the sampler is consumed on the host.
         const int V = cfg_.vocab_size;
-        std::vector<float>& row = impl_->h_spec_logits;
-        row.resize((size_t)V);
-        std::string copy_err;
+        float* const pinned = impl_->h_spec_logits_pinned;
+        const int nrows = (int)draft_ids.size() + 1;
+        if (!pinned) { err = "TP MTP speculative sampling: pinned logit buffer missing"; return false; }
+        const cudaError_t ce = impl_->tp_read_logit_rows(nrows, pinned);
+        if (ce != cudaSuccess) {
+            err = std::string("TP MTP speculative sampling logits copy failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
         auto target_logits = [&](int i) -> const float* {
-            const cudaError_t ce = impl_->tp_read_logit_row(i, row.data());
-            if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
-            return row.data();
+            return pinned + (size_t)i * (size_t)V;
         };
         accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
         if (accepted < 0) {
-            err = "TP MTP speculative sampling failed: " + copy_err;
+            err = "TP MTP speculative sampling failed";
             return false;
         }
     }

@@ -1746,6 +1746,45 @@ inline void launch_q4_decode_impl(
         s8k::k_q4_gemv_256<1, OutT, 32, false><<<dim3((N + 31) / 32), 1024, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, NcTpProducerAr{});
         return;
     }
+    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+        if (ar != nullptr && ar->enabled && M >= 2 && M <= 6) {
+            // Multi-row verify producers use the same completion counter and
+            // mapped-host exchange as the M=1 path. Every dispatched kernel
+            // covers all N rows with the selected wave count and calls the
+            // epilogue once per CTA after its output writes.
+            if (act_prepared || (K <= 1024 && N > 2048)) {
+                const dim3 g((N + 15) / 16);
+                switch (M) {
+                    case 2: s8k::k_q4_gemv_256<2, OutT, 16, true><<<g, 512, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                    case 3: s8k::k_q4_gemv_256<3, OutT, 16, true><<<g, 512, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                    case 4: s8k::k_q4_gemv_256<4, OutT, 16, true><<<g, 512, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                    case 5: s8k::k_q4_gemv_256<5, OutT, 16, true><<<g, 512, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                    default: s8k::k_q4_gemv_256<6, OutT, 16, true><<<g, 512, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                }
+                return;
+            }
+            if (N <= 2048) {
+                const dim3 g((N + 3) / 4);
+                switch (M) {
+                    case 2: s8k::k_q4_gemv_256<2, OutT, 4, true><<<g, 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                    case 3: s8k::k_q4_gemv_256<3, OutT, 4, true><<<g, 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                    case 4: s8k::k_q4_gemv_256<4, OutT, 4, true><<<g, 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                    case 5: s8k::k_q4_gemv_256<5, OutT, 4, true><<<g, 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                    default: s8k::k_q4_gemv_256<6, OutT, 4, true><<<g, 128, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                }
+                return;
+            }
+            const dim3 g((N + 7) / 8);
+            switch (M) {
+                case 2: s8k::k_q4_gemv_256<2, OutT, 8, true><<<g, 256, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                case 3: s8k::k_q4_gemv_256<3, OutT, 8, true><<<g, 256, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                case 4: s8k::k_q4_gemv_256<4, OutT, 8, true><<<g, 256, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                case 5: s8k::k_q4_gemv_256<5, OutT, 8, true><<<g, 256, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+                default: s8k::k_q4_gemv_256<6, OutT, 8, true><<<g, 256, 0, stream>>>(wq, wsc, xh, xsc, M, N, K, C, *ar); break;
+            }
+            return;
+        }
+    }
     // A prepared multi-row activation is shared with the verify epilogue.
     // Use 16 waves for these tiles, retaining the T=1 launch policy above.
     if (act_prepared || (K <= 1024 && N > 2048)) {

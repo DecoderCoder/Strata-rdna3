@@ -9772,23 +9772,23 @@ __global__ void __launch_bounds__(256, 2) k_tp_spill_ring_copy(
     const int32_t* __restrict__ d_topk_ids, const int32_t* __restrict__ d_task_hs,
     const uint8_t* __restrict__ host_spill, uint8_t* __restrict__ expert_pool,
     size_t eb_total, int e0, int keep, int stage, int K, int copies_blocks) {
-    const int task = blockIdx.x / copies_blocks;
-    if (task >= K) return;
-    const int hs = d_task_hs[task];
-    if (hs < 0) return;
-    const int slot = d_topk_ids[task] - (e0 + keep);
-    if (slot < 0 || slot >= stage) return;
-    const uint8_t* src = host_spill + (size_t)hs * eb_total;
-    uint8_t* dst = expert_pool + (size_t)(keep + slot) * eb_total;
-    const int tid = (blockIdx.x % copies_blocks) * blockDim.x + threadIdx.x;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int nthreads = copies_blocks * blockDim.x;
-    if ((eb_total & 15u) == 0) {
-        const size_t n16 = eb_total >> 4;
-        const uint4* s16 = reinterpret_cast<const uint4*>(src);
-        uint4* d16 = reinterpret_cast<uint4*>(dst);
-        for (size_t i = (size_t)tid; i < n16; i += (size_t)nthreads) d16[i] = s16[i];
-    } else {
-        for (size_t i = (size_t)tid; i < eb_total; i += (size_t)nthreads) dst[i] = src[i];
+    for (int task = 0; task < K; ++task) {
+        const int hs = d_task_hs[task];
+        if (hs < 0) continue;
+        const int slot = d_topk_ids[task] - (e0 + keep);
+        if (slot < 0 || slot >= stage) continue;
+        const uint8_t* src = host_spill + (size_t)hs * eb_total;
+        uint8_t* dst = expert_pool + (size_t)(keep + slot) * eb_total;
+        if ((eb_total & 15u) == 0) {
+            const size_t n16 = eb_total >> 4;
+            const uint4* s16 = reinterpret_cast<const uint4*>(src);
+            uint4* d16 = reinterpret_cast<uint4*>(dst);
+            for (size_t i = (size_t)tid; i < n16; i += (size_t)nthreads) d16[i] = s16[i];
+        } else {
+            for (size_t i = (size_t)tid; i < eb_total; i += (size_t)nthreads) dst[i] = src[i];
+        }
     }
 }
 
@@ -9803,7 +9803,7 @@ void nc_tp_spill_ring_stage_patch(int32_t* d_topk_ids, const int32_t* d_slot_map
         d_topk_ids, d_slot_map, eb_total, e0, local_E, keep, stage, K,
         d_ring_expert, d_ring_last_use, d_ring_seq, d_ring_stats, d_task_hs);
     const int copies_blocks = 32;
-    k_tp_spill_ring_copy<<<K * copies_blocks, 256, 0, stream>>>(
+    k_tp_spill_ring_copy<<<copies_blocks, 256, 0, stream>>>(
         d_topk_ids, d_task_hs, host_spill, expert_pool, eb_total, e0, keep, stage, K, copies_blocks);
 }
 // ---- 100%-VRAM-resident zero-host-sync GPU-direct MXFP4 MoE (T=1 & T=2..6, CUDA-graph capturable, EP-ranged) ----
@@ -10111,17 +10111,26 @@ __global__ void __launch_bounds__(1024) k_mxfp4_w2_accum_col_t1(
     __shared__ float part[128 * 32];
     const int task_i = blockIdx.y;
     const int e = topk_ids[task_i];
-    if (e < exp_start || e >= exp_end) return;
+    const int tid = threadIdx.x;
+    const int stripe = blockIdx.x / SPLITS;
+    const int split = blockIdx.x % SPLITS;
+    if (e < exp_start || e >= exp_end) {
+        // Non-participating task: write its owned partial slots as zero so the
+        // caller no longer needs a memset before the deterministic reduce.
+        if (partials != nullptr && tid < 128) {
+            const int row = stripe * 128 + tid;
+            if (row < latent_dim)
+                partials[((size_t)task_i * SPLITS + split) * (size_t)latent_dim + row] = 0.0f;
+        }
+        return;
+    }
     const int local = e - exp_start;
     const int enc = local_map ? local_map[local] : local;
     const uint8_t* base = (local_map && enc < 0)
         ? host_spill + (size_t)(-enc - 1) * eb_total
         : expert_pool + (size_t)(local_map ? enc : local) * eb_total;
-    const int tid = threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int lane = tid & 31;
-    const int stripe = blockIdx.x / SPLITS;
-    const int split = blockIdx.x % SPLITS;
     const uint8_t* w = base + off_w2 + (size_t)stripe * kCells * kCell;
     const uint8_t* hqx = hq + (size_t)task_i * kCells * 36u;
     w2col_entries<SPLITS>(w, hqx, wave, split, lane, part);
@@ -10366,7 +10375,6 @@ void nc_mxfp4_experts_gpu_direct_t1(
             }
             if (s_split[cur_dev] != nullptr) {
                 float* const pdev = s_split[cur_dev];
-                cudaMemsetAsync(pdev, 0, split_need, stream);
                 const dim3 gc((unsigned)(latent_dim / 128) * (unsigned)w2col_splits, (unsigned)K);
                 if (w2col_splits == 2) {
                     k_mxfp4_w2_accum_col_t1<2><<<gc, 1024, 0, stream>>>(
@@ -10385,7 +10393,6 @@ void nc_mxfp4_experts_gpu_direct_t1(
             }
         }
         if (!split_done && d_partials != nullptr) {
-            cudaMemsetAsync(d_partials, 0, (size_t)K * (size_t)latent_dim * sizeof(float), stream);
             dim3 gc((unsigned)(latent_dim / 128), (unsigned)K);
             k_mxfp4_w2_accum_col_t1<1><<<gc, 1024, 0, stream>>>(
                 hq_dev, d_expert_pool, eb_total, off_w2, d_topk_ids, d_topk_wts,

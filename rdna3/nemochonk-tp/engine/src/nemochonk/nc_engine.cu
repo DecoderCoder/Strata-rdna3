@@ -1268,6 +1268,29 @@ struct NcEngine::Impl {
         return true;
     }
     std::vector<float> h_spec_logits;  // reusable row for plain and speculative TP sampling
+    float* h_spec_logits_pinned = nullptr;  // pinned batch staging for speculative verification rows
+
+    // Copy a bounded verification window once per rank into pinned host memory.
+    // Destination rows are contiguous [V] while each device shard is contiguous
+    // [count][local_V]; one 2D copy per rank removes per-row host round trips.
+    cudaError_t tp_read_logit_rows(int count, float* dst) {
+        if (count <= 0 || !dst) return cudaSuccess;
+        if (tp_size > 4) return cudaErrorInvalidValue;
+        cudaError_t status[4] = {};
+        const size_t width = (size_t)tp_local_V;
+        const size_t dpitch = (size_t)tp_size * width * sizeof(float);
+        tp_pool.run([&](int r) {
+            auto& g = gpus[(size_t)r];
+            cudaError_t ce = cudaMemcpy2DAsync(dst + (size_t)r * width, dpitch,
+                                               g.d_logits, width * sizeof(float),
+                                               width * sizeof(float), (size_t)count,
+                                               cudaMemcpyDeviceToHost, g.stream);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(g.stream);
+            status[r] = ce;
+        });
+        for (int r = 0; r < tp_size; ++r) if (status[r] != cudaSuccess) return status[r];
+        return cudaSuccess;
+    }
 
     // Both shards copy concurrently into disjoint slices. Read only rows
     // reached by the sampler so a rejection incurs no transfer of the tail.
@@ -1663,6 +1686,7 @@ struct NcEngine::Impl {
     ~Impl() {
         if (h_emb_stage) cudaFreeHost(h_emb_stage);
         if (h_streams_bridge) cudaFreeHost(h_streams_bridge);
+        if (h_spec_logits_pinned) cudaFreeHost(h_spec_logits_pinned);
     }
 
     void dump_f32_device(int gpu_slot, const float* d_ptr, size_t n, const std::string& path) {
@@ -4003,6 +4027,7 @@ void NcEngine::unload() {
     impl_->tok_emb_f32_tmp.clear();
     if (impl_->h_emb_stage) { cudaFreeHost(impl_->h_emb_stage); impl_->h_emb_stage = nullptr; }
     if (impl_->h_streams_bridge) { cudaFreeHost(impl_->h_streams_bridge); impl_->h_streams_bridge = nullptr; }
+    if (impl_->h_spec_logits_pinned) { cudaFreeHost(impl_->h_spec_logits_pinned); impl_->h_spec_logits_pinned = nullptr; }
     impl_->cpu_pool.reset();
     impl_->st.close();
     impl_->gguf.close();
@@ -4402,6 +4427,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_emb_stage, (size_t)Tmax * H * sizeof(uint16_t)));
     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
+    NC_CUDA_CHECK(cudaMallocHost(&impl_->h_spec_logits_pinned,
+                                 (size_t)6 * (size_t)cfg_.vocab_size * sizeof(float)));
 
     for (int gi = 0; gi < n_gpus; ++gi) {
         auto& g = impl_->gpus[(size_t)gi];
