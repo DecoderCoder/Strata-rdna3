@@ -252,7 +252,29 @@ static void test_all_accepted_counts_0_to_5() {
     }
 }
 
+static void test_vocab_scan() {
+    std::mt19937 rng(42);
+    for (int n : {1, 2, 3, 4, 7, 8, 9, 15, 17, 127, 262144}) {
+        std::vector<float> logits(n+1);
+        float* x = logits.data()+1; // deliberately unaligned
+        for (int i = 0; i < n; ++i) x[i] = float(int(rng()%41)-20);
+        x[n-1] = 24.f;
+        if (n > 9) x[7] = -INFINITY;
+        for (float cut : {-100.f, 0.f, 18.f, 24.f, 25.f}) {
+            std::vector<std::pair<float, int>> got, ref;
+            float high = x[0];
+            for (int i = 0; i < n; ++i) {
+                if (x[i] > high) high = x[i];
+                if (x[i] >= cut) ref.emplace_back(x[i], i);
+            }
+            nc_sampling_filter(x, n, cut, got);
+            assert(got == ref && nc_sampling_max(x, n) == high);
+        }
+    }
+}
+
 int main() {
+    test_vocab_scan();
     test_distribution_filters();
     test_greedy_and_boundaries();
     test_single_draft_exactness();

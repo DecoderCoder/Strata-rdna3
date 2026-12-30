@@ -384,7 +384,8 @@ private:
                              const NcTpProducerAr* ar_out = nullptr, bool input_act_ready = false);
     void tp_enqueue_dsa_rank(int r, int b, bool is_mtp, const __nv_bfloat16* x_in, __nv_bfloat16* x_out,
                              int pos_start, int T, const int32_t* d_pos, bool force_sparse, int seq_bucket,
-                             const NcTpProducerAr* ar_out = nullptr, bool input_act_ready = false);
+                             const NcTpProducerAr* ar_out = nullptr, bool input_act_ready = false,
+                             bool cache_only = false);
     void tp_enqueue_whole_trunk_rank(int r, int T, bool is_sparse, int seq_bucket, int lm_mode);
     void tp_dispatch_and_run_moe_prefill(int b, bool is_mtp, int T);
     bool tp_phase_resize_scratch(int target_T, std::string& err);

@@ -1739,7 +1739,7 @@ void NcEngine::tp_enqueue_dsa_rank(int r, int b, bool is_mtp,
                                    const __nv_bfloat16* x_in, __nv_bfloat16* x_out,
                                    int pos_start, int T,
                                    const int32_t* d_pos, bool force_sparse, int seq_bucket,
-                                   const NcTpProducerAr* ar_out, bool input_act_ready) {
+                                   const NcTpProducerAr* ar_out, bool input_act_ready, bool cache_only) {
     auto& g = impl_->gpus[(size_t)r];
     const auto& d = is_mtp ? impl_->tp_mtp[(size_t)r].dsa : impl_->tp_blocks[(size_t)r][(size_t)b].dsa;
     auto& c = is_mtp ? impl_->tp_mtp[(size_t)r].cache
@@ -1962,6 +1962,10 @@ void NcEngine::tp_enqueue_dsa_rank(int r, int b, bool is_mtp,
     } else {
         nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_d, g.stream, d_pos);
     }
+
+    // A one-layer drafter has no downstream KV consumers during catch-up.
+    // Both the attention cache and the DSA key index must be current first.
+    if (cache_only) return;
 
     const bool is_sparse = !nc_dsa_dense_forced() &&
                            (d_pos ? force_sparse : (pos_start + T > cfg_.dsa_topk));
@@ -3364,22 +3368,35 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
     const bool use_fast_ar = (T <= 16) && (NcTpAllReduce::packed_fast_bytes((int64_t)T * L, (int64_t)T * H) <= NcTpAllReduce::FAST_MAX_BYTES);
     const bool direct_moe  = (T <= 6);
 
-    for (int r = 0; r < TP; ++r) {
+    // Keep host-paged KV, graph capture, and other TP sizes on the general path.
+    static const int draft_mode = [] {
+        const char* e = std::getenv("STRATA_NC_DRAFT_TP");
+        return e ? std::atoi(e) : 0;
+    }();
+    const bool eligible = TP == 2 && !impl_->seg_graphs_on &&
+                          !impl_->tp_mtp[0].cache.host_kv && !impl_->tp_mtp[1].cache.host_kv;
+    const bool cache_only = eligible && !run_draft_argmax && (draft_mode & 1);
+    const bool parallel = eligible && T == 1 && use_fast_ar && (draft_mode & 2);
+
+    auto enqueue_attention = [&](int r) -> cudaError_t {
         auto& g = impl_->gpus[(size_t)r];
         auto& m = impl_->tp_mtp[(size_t)r];
-        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         const size_t row = (size_t)prev_h_row_offset * H;
         const __nv_bfloat16* prev_h = prev_h_mode == 0 ? g.d_saved_last_h :
                                       prev_h_mode == 1 ? g.d_final_h + row :
                                       prev_h_mode == 3 ? g.d_fused_h + row : g.d_mtp_x;
-        NC_CUDA_CHECK(cudaMemcpyAsync(g.d_emb_in, emb_dst, (size_t)T * H * 2u, cudaMemcpyHostToDevice, g.stream));
+        cudaError_t ce = cudaMemcpyAsync(g.d_emb_in, emb_dst, (size_t)T * H * 2u, cudaMemcpyHostToDevice, g.stream);
+        if (ce != cudaSuccess) return ce;
         nc_rmsnorm_bf16(g.d_emb_in, m.norm_e, g.d_normed, T, H, cfg_.norm_eps, g.stream);
         nc_rmsnorm_bf16(prev_h, m.norm_h, g.d_ffn_in, T, H, cfg_.norm_eps, g.stream);
         nc_concat_bf16(g.d_normed, g.d_ffn_in, g.d_mtp_concat, T, H, g.stream);
         nc_linear(g.cublas, g.d_mtp_concat, m.linear, g.d_mtp_x, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
-        cudaMemcpyAsync(g.d_mtp_res, g.d_mtp_x, (size_t)T * H * 2u, cudaMemcpyDeviceToDevice, g.stream);
+        if (!cache_only) {
+            ce = cudaMemcpyAsync(g.d_mtp_res, g.d_mtp_x, (size_t)T * H * 2u, cudaMemcpyDeviceToDevice, g.stream);
+            if (ce != cudaSuccess) return ce;
+        }
         nc_rmsnorm_bf16(g.d_mtp_x, m.attn_norm, g.d_normed, T, H, cfg_.norm_eps, g.stream);
-        if (has_sc) {
+        if (has_sc && !cache_only) {
             nc_rmsnorm_bf16(g.d_mtp_res, m.moe.shortcut_pre_norm, g.d_shortcut, T, H, cfg_.norm_eps, g.stream);
             impl_->queue_moe_router_direct(g, m.moe, cfg_, g.d_shortcut, T, nullptr);
             if (!direct_moe) {
@@ -3392,15 +3409,15 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
                 }
             }
         }
-        tp_enqueue_dsa_rank(r, 0, true, g.d_normed, g.d_mixer_out, mtp_pos, T, nullptr, false, 0);
+        tp_enqueue_dsa_rank(r, 0, true, g.d_normed, g.d_mixer_out, mtp_pos, T, nullptr, false, 0, nullptr, false, cache_only);
+        if (cache_only) return cudaSuccess;
         if (use_fast_ar) impl_->tp_ar.launch_fast_bf16(r, g.d_mixer_out, (int64_t)T * H, g.stream);
-    }
-    if (!use_fast_ar) impl_->tp_ar.allreduce_large_bf16(mix_ptrs, (int64_t)T * H, streams);
+        return cudaSuccess;
+    };
 
-    for (int r = 0; r < TP; ++r) {
+    auto enqueue_experts = [&](int r) -> cudaError_t {
         auto& g = impl_->gpus[(size_t)r];
         auto& m = impl_->tp_mtp[(size_t)r];
-        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         nc_add_bf16(g.d_mtp_res, g.d_mixer_out, g.d_mtp_res, (int64_t)T * H, g.stream);
         nc_rmsnorm_bf16(g.d_mtp_res, m.ffn_norm, g.d_ffn_in, T, H, cfg_.norm_eps, g.stream);
         if (!has_sc) {
@@ -3436,23 +3453,12 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
             }
             if (use_fast_ar) impl_->tp_ar.launch_fast_f32_bf16(r, g.d_latent_accum, (int64_t)T * L, g.d_shared_out, (int64_t)T * H, g.stream);
         }
-    }
-    if (!direct_moe) {
-        tp_dispatch_and_run_moe_prefill(0, true, T);
-        if (use_fast_ar) {
-            for (int r = 0; r < TP; ++r) {
-                auto& g = impl_->gpus[(size_t)r];
-                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-                impl_->tp_ar.launch_fast_f32_bf16(r, g.d_latent_accum, (int64_t)T * L, g.d_shared_out, (int64_t)T * H, g.stream);
-            }
-        }
-    }
-    if (!use_fast_ar) impl_->tp_ar.allreduce_large_f32_bf16(lat_ptrs, (int64_t)T * L, sh_ptrs, (int64_t)T * H, streams);
+        return cudaSuccess;
+    };
 
-    for (int r = 0; r < TP; ++r) {
+    auto enqueue_head = [&](int r) -> cudaError_t {
         auto& g = impl_->gpus[(size_t)r];
         auto& m = impl_->tp_mtp[(size_t)r];
-        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         nc_rmsnorm_f32_to_bf16(g.d_latent_accum, m.moe.latent_norm, g.d_latent_normed, T, L, cfg_.norm_eps, g.stream, nullptr);
         nc_linear(g.cublas, g.d_latent_normed, m.moe.up_proj, g.d_routed_out, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
         nc_add_bf16(g.d_routed_out, g.d_shared_out, g.d_ffn_out, (int64_t)T * H, g.stream);
@@ -3467,13 +3473,57 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
                 nc_linear_f32(g.cublas, g.d_final_h, g.output_w, g.d_logits, 1, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
             }
             nc_argmax_f32(g.d_logits, l_V, g.d_argmax_id, g.d_argmax_val, g.stream);
-            NC_CUDA_CHECK(cudaMemcpyAsync(g.h_argmax_id,  g.d_argmax_id,  sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream));
-            NC_CUDA_CHECK(cudaMemcpyAsync(g.h_argmax_val, g.d_argmax_val, sizeof(float),   cudaMemcpyDeviceToHost, g.stream));
+            cudaError_t ce = cudaMemcpyAsync(g.h_argmax_id, g.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream);
+            if (ce != cudaSuccess) return ce;
+            return cudaMemcpyAsync(g.h_argmax_val, g.d_argmax_val, sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+        }
+        return cudaSuccess;
+    };
+
+    // Both workers enqueue the same pair of stream-ordered reductions. There
+    // is no host rendezvous between the attention and expert collectives.
+    if (parallel) {
+        cudaError_t status[2] = {};
+        impl_->tp_pool.run([&](int r) {
+            cudaError_t ce = enqueue_attention(r);
+            if (!cache_only && ce == cudaSuccess) ce = enqueue_experts(r);
+            if (!cache_only && ce == cudaSuccess) ce = enqueue_head(r);
+            if (run_draft_argmax && out_pred_id && ce == cudaSuccess)
+                ce = cudaStreamSynchronize(streams[r]);
+            status[r] = ce;
+        });
+        for (int r = 0; r < TP; ++r) { NC_CUDA_CHECK(status[r]); }
+    } else {
+        for (int r = 0; r < TP; ++r) {
+            NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
+            NC_CUDA_CHECK(enqueue_attention(r));
+        }
+        if (!cache_only) {
+            if (!use_fast_ar) impl_->tp_ar.allreduce_large_bf16(mix_ptrs, (int64_t)T * H, streams);
+            for (int r = 0; r < TP; ++r) {
+                NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
+                NC_CUDA_CHECK(enqueue_experts(r));
+            }
+            if (!direct_moe) {
+                tp_dispatch_and_run_moe_prefill(0, true, T);
+                if (use_fast_ar) {
+                    for (int r = 0; r < TP; ++r) {
+                        auto& g = impl_->gpus[(size_t)r];
+                        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                        impl_->tp_ar.launch_fast_f32_bf16(r, g.d_latent_accum, (int64_t)T * L, g.d_shared_out, (int64_t)T * H, g.stream);
+                    }
+                }
+            }
+            if (!use_fast_ar) impl_->tp_ar.allreduce_large_f32_bf16(lat_ptrs, (int64_t)T * L, sh_ptrs, (int64_t)T * H, streams);
+            for (int r = 0; r < TP; ++r) {
+                NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
+                NC_CUDA_CHECK(enqueue_head(r));
+            }
         }
     }
     impl_->mtp.pos += T;
     for (int r = 0; r < TP; ++r) impl_->tp_mtp[(size_t)r].pos = impl_->mtp.pos;
-    if (direct_moe) {
+    if (direct_moe && !cache_only) {
         stats_.total_expert_lookups += (uint64_t)T * (uint64_t)K;
         stats_.vram_expert_hits     += (uint64_t)T * (uint64_t)K;
     }
@@ -3483,8 +3533,10 @@ bool NcEngine::tp_run_mtp_batch(const int* tok_ids, int prev_h_mode, int T,
         float best_val = -1e38f;
         for (int r = 0; r < TP; ++r) {
             auto& g = impl_->gpus[(size_t)r];
-            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-            NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+            if (!parallel) {
+                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+            }
             if (g.h_argmax_val[0] > best_val) {
                 best_val = g.h_argmax_val[0];
                 best_id  = r * l_V + g.h_argmax_id[0];
@@ -5137,16 +5189,7 @@ bool NcEngine::tp_forward_input_impl(const int* token_ids, const uint16_t* emb_b
                 }
                 if (out_last_logits) {
                     out_last_logits->resize((size_t)cfg_.vocab_size);
-                    for (int r = 0; r < TP; ++r) {
-                        auto& g = impl_->gpus[(size_t)r];
-                        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-                        NC_CUDA_CHECK(cudaMemcpyAsync(out_last_logits->data() + (size_t)r * l_V, g.d_logits,
-                                                      (size_t)l_V * sizeof(float), cudaMemcpyDeviceToHost, g.stream));
-                    }
-                    for (int r = 0; r < TP; ++r) {
-                        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[(size_t)r].dev_id));
-                        NC_CUDA_CHECK(cudaStreamSynchronize(impl_->gpus[(size_t)r].stream));
-                    }
+                    NC_CUDA_CHECK(impl_->tp_read_logit_row(0, out_last_logits->data()));
                     if (out_greedy_id) {
                         int best = 0; float bv = (*out_last_logits)[0];
                         for (int i = 1; i < cfg_.vocab_size; ++i) {
@@ -5799,7 +5842,7 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
                 !tp_flush_deferred_mtp(err)) return false;
             int nxt = 0;
             if (sp) {
-                std::vector<float> lg;
+                auto& lg = impl_->h_spec_logits;
                 if (defer_off) {
                     if (!tp_forward_off_deferred(last_token, true, &lg, nullptr, err)) return false;
                 } else if (!tp_forward_input_impl(&last_token, nullptr, 1, true, &lg, nullptr, 0, err)) return false;
@@ -5853,7 +5896,7 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
             !tp_flush_deferred_mtp(err)) return false;
         int nxt = 0;
         if (sp) {
-            std::vector<float> lg;
+            auto& lg = impl_->h_spec_logits;
             if (defer_off) {
                 if (!tp_forward_off_deferred(last_token, true, &lg, nullptr, err)) return false;
             } else if (!tp_forward_input_impl(&last_token, nullptr, 1, true, &lg, nullptr, 0, err)) return false;
@@ -5917,7 +5960,7 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         if (!impl_->mtp.loaded || req_depth <= 0) {
             int nxt = 0;
             if (sp) {
-                std::vector<float> lg;
+                auto& lg = impl_->h_spec_logits;
                 if (!tp_forward_input_impl(&last_token, nullptr, 1, true, &lg, nullptr, 0, err)) return false;
                 nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
             } else if (!tp_forward_input_impl(&last_token, nullptr, 1, false, nullptr, &nxt, 0, err)) {
@@ -6023,18 +6066,8 @@ bool NcEngine::tp_step_mtp_impl(int last_token, int depth, const NcSamplingParam
         row.resize((size_t)V);
         std::string copy_err;
         auto target_logits = [&](int i) -> const float* {
-            for (int r = 0; r < TP; ++r) {
-                auto& g = impl_->gpus[(size_t)r];
-                cudaSetDevice(g.dev_id);
-                cudaError_t ce = cudaMemcpyAsync(row.data() + (size_t)r * l_V, g.d_logits + (size_t)i * l_V,
-                                                 (size_t)l_V * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
-                if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
-            }
-            for (int r = 0; r < TP; ++r) {
-                cudaSetDevice(impl_->gpus[(size_t)r].dev_id);
-                cudaError_t ce = cudaStreamSynchronize(impl_->gpus[(size_t)r].stream);
-                if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
-            }
+            const cudaError_t ce = impl_->tp_read_logit_row(i, row.data());
+            if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
             return row.data();
         };
         accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);

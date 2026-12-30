@@ -15,6 +15,9 @@
 #include <random>
 #include <utility>
 #include <vector>
+#if defined(__SSE2__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+#include <xmmintrin.h>
+#endif
 
 namespace strata::nemochonk {
 
@@ -39,6 +42,42 @@ inline int nc_argmax_logits(const float* logits, int V) {
     return best;
 }
 
+// Two scans of a 262k vocabulary per sampled token. The cutoff is usually
+// selective enough to skip most groups of four without changing the order
+// of the surviving IDs (including equal logits at the cutoff).
+inline float nc_sampling_max(const float* logits, int V) {
+    float best = logits[0];
+    int i = 1;
+#if defined(__SSE2__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+    __m128 a = _mm_set1_ps(best), b = a;
+    for (; i <= V - 8; i += 8) {
+        // Keep the old value on unordered comparisons, like the scalar loop.
+        a = _mm_max_ps(_mm_loadu_ps(logits + i), a);
+        b = _mm_max_ps(_mm_loadu_ps(logits + i + 4), b);
+    }
+    float lanes[4];
+    _mm_storeu_ps(lanes, _mm_max_ps(a, b));
+    for (float v : lanes) if (v > best) best = v;
+#endif
+    for (; i < V; ++i) if (logits[i] > best) best = logits[i];
+    return best;
+}
+
+inline void nc_sampling_filter(const float* logits, int V, float cut,
+                               std::vector<std::pair<float, int>>& out) {
+    int i = 0;
+#if defined(__SSE2__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+    const __m128 threshold = _mm_set1_ps(cut);
+    for (; i <= V - 4; i += 4) {
+        const int mask = _mm_movemask_ps(_mm_cmpge_ps(_mm_loadu_ps(logits + i), threshold));
+        if (!mask) continue;
+        for (int j = 0; j < 4; ++j)
+            if (mask & (1 << j)) out.emplace_back(logits[i+j], i+j);
+    }
+#endif
+    for (; i < V; ++i) if (logits[i] >= cut) out.emplace_back(logits[i], i);
+}
+
 inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
     d.ids.clear();
     d.w.clear();
@@ -52,8 +91,7 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
     };
     if (sp.temp <= 0.0f) { set_greedy(); return; }
 
-    float max_l = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
+    const float max_l = nc_sampling_max(logits, V);
     const float inv_t = 1.0f / sp.temp;
 
     // Pre-filter candidates using min_p in log-space for fast O(V) sampling over the 262k vocab
@@ -90,9 +128,7 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
         });
     } else {
         cands.reserve(4096);
-        for (int i = 0; i < V; ++i) {
-            if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
-        }
+        nc_sampling_filter(logits, V, min_logit_cut, cands);
         if (cands.empty()) { set_greedy(); return; }
         std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     }

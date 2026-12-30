@@ -1265,7 +1265,23 @@ struct NcEngine::Impl {
         }
         return true;
     }
-    std::vector<float> h_spec_logits;      // one verify row of logits for MTP speculative sampling
+    std::vector<float> h_spec_logits;  // reusable row for plain and speculative TP sampling
+
+    // Both shards copy concurrently into disjoint slices. Read only rows
+    // reached by the sampler so a rejection incurs no transfer of the tail.
+    cudaError_t tp_read_logit_row(int row, float* dst) {
+        cudaError_t status[4] = {};
+        tp_pool.run([&](int r) {
+            auto& g = gpus[(size_t)r];
+            const size_t width = (size_t)tp_local_V;
+            cudaError_t ce = cudaMemcpyAsync(dst + r * width, g.d_logits + row * width,
+                                              width * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(g.stream);
+            status[r] = ce;
+        });
+        for (int r = 0; r < tp_size; ++r) if (status[r] != cudaSuccess) return status[r];
+        return cudaSuccess;
+    }
     int fp8_linear_count = 0;
     int kquant_linear_count = 0;
     int kquant_expert_count = 0;
@@ -5406,7 +5422,7 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
         return forward_tokens(token_ids, T, false, nullptr, out_id, err);
     }
     if (impl_->tp_size > 1) {
-        std::vector<float> logits;
+        auto& logits = impl_->h_spec_logits;
         if (!tp_forward_input_impl(token_ids, nullptr, T, true, &logits, nullptr, 0, err)) return false;
         NcSamplingParams sp;
         sp.temp = temp; sp.top_p = top_p; sp.min_p = min_p; sp.top_k = top_k;
