@@ -173,12 +173,14 @@ static void test_profitable_unprofitable_and_backoff() {
     check(p.stats().depth_rounds[1][3] + p.stats().depth_rounds[1][4] + p.stats().depth_rounds[1][5] > 0,
           "time/depth counters record profitable depth");
 
-    // High-to-low: repeated rejection becomes an immediate loss and backoff to off.
+    // High-to-low: repeated rejection must eventually drive the posterior expected
+    // tokens/ms below loaded-off and back off. Unlike the old zero-accept streak
+    // trigger, a long profitable history takes many rejected rounds to overturn.
     int losses_before = (int)p.stats().losses;
     int backoffs_before = (int)p.stats().backoffs;
     int probes_before = (int)p.stats().probes;
     bool lost = false;
-    for (int i = 0; i < 12 && !lost; ++i) {
+    for (int i = 0; i < 160 && !lost; ++i) {
         auto d = p.choose(p.rounds(), 100, 8192, -1, 0, 5, none);
         if (d.action == NcMtpPolicyDecision::Action::Off) {
             NcMtpPolicyOutcome o; o.round_ms = 7.0; o.committed = 1;
@@ -248,13 +250,17 @@ static void test_suffix_reliability_and_recovery() {
     check(p.survival_for(2, 100, 0, 0, 8, 3) > p.survival_for(2, 100, 0, 0, 3, 1),
           "suffix match/availability buckets scored separately");
 
-    // Suffix loss backs off immediately; high-match repeat recovers after short cooldown.
+    // Suffix loss backs off once the posterior expected tokens/ms drops below off
+    // (not on a short zero-accept streak); high-match repeat recovers after cooldown.
     bool lost = false;
-    for (int i = 0; i < 15 && !lost; ++i) {
+    for (int i = 0; i < 240 && !lost; ++i) {
         auto d = p.choose(p.rounds(), 100, 8192, -1, 0, 5, s);
         if (d.action != NcMtpPolicyDecision::Action::Suffix) {
             NcMtpPolicyOutcome o; o.round_ms = 7.0; o.committed = 1;
             p.observe(d, o);
+            // Posterior economics may abandon the suffix action before a hard loss
+            // round is recorded; that is an equally valid backoff.
+            if (p.stats().suffix_rounds >= 4) lost = true;
             continue;
         }
         NcMtpPolicyOutcome o;
@@ -268,7 +274,7 @@ static void test_suffix_reliability_and_recovery() {
         NcMtpPolicyOutcome oo; oo.round_ms = 7.0; oo.committed = 1;
         p.observe(next, oo);
     }
-    check(lost, "suffix loss observed");
+    check(lost, "suffix backoff/abandonment observed");
     // Repetitive long match arrives: prior probability is high; after cooldown it should
     // re-enter within a few rounds rather than waiting for the neural reprobe interval.
     NcMtpPolicyCandidate rep;
@@ -376,6 +382,62 @@ static void test_real_trace_replay(const char* path) {
           "trace survival bounded");
 }
 
+static void test_sampled_prior_and_posterior_backoff() {
+    // Calibrated sampled short-context prior prefers depth 2 at startup (after
+    // warmup off rounds observing ~6.8 ms/token) without any depth-1 detour.
+    NcMtpPolicy p;
+    NcMtpPolicyCandidate none;
+    for (int i = 0; i < 2; ++i) {
+        auto d = p.choose(p.rounds(), 100, 8192, 400, 1, 5, none);
+        check(d.action == NcMtpPolicyDecision::Action::Off, "sampled warmup off");
+        NcMtpPolicyOutcome o; o.round_ms = 6.8; o.committed = 1;
+        p.observe(d, o);
+    }
+    auto d0 = p.choose(p.rounds(), 100, 8192, 400, 1, 5, none);
+    check(d0.action == NcMtpPolicyDecision::Action::Neural && d0.planned_depth == 2,
+          "sampled startup prior prefers depth 2");
+    check(p.cost_ms_for(1, 2, 100, 1) < p.cost_ms_for(1, 3, 100, 1),
+          "sampled calibrated prior grows with depth");
+    // A short zero-accept streak on an otherwise profitable D2 posterior must not
+    // trigger loss/cooldown; three rejected drafts are ~7.5% likely at p0~0.42.
+    bool lost_on_streak = false;
+    for (int i = 0; i < 3; ++i) {
+        auto d = p.choose(p.rounds(), 100, 8192, 400, 1, 5, none);
+        check(d.action == NcMtpPolicyDecision::Action::Neural && d.planned_depth == 2,
+              "D2 remains selected after short zero streak");
+        NcMtpPolicyOutcome o;
+        o.actual_depth = 2; o.accepted = 0; o.committed = 1; o.round_ms = 10.1;
+        p.observe(d, o);
+        lost_on_streak |= p.last_loss();
+    }
+    check(!lost_on_streak && p.stats().losses == 0 && p.cooldown_remaining() == 0,
+          "short zero-accept streak does not back off");
+    // The sampled short-context startup must stay on calibrated D2 rather than
+    // falling into a prior-only D1/D3 detour; Off remains the fallback path.
+    auto stay = p.choose(p.rounds(), 100, 8192, 400, 1, 5, none);
+    check(stay.action == NcMtpPolicyDecision::Action::Neural && stay.planned_depth == 2,
+          "sampled D2 startup stays on calibrated depth");
+    // A --mtp-depth 1 cap still permits D1 (no D2 candidate exists).
+    auto one = p.choose(p.rounds(), 100, 8192, 400, 1, 1, none);
+    check(one.action == NcMtpPolicyDecision::Action::Neural && one.planned_depth == 1,
+          "sampled depth-1 cap remains usable");
+    // Sustained rejection still drives posterior tokens/ms below off and backs off.
+    bool lost = false;
+    for (int i = 0; i < 80 && !lost; ++i) {
+        auto d = p.choose(p.rounds(), 100, 8192, 400, 1, 5, none);
+        NcMtpPolicyOutcome o;
+        o.actual_depth = d.action == NcMtpPolicyDecision::Action::Neural ? d.planned_depth : 0;
+        o.accepted = 0; o.committed = 1;
+        o.round_ms = o.actual_depth > 0 ? 10.1 : 6.8;
+        p.observe(d, o);
+        lost = p.last_loss();
+    }
+    check(lost, "sustained low acceptance produces posterior loss");
+    auto next = p.choose(p.rounds(), 100, 8192, 400, 1, 5, none);
+    check(next.action == NcMtpPolicyDecision::Action::Off && p.cooldown_remaining() > 0,
+          "posterior loss backs off to off with cooldown");
+}
+
 static void test_direct_verify_cost() {
     NcMtpPolicy ref, fast;
     fast.set_direct_verify_cost(true);
@@ -395,6 +457,7 @@ static void test_direct_verify_cost() {
 
 int main(int argc, char** argv) {
     test_direct_verify_cost();
+    test_sampled_prior_and_posterior_backoff();
     test_observations_and_caps();
     test_forced_schedule_and_reset();
     test_profitable_unprofitable_and_backoff();

@@ -102,7 +102,6 @@ public:
         neural_probe_not_before_ = 0;
         suffix_probe_not_before_ = 0;
         consecutive_losses_ = 0;
-        zero_accept_streak_ = 0;
         last_spec_round_ = 0;
         last_loss_ = false;
         pending_round_ = 0;
@@ -266,9 +265,15 @@ public:
         cands[(size_t)n++] = {NcMtpPolicyDecision::Action::Off, 0, 1.0, off_ms, off_rate, false};
 
         if (round_index >= neural_probe_not_before_) {
+            // Sampled short-context measurements on this model show calibrated
+            // D2 dominates prior-only D1/D3+ detours. This regime intentionally
+            // offers only D2 (when the cap permits) or ordinary Off; deeper
+            // exploration remains available to greedy and long-context modes.
+            const bool sampled_short = d.mode == 1 && d.regime == 0;
             for (int depth = 1; depth <= cap_drafts; ++depth) {
                 const CostCell& cc = cost_[d.regime][d.mode][1][depth];
                 const bool untrusted = cc.trials < (uint32_t)kMinEvidence;
+                if (sampled_short && cap_drafts >= 2 && depth != 2) continue;
                 const double ms = estimate_ms(1, depth, d.regime, d.mode);
                 const double tok = expected_tokens(1, depth, d.regime, d.mode, cand, cap_tokens(depth));
                 cands[(size_t)n++] = {NcMtpPolicyDecision::Action::Neural, depth, tok, ms, tok / std::max(1e-6, ms), untrusted};
@@ -307,11 +312,24 @@ public:
             if (inc_i >= 0 && best_i != inc_i) {
                 const double br = cands[(size_t)best_i].rate;
                 const double ir = cands[(size_t)inc_i].rate;
-                const bool downshift = br < ir;
+                // Dropping back to off is immediate when it is even slightly better;
+                // switching between speculative depths/actions needs the hysteresis
+                // margin so noisy conditional-survival estimates do not flap between
+                // depth 1 and depth 2.
+                const bool downshift = br < ir &&
+                    cands[(size_t)best_i].action == NcMtpPolicyDecision::Action::Off;
                 const bool clear_win = br > ir * (1.0 + kHysteresis);
                 const bool clear_loss = br < ir * (1.0 - kHysteresis);
-                if (!(clear_win || clear_loss || downshift ||
-                      cands[(size_t)best_i].untrusted || cands[(size_t)inc_i].untrusted)) {
+                // In sampled short context a profitable incumbent neural depth
+                // should not be replaced by an untrusted depth just because its
+                // prior is noisy; require a clear win (or sustained loss to off).
+                // This keeps startup on the calibrated D2 candidate while still
+                // allowing measured D1/D3 or an immediate off downshift.
+                const bool sampled_neural = d.mode == 1 && d.regime == 0 &&
+                    incumbent_action_ == 1 && incumbent_depth_ > 0;
+                const bool trusted_override = !sampled_neural &&
+                    (cands[(size_t)best_i].untrusted || cands[(size_t)inc_i].untrusted);
+                if (!(clear_win || clear_loss || downshift || trusted_override)) {
                     best_i = inc_i;
                 }
             }
@@ -323,7 +341,8 @@ public:
         // don't jump from the first speculative probe to deeper windows.
         if (cands[(size_t)best_i].action == NcMtpPolicyDecision::Action::Neural &&
             cands[(size_t)best_i].depth < cap_drafts &&
-            round_index >= neural_probe_not_before_) {
+            round_index >= neural_probe_not_before_ &&
+            !(d.mode == 1 && d.regime == 0)) {
             const int best_depth = cands[(size_t)best_i].depth;
             const CostCell& curc = cost_[d.regime][d.mode][1][best_depth];
             const CostCell& nextc = cost_[d.regime][d.mode][1][best_depth + 1];
@@ -447,16 +466,13 @@ public:
 
         // Economic loss vs ordinary loaded single-token decode. Use robust posterior
         // estimates rather than declaring a loss on every isolated rejected round:
-        // a profitable d2 naturally has zero-accept rounds. Immediate backoff still
-        // triggers on a sustained zero-accept streak or once the action's posterior
-        // expected tokens/ms falls below the loaded-off baseline.
+        // a profitable D2 naturally has zero-accept rounds. Backoff is triggered
+        // when the action's posterior expected tokens/ms falls below loaded Off.
         const double off_ms = estimate_ms(0, 0, regime, mode);
         const double off_rate = 1.0 / std::max(1e-6, off_ms);
-        if (src != 0 && accepted == 0) ++zero_accept_streak_;
-        else zero_accept_streak_ = 0;
         bool loss = false;
         if (src != 0) {
-            if (committed <= 0 || ms <= 0.0 || zero_accept_streak_ >= 3) {
+            if (committed <= 0 || ms <= 0.0) {
                 loss = true;
             } else {
                 NcMtpPolicyCandidate oc;
@@ -640,7 +656,6 @@ private:
     uint64_t neural_probe_not_before_ = 0;
     uint64_t suffix_probe_not_before_ = 0;
     int consecutive_losses_ = 0;
-    int zero_accept_streak_ = 0;
     uint64_t last_spec_round_ = 0;
     bool last_loss_ = false;
     uint32_t pending_round_ = 0;
@@ -680,7 +695,15 @@ private:
         // after kMinEvidence visits. Don't extrapolate to sampling or long KV.
         const bool direct = direct_verify_cost_ && source == 1 && depth > 0 &&
                             regime == 0 && mode == 0;
-        const double prior = base * (direct ? 1.10 + 0.20 * depth : prior_ratio(source, depth));
+        // Sampled short-context rounds share the same dispatch amortization as the
+        // calibrated direct-verify greedy prior: Phase 11.8 controlled rounds give
+        // T=2..6 at 8.5..13.8 ms and Phase 11.9 sampled D2 at ~10.1 ms with
+        // ~1.12 ms of draft time, so cost grows ~1.1*off + 0.2*off per depth
+        // rather than the generic 1 + 0.4*depth. Long contexts and suffix
+        // proposals keep the generic conservative prior.
+        const bool sampled = source == 1 && depth > 0 && regime == 0 && mode == 1;
+        const double prior =
+            base * ((direct || sampled) ? 1.10 + 0.20 * depth : prior_ratio(source, depth));
         const CostCell& c = cost_[regime][mode][source][depth];
         if (c.trials == 0 || !(c.ema_ms > 0.0)) return std::max(1e-4, prior);
         const double w = std::min(1.0, (double)c.trials / (double)kMinEvidence);
